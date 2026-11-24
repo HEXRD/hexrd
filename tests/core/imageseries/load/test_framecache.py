@@ -52,9 +52,7 @@ def mock_h5():
 def test_init_npz(mock_load, mock_npz):
     mock_load.return_value.__enter__.return_value = mock_npz
     a = FrameCacheImageSeriesAdapter("t.npz", style="npz")
-    assert (
-        len(a) == 2 and a.shape == (10, 10) and a.metadata['meta_key'] == 'val'
-    )
+    assert len(a) == 2 and a.shape == (10, 10) and a.metadata['meta_key'] == 'val'
 
 
 @patch('hexrd.core.imageseries.load.framecache.h5py.File')
@@ -214,9 +212,170 @@ def test_fch5_group_roundtrip(tmp_path: Path) -> None:
         assert 'HEXRD_FRAMECACHE_VERSION' in f['images/det'].attrs
 
     with h5py.File(path, 'r') as f:
-        loaded = imageseries.open(
-            f, 'frame-cache', style='fch5', path='images/det'
-        )
+        loaded = imageseries.open(f, 'frame-cache', style='fch5', path='images/det')
         assert len(loaded) == len(data)
         for i in range(len(data)):
             assert np.array_equal(np.asarray(loaded[i]), data[i])
+
+
+@pytest.mark.parametrize('in_group', [False, True])
+def test_bounded_fch5_matches_eager_and_evicts(tmp_path: Path, in_group: bool) -> None:
+    import h5py
+    from hexrd.core import imageseries
+
+    frames = np.zeros((4, 16, 16), dtype=np.uint16)
+    frames[:, ::4, ::4] = np.arange(1, 5)[:, None, None]
+    source = imageseries.open(None, 'array', data=frames)
+    path = tmp_path / 'bounded.h5'
+    if in_group:
+        with h5py.File(path, 'w') as file:
+            imageseries.write(
+                source, file, 'frame-cache', style='fch5', threshold=0, path='det'
+            )
+    else:
+        imageseries.write(source, str(path), 'frame-cache', style='fch5', threshold=0)
+    budget = 350  # Enough for two sparse frames, not three.
+    with h5py.File(path) as file:
+        filename = file if in_group else str(path)
+        kwargs = {'path': 'det'} if in_group else {}
+        lazy = FrameCacheImageSeriesAdapter(
+            filename, style='fch5', cache_size_mb=budget / 1024**2, **kwargs
+        )
+        eager = FrameCacheImageSeriesAdapter(filename, style='fch5', **kwargs)
+        for i in (0, 1, 0, 2, 3, -1):
+            np.testing.assert_array_equal(lazy[i], eager[i])
+            np.testing.assert_array_equal(
+                lazy.get_region(i, ((1, 8), (2, 9))), frames[i, 1:8, 2:9]
+            )
+            rows, cols = np.array([[0, 4]]), np.array([[0, 4]])
+            np.testing.assert_array_equal(lazy[i, rows, cols], frames[i][rows, cols])
+            assert lazy._frame_cache_bytes <= budget
+            assert not lazy._framelist_was_loaded and lazy._framelist == []
+        np.testing.assert_array_equal(lazy[::-1], frames[::-1])
+        lazy[0]
+        lazy[1]
+        lazy[0]
+        lazy[2]
+        assert list(lazy._frame_cache) == [0, 2]
+        assert not lazy.get_sparse_frame(0).data.flags.writeable
+        with pytest.raises(IndexError):
+            lazy[len(frames)]
+        if not in_group:
+            restored = pickle.loads(pickle.dumps(lazy))
+            assert restored._frame_cache_bytes == 0 and not restored._frame_cache
+            np.testing.assert_array_equal(restored[0], frames[0])
+
+
+def test_fch5_frame_larger_than_budget_is_not_retained(tmp_path: Path) -> None:
+    from hexrd.core import imageseries
+
+    frames = np.ones((2, 4, 5), dtype=np.uint16)
+    source = imageseries.open(None, 'array', data=frames)
+    path = tmp_path / 'uncached.h5'
+    imageseries.write(source, str(path), 'frame-cache', style='fch5', threshold=0)
+    adapter = FrameCacheImageSeriesAdapter(str(path), style='fch5', cache_size_mb=0.0)
+    np.testing.assert_array_equal(adapter[0], frames[0])
+    assert adapter._frame_cache_bytes == 0 and not adapter._frame_cache
+
+
+def test_hedm_fch5_view_pickles_without_materializing_frames(tmp_path: Path) -> None:
+    from hexrd.core import imageseries
+    from hexrd.hedm.experiment import _AdapterImageSeries
+
+    frames = np.zeros((2, 4, 5), dtype=np.uint16)
+    frames[:, 2, 1] = 17
+    source = imageseries.open(None, 'array', data=frames)
+    source.metadata['omega'] = np.array([[0.0, 1.0], [1.0, 2.0]])
+    path = tmp_path / 'hedm.h5'
+    imageseries.write(source, str(path), 'frame-cache', style='fch5', threshold=0)
+    series = _AdapterImageSeries(
+        'det', str(path), 'frame-cache', {'style': 'fch5', 'cache_size_mb': 1.0}
+    )
+    np.testing.assert_array_equal(series[0].toarray(), frames[0])
+    restored = pickle.loads(pickle.dumps(series))
+    assert series._images is None and restored._images is None
+    assert restored._series._adapter._frame_cache_bytes == 0
+    np.testing.assert_array_equal(restored[1].toarray(), frames[1])
+
+
+@pytest.mark.parametrize('budget', [0.0, 1.0])
+def test_fch5_regions_match_eager_with_duplicates_and_unordered_indices(
+    tmp_path, budget
+) -> None:
+    import h5py
+
+    path = tmp_path / 'regions.h5'
+    # Canonical, duplicate/column-unordered, then row-unordered frames.
+    indices = np.array(
+        [
+            [0, 0],
+            [0, 3],
+            [2, 1],
+            [3, 4],
+            [0, 3],
+            [0, 1],
+            [0, 1],
+            [0, 1],
+            [2, 2],
+            [3, 4],
+            [0, 0],
+            [2, 2],
+        ]
+    )
+    values = np.array(
+        [1.0, np.nan, 3.0, 4.0, 9.0, 1e16, -1e16, 1.0, 5.0, 6.0, 7.0, 8.0]
+    )
+    with h5py.File(path, 'w') as file:
+        file.attrs['HEXRD_FRAMECACHE_VERSION'] = 1
+        file['shape'], file['nframes'], file['dtype'] = [4, 5], 3, b'float64'
+        file.create_group('metadata')['omega'] = [[0.0, 1.0], [1.0, 2.0], [2.0, 3.0]]
+        file['frame_ids'] = [0, 4, 4, 9, 9, 12]
+        file['indices'], file['data'] = indices, values[:, None]
+    lazy = FrameCacheImageSeriesAdapter(str(path), style='fch5', cache_size_mb=budget)
+    eager = FrameCacheImageSeriesAdapter(str(path), style='fch5')
+    for i in range(3):
+        expected = eager[i]
+        for region in (
+            ((0, 4), (0, 5)),
+            ((0, 2), (1, 4)),
+            ((-3, -1), (0, 4)),
+            ((2, 1), (0, 3)),
+        ):
+            actual = lazy.get_region(i, region)
+            np.testing.assert_array_equal(
+                actual, expected[slice(*region[0]), slice(*region[1])]
+            )
+        rows, cols = np.array([[0, 2, -1]]), np.array([[3, 1, -1]])
+        np.testing.assert_array_equal(lazy[i, rows, cols], expected[rows, cols])
+        assert lazy._frame_cache_bytes <= int(budget * 1024**2)
+    assert lazy._framelist == [] and not lazy._framelist_was_loaded
+    if budget:
+        assert isinstance(lazy._frame_cache[0], np.ndarray)
+        assert isinstance(lazy._frame_cache[1], csr_array)
+        assert isinstance(lazy._frame_cache[2], csr_array)
+
+
+def test_hedm_fancy_patches_use_region_reads(tmp_path, monkeypatch) -> None:
+    from hexrd.core import imageseries
+    from hexrd.hedm.experiment import _AdapterImageSeries
+
+    frames = np.zeros((2, 8, 9), dtype=np.uint16)
+    frames[:, 2, 3] = 17
+    source = imageseries.open(None, 'array', data=frames)
+    source.metadata['omega'] = np.array([[0.0, 1.0], [1.0, 2.0]])
+    path = tmp_path / 'patches.h5'
+    imageseries.write(source, str(path), 'frame-cache', style='fch5', threshold=0)
+    view = _AdapterImageSeries(
+        'det', str(path), 'frame-cache', {'style': 'fch5', 'cache_size_mb': 1.0}
+    )
+    adapter = view._series._adapter
+    monkeypatch.setattr(
+        adapter,
+        'get_sparse_frame',
+        lambda *a: pytest.fail('patch read decoded the entire frame'),
+    )
+    rows, cols = np.array([[2, 3]]), np.array([[3, 4]])
+    np.testing.assert_array_equal(view[0, rows, cols], frames[0][rows, cols])
+    monkeypatch.undo()
+    restored = pickle.loads(pickle.dumps(view))
+    assert restored._series._adapter._frame_cache_bytes == 0

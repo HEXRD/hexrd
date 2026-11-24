@@ -1,6 +1,13 @@
 """Grain fitting functions"""
 
+from __future__ import annotations
+
+from functools import partial
+from typing import Any, Mapping, TypedDict
+
 import numpy as np
+
+from hexrd.core.instrument import HEDMInstrument
 
 from scipy import optimize
 
@@ -14,6 +21,45 @@ from hexrd.hedm.xrdutil import (
     apply_correction_to_wavelength,
     extract_detector_transformation,
 )
+
+# Raw pull_spots records have nine heterogeneous fields. Only this boundary
+# uses Any; the solver works with the two numeric arrays in ReflectionData.
+SpotResults = dict[str, list[list[Any]]]
+
+
+class ReflectionData(TypedDict):
+    hkls: np.ndarray
+    meas_xyo: np.ndarray
+
+
+class CalculatedReflectionData(TypedDict):
+    calc_xy: np.ndarray | None
+    calc_omes: np.ndarray
+
+
+Reflections = Mapping[str, list[list[Any]] | np.ndarray | ReflectionData]
+SimulatedReflections = dict[str, CalculatedReflectionData]
+DetectorTransforms = Mapping[str, tuple[np.ndarray, np.ndarray, float, np.ndarray]]
+
+
+def reflection_data(
+    results: list[list[Any]] | np.ndarray | ReflectionData,
+) -> ReflectionData:
+    """Convert pull_spots records or a spot table to the solver's numeric arrays."""
+    if isinstance(results, dict):
+        return results
+    if isinstance(results, list):
+        return {
+            'hkls': np.atleast_2d(np.vstack([x[2] for x in results])).T,
+            'meas_xyo': np.atleast_2d(
+                np.vstack([np.r_[x[7], x[6][-1]] for x in results])
+            ),
+        }
+    return {
+        'hkls': np.atleast_2d(results[:, 2:5]).T,
+        'meas_xyo': np.atleast_2d(results[:, [15, 16, 12]]),
+    }
+
 
 return_value_flag = None
 
@@ -31,56 +77,22 @@ gScl_ref = np.ones(12, dtype=bool)
 
 
 def fitGrain(
-    gFull,
-    instrument,
-    reflections_dict,
-    bMat,
-    wavelength,
-    gFlag=gFlag_ref,
-    gScl=gScl_ref,
-    omePeriod=None,
-    factor=0.1,
-    xtol=sqrt_epsf,
-    ftol=sqrt_epsf,
-):
-    """
-    Perform least-squares optimization of grain parameters.
+    gFull: np.ndarray,
+    instrument: HEDMInstrument,
+    reflections_dict: Reflections,
+    bMat: np.ndarray,
+    wavelength: float,
+    gFlag: np.ndarray = gFlag_ref,
+    gScl: np.ndarray = gScl_ref,
+    omePeriod: np.ndarray | list[float] | None = None,
+    factor: float = 0.1,
+    xtol: float = sqrt_epsf,
+    ftol: float = sqrt_epsf,
+) -> np.ndarray:
+    """Fit twelve grain parameters to measured detector centroids using leastsq.
 
-    Parameters
-    ----------
-    gFull : TYPE
-        DESCRIPTION.
-    instrument : TYPE
-        DESCRIPTION.
-    reflections_dict : TYPE
-        DESCRIPTION.
-    bMat : TYPE
-        DESCRIPTION.
-    wavelength : TYPE
-        DESCRIPTION.
-    gFlag : TYPE, optional
-        DESCRIPTION. The default is gFlag_ref.
-    gScl : TYPE, optional
-        DESCRIPTION. The default is gScl_ref.
-    omePeriod : TYPE, optional
-        DESCRIPTION. The default is None.
-    factor : TYPE, optional
-        DESCRIPTION. The default is 0.1.
-    xtol : TYPE, optional
-        DESCRIPTION. The default is sqrt_epsf.
-    ftol : TYPE, optional
-        DESCRIPTION. The default is sqrt_epsf.
-
-    Raises
-    ------
-    RuntimeError
-        DESCRIPTION.
-
-    Returns
-    -------
-    retval : TYPE
-        DESCRIPTION.
-
+    ``gFlag`` selects refined parameters. ``gFull`` is updated in place.
+    ``omePeriod`` is currently supported only by the objective function.
     """
     # FIXME: will currently fail if omePeriod is specifed
     if omePeriod is not None:
@@ -92,26 +104,10 @@ def fitGrain(
     # objFuncFitGrain can run *significantly* faster if we convert the
     # results to use a dictionary instead of lists or numpy arrays.
     # Do that conversion here, if necessary.
-    new_reflections_dict = {}
-    for det_key, results in reflections_dict.items():
-        if not isinstance(results, (list, np.ndarray)) or len(results) == 0:
-            # Maybe it's already a dict...
-            new_reflections_dict[det_key] = results
-            continue
-
-        if isinstance(results, list):
-            hkls = np.atleast_2d(np.vstack([x[2] for x in results])).T
-            meas_xyo = np.atleast_2d(
-                np.vstack([np.r_[x[7], x[6][-1]] for x in results])
-            )
-        else:
-            hkls = np.atleast_2d(results[:, 2:5]).T
-            meas_xyo = np.atleast_2d(results[:, [15, 16, 12]])
-
-        new_reflections_dict[det_key] = {
-            'hkls': hkls,
-            'meas_xyo': meas_xyo,
-        }
+    new_reflections_dict = {
+        key: reflection_data(results) if len(results) else results
+        for key, results in reflections_dict.items()
+    }
 
     fitArgs = (
         gFull,
@@ -122,8 +118,16 @@ def fitGrain(
         wavelength,
         omePeriod,
     )
+    # Detector geometry is fixed throughout this solve. Building its config
+    # and affine transforms inside every residual evaluation is costly.
+    detector_parameters = instrument.detector_parameters
+    transforms = {
+        key: extract_detector_transformation(detector_parameters[key])
+        for key, results in reflections_dict.items()
+        if len(results)
+    }
     results = optimize.leastsq(
-        objFuncFitGrain,
+        partial(objFuncFitGrain, detector_transforms=transforms),
         gFit,
         args=fitArgs,
         diag=1.0 / gScl[gFlag].flatten(),
@@ -140,75 +144,23 @@ def fitGrain(
 
 
 def objFuncFitGrain(
-    gFit,
-    gFull,
-    gFlag,
-    instrument,
-    reflections_dict,
-    bMat,
-    wavelength,
-    omePeriod,
-    simOnly=False,
-    return_value_flag=return_value_flag,
-):
-    """
-    Calculate residual between measured and simulated ff-HEDM G-vectors.
+    gFit: np.ndarray,
+    gFull: np.ndarray,
+    gFlag: np.ndarray,
+    instrument: HEDMInstrument,
+    reflections_dict: Reflections,
+    bMat: np.ndarray,
+    wavelength: float,
+    omePeriod: np.ndarray | list[float] | None,
+    simOnly: bool = False,
+    return_value_flag: int | None = return_value_flag,
+    detector_transforms: DetectorTransforms | None = None,
+) -> np.ndarray | float | SimulatedReflections:
+    """Evaluate centroid residuals or predictions for a twelve-parameter grain.
 
-    gFull[0]  = expMap_c[0]
-    gFull[1]  = expMap_c[1]
-    gFull[2]  = expMap_c[2]
-    gFull[3]  = tVec_c[0]
-    gFull[4]  = tVec_c[1]
-    gFull[5]  = tVec_c[2]
-    gFull[6]  = vInv_MV[0]
-    gFull[7]  = vInv_MV[1]
-    gFull[8]  = vInv_MV[2]
-    gFull[9]  = vInv_MV[3]
-    gFull[10] = vInv_MV[4]
-    gFull[11] = vInv_MV[5]
-
-    OLD CALL
-    objFuncFitGrain(gFit, gFull, gFlag,
-                    detectorParams,
-                    xyo_det, hkls_idx, bMat, wavelength,
-                    bVec, eVec,
-                    dFunc, dParams,
-                    omePeriod,
-                    simOnly=False, return_value_flag=return_value_flag)
-
-    Parameters
-    ----------
-    gFit : TYPE
-        DESCRIPTION.
-    gFull : TYPE
-        DESCRIPTION.
-    gFlag : TYPE
-        DESCRIPTION.
-    instrument : TYPE
-        DESCRIPTION.
-    reflections_dict : TYPE
-        DESCRIPTION.
-    bMat : TYPE
-        DESCRIPTION.
-    wavelength : TYPE
-        DESCRIPTION.
-    omePeriod : TYPE
-        DESCRIPTION.
-    simOnly : TYPE, optional
-        DESCRIPTION. The default is False.
-    return_value_flag : TYPE, optional
-        DESCRIPTION. The default is return_value_flag.
-
-    Raises
-    ------
-    RuntimeError
-        DESCRIPTION.
-
-    Returns
-    -------
-    retval : TYPE
-        DESCRIPTION.
-
+    Parameters are exponential map [0:3], centroid [3:6], and inverse stretch
+    [6:12]. ``simOnly`` returns calculated centroids; otherwise return residuals,
+    their absolute sum (flag 1), or the DOF-normalized chi-squared (flag 2).
     """
     bVec = instrument.beam_vector
     eVec = instrument.eta_vector
@@ -232,53 +184,28 @@ def objFuncFitGrain(
         tVec_c,
     )
 
-    # loop over instrument panels
-    # CAVEAT: keeping track of key ordering in the "detectors" attribute of
-    # instrument here because I am not sure if instatiating them using
-    # dict.fromkeys() preserves the same order if using iteration...
-    # <JVB 2017-10-31>
-    calc_omes_dict = dict.fromkeys(instrument.detectors, [])
-    calc_xy_dict = dict.fromkeys(instrument.detectors)
-    meas_xyo_all = []
+    # Preserve instrument panel order when assembling residuals.
+    calc_omes_dict: dict[str, np.ndarray] = {
+        k: np.empty(0) for k in instrument.detectors
+    }
+    calc_xy_dict: dict[str, np.ndarray | None] = dict.fromkeys(instrument.detectors)
+    meas_xyo_parts: list[np.ndarray] = []
     det_keys_ordered = []
     for det_key, panel in instrument.detectors.items():
         det_keys_ordered.append(det_key)
 
-        rMat_d, tVec_d, chi, tVec_s = extract_detector_transformation(
-            instrument.detector_parameters[det_key]
-        )
-
         results = reflections_dict.get(det_key, [])
         if not isinstance(results, dict) and len(results) == 0:
             continue
-
-        """
-        extract data from results list fields:
-          refl_id, gvec_id, hkl, sum_int, max_int, pred_ang, meas_ang, meas_xy
-
-        or array from spots tables:
-          0:5    ID    PID    H    K    L
-          5:7    sum(int)    max(int)
-          7:10   pred tth    pred eta    pred ome
-          10:13  meas tth    meas eta    meas ome
-          13:15  pred X    pred Y
-          15:17  meas X    meas Y
-        """
-        if isinstance(results, list):
-            # WARNING: hkls and derived vectors below must be columnwise;
-            # strictly necessary??? change affected APIs instead?
-            # <JVB 2017-03-26>
-            hkls = np.atleast_2d(np.vstack([x[2] for x in results])).T
-
-            meas_xyo = np.atleast_2d(
-                np.vstack([np.r_[x[7], x[6][-1]] for x in results])
+        if detector_transforms is None:
+            rMat_d, tVec_d, chi, tVec_s = extract_detector_transformation(
+                instrument.detector_parameters[det_key]
             )
-        elif isinstance(results, np.ndarray):
-            hkls = np.atleast_2d(results[:, 2:5]).T
-            meas_xyo = np.atleast_2d(results[:, [15, 16, 12]])
-        elif isinstance(results, dict):
-            hkls = results['hkls']
-            meas_xyo = results['meas_xyo']
+        else:
+            rMat_d, tVec_d, chi, tVec_s = detector_transforms[det_key]
+
+        data = reflection_data(results)
+        hkls, meas_xyo = data['hkls'], data['meas_xyo']
 
         # distortion handling
         if panel.distortion is not None:
@@ -286,20 +213,16 @@ def objFuncFitGrain(
             xy_unwarped = panel.distortion.apply(meas_xyo[:, :2])
             meas_xyo = np.vstack([xy_unwarped.T, meas_omes]).T
 
-        # append to meas_omes
-        meas_xyo_all.append(meas_xyo)
+        meas_xyo_parts.append(meas_xyo)
 
         # G-vectors:
         #   1. calculate full g-vector components in CRYSTAL frame from B
         #   2. rotate into SAMPLE frame and apply stretch
         #   3. rotate back into CRYSTAL frame and normalize to unit magnitude
-        # IDEA: make a function for this sequence of operations with option for
-        # choosing ouput frame (i.e. CRYSTAL vs SAMPLE vs LAB)
         gVec_c = np.dot(bMat, hkls)
         gVec_s = np.dot(vMat_s, np.dot(rMat_c, gVec_c))
         gHat_c = mutil.unitVector(np.dot(rMat_c.T, gVec_s))
 
-        # !!!: check that this operates on UNWARPED xy
         match_omes, calc_omes = matchOmegas(
             meas_xyo,
             hkls,
@@ -313,10 +236,8 @@ def objFuncFitGrain(
             omePeriod=omePeriod,
         )
 
-        # append to omes dict
         calc_omes_dict[det_key] = calc_omes
 
-        # TODO: try Numba implementations
         rMat_s = xfcapi.make_sample_rmat(chi, calc_omes)
         calc_xy = xfcapi.gvec_to_xy(
             gHat_c.T,
@@ -329,17 +250,12 @@ def objFuncFitGrain(
             beam_vec=bVec,
         )
 
-        # append to xy dict
         calc_xy_dict[det_key] = calc_xy
 
     # stack results to concatenated arrays
     calc_omes_all = np.hstack([calc_omes_dict[k] for k in det_keys_ordered])
-    tmp = []
-    for k in det_keys_ordered:
-        if calc_xy_dict[k] is not None:
-            tmp.append(calc_xy_dict[k])
-    calc_xy_all = np.vstack(tmp)
-    meas_xyo_all = np.vstack(meas_xyo_all)
+    calc_xy_all = np.vstack([xy for xy in calc_xy_dict.values() if xy is not None])
+    meas_xyo_all = np.vstack(meas_xyo_parts)
 
     npts = len(meas_xyo_all)
     if np.any(np.isnan(calc_xy)):
@@ -348,12 +264,13 @@ def objFuncFitGrain(
         )
 
     # return values
+    retval: np.ndarray | float | SimulatedReflections
     if simOnly:
         # return simulated values
         if return_value_flag in [None, 1]:
             retval = np.hstack([calc_xy_all, calc_omes_all.reshape(npts, 1)])
         else:
-            rd = dict.fromkeys(det_keys_ordered)
+            rd: SimulatedReflections = {}
             for det_key in det_keys_ordered:
                 rd[det_key] = {
                     'calc_xy': calc_xy_dict[det_key],
@@ -362,7 +279,6 @@ def objFuncFitGrain(
             retval = rd
     else:
         # return residual vector
-        # IDEA: try angles instead of xys?
         diff_vecs_xy = calc_xy_all - meas_xyo_all[:, :2]
         diff_ome = rotations.angularDifference(calc_omes_all, meas_xyo_all[:, 2])
         retval = np.hstack([diff_vecs_xy, diff_ome.reshape(npts, 1)]).flatten()
@@ -382,17 +298,17 @@ def objFuncFitGrain(
 
 
 def matchOmegas(
-    xyo_det,
-    hkls_idx,
-    chi,
-    rMat_c,
-    bMat,
-    wavelength,
-    vInv=vInv_ref,
-    beamVec=bVec_ref,
-    etaVec=eta_ref,
-    omePeriod=None,
-):
+    xyo_det: np.ndarray,
+    hkls_idx: np.ndarray,
+    chi: float,
+    rMat_c: np.ndarray,
+    bMat: np.ndarray,
+    wavelength: float,
+    vInv: np.ndarray = vInv_ref,
+    beamVec: np.ndarray = bVec_ref,
+    etaVec: np.ndarray = eta_ref,
+    omePeriod: np.ndarray | list[float] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
     """
     For a given list of (x, y, ome) points, outputs the index into the results
     from oscillAnglesOfHKLs, including the calculated omega values.
@@ -414,10 +330,6 @@ def matchOmegas(
         eta_vec=etaVec,
     )
     if np.any(np.isnan(oangs0)):
-        # debugging
-        # TODO: remove this
-        # import pdb
-        # pdb.set_trace()
         nanIdx = np.where(np.isnan(oangs0[:, 0]))[0]
         errorString = "Infeasible parameters for hkls:\n"
         for i in range(len(nanIdx)):

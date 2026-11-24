@@ -15,7 +15,7 @@ method. For example:
 
 .. code-block::
 
-   from hexrd.fitgrains import GrainData
+   from hexrd.hedm.grain_data import GrainData
 
    # Load an npz file.
    gd = GrainData.load("graindata.npz")
@@ -36,7 +36,7 @@ Working With Grain Data
 ------------------------
 
 After loading data you have access to the following attributes. Notice that
-the shape of orientation arrays (`expmap`, `rotation_matrices`, `quaterions`)
+the shape of orientation arrays (`expmap`, `rotation_matrices`, `quaternions`)
 is different from core hexrd and more pythonic in that each orientation
 occupies a contiguous section of memory.
 
@@ -65,7 +65,7 @@ ln_Vs
     *array(num_grains, 6)*, matrix logarithm of symmetric left stretch tensor
 
 rotation_matrices
-    *array(num_grains, 3)*, rotation matrices for orientations
+    *array(num_grains, 3, 3)*, rotation matrices for orientations
 
 quaternions
     *array(num_grains, 4)*, unit quaternions for orientations

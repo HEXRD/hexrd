@@ -8,13 +8,17 @@ import enum
 import os
 import threading
 from functools import lru_cache
-from typing import Any, Optional
+from typing import Any, Callable, Literal, Optional, TYPE_CHECKING
 
 import numpy as np
-from pydantic import Field, TypeAdapter, field_validator
+from pydantic import Field, PositiveFloat, PositiveInt, NonNegativeFloat, TypeAdapter, field_validator
 from pydantic.dataclasses import dataclass
 
 from hexrd.core.experiment import Beam, Experiment, ImageSeries, _pixel_chunks
+
+if TYPE_CHECKING:
+    from scipy.sparse import csr_array
+    from hexrd.core.material.material_data import Material
 
 _FCH5_PARALLEL_MIN_PIXELS = 128 * 1024**2
 
@@ -38,7 +42,7 @@ def _fch5_pixels(group, start, stop, shape, dtype, threshold):
             raise ValueError('frame-cache pixel index is out of bounds')
         ids = np.multiply(indices[:, 0], shape[1], dtype=np.int64)
         ids += indices[:, 1]
-        canonical = np.all(ids[1:] > ids[:-1])
+        canonical = bool(np.all(ids[1:] > ids[:-1]))
     if not canonical:
         frame = csr_array((data, (indices[:, 0], indices[:, 1])), shape=shape, dtype=dtype).tocoo()
         ids, data = frame.row.astype(np.int64) * shape[1] + frame.col, frame.data
@@ -144,7 +148,7 @@ class _AdapterImageSeries(ImageSeries):
                 return series._framelist[i]
             return csr_array(series[i])
 
-        def pixels():
+        def sparse_pixels():
             for i in range(len(self)):
                 check_cancelled()
                 frame = sparse_frame(self._series, i)
@@ -152,7 +156,34 @@ class _AdapterImageSeries(ImageSeries):
                 native._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
                 yield ids, frame.data
 
-        yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
+        yield from _pixel_chunks(sparse_pixels(), row_of_frame, max_pixels)
+
+    def __getstate__(self) -> dict[str, Any]:
+        state = self.__dict__.copy()
+        state.pop('_lock')
+        state['_images'] = None
+        return state
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        self.__dict__.update(state)
+        self._lock = threading.Lock()
+
+    def __getitem__(self, key: int | tuple) -> 'np.ndarray | csr_array':
+        from scipy.sparse import csr_array
+        from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
+
+        adapter = getattr(self._series, '_adapter', None)
+        if isinstance(key, tuple):
+            if isinstance(adapter, FrameCacheImageSeriesAdapter):
+                return self._series[key]
+            result = self[key[0]][key[1:]]
+            return result.toarray() if hasattr(result, 'toarray') else np.asarray(result)
+        if isinstance(adapter, FrameCacheImageSeriesAdapter):
+            return adapter.get_sparse_frame(key)
+        return csr_array(self._series[key])
+
+    def get_region(self, index: int, region: tuple[tuple[int, int], tuple[int, int]]) -> np.ndarray:
+        return self._series.get_region(index, region)
 
     @property
     def images(self):
@@ -372,36 +403,67 @@ class FindOrientations:
                    None if direct is None else DirectSearch.from_dict(direct))
 
 
-def _pair(value):
+def _pair(value: float | list[float] | None) -> list[float] | None:
     return [value, value] if isinstance(value, (int, float)) else value
 
 
-@dataclass(frozen=True, config={'arbitrary_types_allowed': True})
+@dataclass(frozen=True, config={'arbitrary_types_allowed': True, 'allow_inf_nan': False})
 class FitGrainsTolerance:
-    eta: list | None
-    omega: list | None
-    tth: list | None
+    eta: list[PositiveFloat] | None
+    omega: list[PositiveFloat] | None
+    tth: list[PositiveFloat] | None
 
     @classmethod
-    def from_dict(cls, d: dict) -> 'FitGrainsTolerance':
+    def from_dict(cls, d: dict[str, Any]) -> 'FitGrainsTolerance':
         return cls(_pair(d.get('eta')), _pair(d.get('omega')),
                    _pair(d.get('tth')))
 
+    def __post_init__(self) -> None:
+        supplied = [v for v in (self.tth, self.eta, self.omega) if v is not None]
+        if any(not v for v in supplied) or len({len(v) for v in supplied}) > 1:
+            raise ValueError('fit_grains tolerance lists must be nonempty and equal length')
 
-@dataclass(frozen=True, config={'arbitrary_types_allowed': True})
+    def iterations(self) -> list[tuple[float, float, float]]:
+        """Return (two-theta, eta, omega) tolerances in degrees for each pass."""
+        if self.tth is None or self.eta is None or self.omega is None:
+            raise ValueError('fit_grains requires tth, eta, and omega tolerances')
+        return list(zip(self.tth, self.eta, self.omega, strict=True))
+
+
+@dataclass(frozen=True, config={'allow_inf_nan': False})
+class ImageCache:
+    """FCH5 access for fitting; the lazy budget is per image series and process."""
+    mode: Literal['lazy', 'eager'] = 'lazy'
+    max_size_mb: NonNegativeFloat = 1024.
+
+
+@dataclass(frozen=True, config={'arbitrary_types_allowed': True, 'allow_inf_nan': False})
 class FitGrains:
     do_fit: bool
     estimate: str | None
-    npdiv: int
+    npdiv: PositiveInt
     threshold: float | None
     tolerance: FitGrainsTolerance
-    refit: list | None
+    refit: tuple[NonNegativeFloat, NonNegativeFloat] | None
     tth_max: bool | float
     reset_exclusions: bool
-    exclusion_parameters: dict
+    exclusion_parameters: dict[str, float | None]
+    image_cache: ImageCache = Field(default_factory=ImageCache)
+
+    @field_validator('tth_max')
+    @classmethod
+    def validate_tth_max(cls, value: bool | float) -> bool | float:
+        if not isinstance(value, bool) and value <= 0:
+            raise ValueError('tth_max must be positive, true, or false')
+        return value
+
+    @field_validator('refit', mode='before')
+    @classmethod
+    def normalize_refit(cls, value: Any) -> Any:
+        return _pair(value)
 
     @classmethod
-    def from_dict(cls, d: dict, path) -> 'FitGrains':
+    def from_dict(cls, d: dict[str, Any], path: Callable[[str], str]) -> 'FitGrains':
         estimate = d.get('estimate')
         if estimate is not None and not os.path.isabs(estimate):
             estimate = path(estimate)
@@ -412,12 +474,15 @@ class FitGrains:
         return cls(d.get('do_fit', True), estimate, d.get('npdiv', 2),
                    d.get('threshold'),
                    FitGrainsTolerance.from_dict(d.get('tolerance', {})),
-                   _pair(d.get('refit')), d.get('tth_max', True),
-                   d.get('reset_exclusions', True), exclusions)
+                   d.get('refit'), d.get('tth_max', True),
+                   d.get('reset_exclusions', True), exclusions,
+                   ImageCache(**(d.get('image_cache') or {})))
 
 
 class HedmExperiment(Experiment):
     """Shared experiment inputs and settings for HEDM analyses."""
+
+    _active_material: 'Material'
 
     def __init__(self, filename: str, study: int | None = None, *,
                  working_dir: str | None = None, new_file_placement: bool = False):
@@ -510,10 +575,14 @@ class HedmExperiment(Experiment):
             return [self.get_active_material()]
         return super().get_materials()
 
-    def _load_image_series(self, spec):
+    def _load_image_series(self, spec: dict[str, Any]) -> tuple[str | list[str], ImageSeries]:
         panel = spec.get('panel')
         fmt = self.config['image_series'].get('format', 'frame-cache')
-        args = spec.get('args', {})
+        args = dict(spec.get('args', {}))
+        if fmt == 'frame-cache' and args.get('style', 'npz') == 'fch5':
+            cache = ImageCache(**((self.config.get('fit_grains') or {}).get('image_cache') or {}))
+            if cache.mode == 'lazy':
+                args.setdefault('cache_size_mb', cache.max_size_mb)
         if (panel is not None and fmt == 'frame-cache'
                 and args.get('style', 'npz') == 'npz'
                 and str(spec['file']).endswith('.npz')):

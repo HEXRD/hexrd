@@ -1,505 +1,407 @@
-#!/usr/bin/env python2
-# -*- coding: utf-8 -*-
-"""
-Created on Wed Mar 22 19:04:10 2017
+"""Refine grain orientations, positions, and inverse stretches from detector images.
 
-@author: bernier2
+The stages are independently callable: prepare inputs, fit a grain, and write
+results. Multiprocessing only schedules grains; it uses the same fit as serial
+execution. The established ``fit_grains`` tuple return format is preserved.
 """
-import os
+
+from __future__ import annotations
+
 import logging
-import multiprocessing
-import numpy as np
-import timeit
+from multiprocessing import TimeoutError
+from pathlib import Path
+from time import perf_counter
+from typing import Callable, Sequence, cast
 import warnings
 
-from collections import defaultdict
+import numpy as np
+from pydantic.dataclasses import dataclass
+from tqdm import tqdm
 
-from hexrd.core import constants
-from hexrd.core import instrument
-from hexrd.core import rotations
-from .fitting import fitGrain, objFuncFitGrain, gFlag_ref
+from hexrd.core import constants, rotations
+from hexrd.core.imageseries.omega import OmegaImageSeries
+from hexrd.core.instrument import HEDMInstrument
+from hexrd.core.material.crystallography import PlaneData
+from hexrd.core.material.material_data import Material
+from hexrd.hedm.experiment import FitGrains, HedmExperiment
+from hexrd.hedm.fitting.grains import (
+    Reflections,
+    SimulatedReflections,
+    SpotResults,
+    fitGrain,
+    gFlag_ref,
+    objFuncFitGrain,
+)
+from hexrd.hedm.grain_data import (
+    GrainData as GrainData,
+    GrainFit,
+    write_results as write_results,
+)
 
 logger = logging.getLogger(__name__)
-
-# These are file names that were hardwired in the code. I am putting them
-# here so they will be easier to find if we want to make them user inputs
-# at some point later.
-
 OVERLAP_TABLE_FILE = 'overlap_table.npz'
-SPOTS_OUT_FILE = "spots_%05d.out"
+SPOTS_OUT_FILE = 'spots_%05d.out'
+PullSpotsData = tuple[list[bool], SpotResults]
+FitResults = list[GrainFit]
 
 
-# multiprocessing fit funcs
-def fit_grain_FF_init(params):
+@dataclass(frozen=True, config={'arbitrary_types_allowed': True})
+class FitGrainsContext:
+    """Shared, explicit inputs for every grain; angles follow pull_spots units.
+
+    Tolerances are in degrees; eta ranges and the omega period are in radians.
+    The legacy PlaneData object is confined to the pull_spots boundary.
     """
-    Broadcast the fitting parameters as globals for multiprocessing
 
-    Parameters
-    ----------
-    params : dict
-        The dictionary of fitting parameters.
-
-    Returns
-    -------
-    None.
-
-    Notes
-    -----
-    See fit_grain_FF_reduced for specification.
-    """
-    global paramMP
-    paramMP = params
+    plane_data: PlaneData
+    instrument: HEDMInstrument
+    image_series: dict[str, OmegaImageSeries]
+    settings: FitGrains
+    eta_ranges: np.ndarray
+    omega_period: np.ndarray
+    analysis_dir: str
+    write_spots_files: bool = True
+    return_pull_spots_data: bool = False
 
 
-def fit_grain_FF_cleanup():
-    """
-    Tears down the global fitting parameters.
-    """
-    global paramMP
-    del paramMP
+@dataclass(config={'arbitrary_types_allowed': True})
+class GrainFitResult:
+    """One fitted grain and, when requested, its final extracted reflections."""
 
-
-def fit_grain_FF_reduced(grain):
-    """
-    Perform non-linear least-square fit for the specified grain.
-
-    Parameters
-    ----------
-    grain : ndarray
-        A row of the grains table, with the grain ID in its first column.
-
-    Returns
-    -------
-    grain_id : int
-        The grain id.
-    completeness : float
-        The ratio of predicted to measured (observed) Bragg reflections.
+    grain_id: int
+    completeness: float
     chisq: float
-        Figure of merit describing the sum of squared residuals for each Bragg
-        reflection in the form (x, y, omega) normalized by the total number of
-        degrees of freedom.
-    grain_params : array_like
-        The optimized grain parameters
-        [<orientation [3]>, <centroid [3]> <inverse stretch [6]>].
+    parameters: np.ndarray
+    spots: PullSpotsData | None = None
 
-    Notes
-    -----
-    input parameters are
-    [plane_data, instrument, imgser_dict,
-    tth_tol, eta_tol, ome_tol, npdiv, threshold]
+    def as_tuple(self) -> GrainFit:
+        return self.grain_id, self.completeness, self.chisq, self.parameters
+
+
+def prepare_fit_grains(
+    experiment: HedmExperiment,
+    material: Material | None = None,
+    *,
+    write_spots_files: bool = True,
+    return_pull_spots_data: bool = False,
+) -> FitGrainsContext:
+    """Resolve experiment inputs without changing the material's exclusions.
+
+    Library callers retain their supplied material selection. The CLI applies
+    its fit-specific exclusions with :func:`load_fit_material` before this step.
     """
-    grain_id = int(grain[0])
-    plane_data = paramMP['plane_data']
-    instrument = paramMP['instrument']
-    imgser_dict = paramMP['imgser_dict']
-    tth_tol = paramMP['tth_tol']
-    eta_tol = paramMP['eta_tol']
-    ome_tol = paramMP['ome_tol']
-    npdiv = paramMP['npdiv']
-    refit = paramMP['refit']
-    threshold = paramMP['threshold']
-    eta_ranges = paramMP['eta_ranges']
-    ome_period = paramMP['ome_period']
-    analysis_dirname = paramMP['analysis_dirname']
-    prefix = paramMP['spots_filename']
-    spots_filename = None if prefix is None else prefix % grain_id
+    settings = experiment.fit_grains
+    settings.tolerance.iterations()  # Validate required settings before loading data.
+    if settings.threshold is None:
+        raise ValueError('fit_grains.threshold is required')
+    series = experiment.image_series
+    if not series:
+        raise ValueError('fit-grains requires at least one image series')
+    omega_start = next(iter(series.values())).omega[0, 0]
+    return FitGrainsContext(
+        (material or experiment.get_active_material())._material.planeData,
+        experiment.instrument,
+        series,
+        settings,
+        experiment.eta_ranges,
+        np.radians(omega_start + np.array([0.0, 360.0])),
+        str(experiment.analysis_dir),
+        write_spots_files,
+        return_pull_spots_data,
+    )
 
-    return_pull_spots_data: bool = paramMP.get('return_pull_spots_data', False)
 
-    grain_params = grain[3:15]
+def load_fit_material(experiment: HedmExperiment) -> Material:
+    """Apply the CLI's fit-specific HKL selection to the active material."""
+    from hexrd.core.instrument import max_tth
 
-    for tols in zip(tth_tol, eta_tol, ome_tol):
-        complvec, results = instrument.pull_spots(
-            plane_data,
-            grain_params,
-            imgser_dict,
-            tth_tol=tols[0],
-            eta_tol=tols[1],
-            ome_tol=tols[2],
-            npdiv=npdiv,
-            threshold=threshold,
-            eta_ranges=eta_ranges,
-            ome_period=ome_period,
-            dirname=analysis_dirname,
-            filename=spots_filename,
+    material = experiment.get_active_material()
+    settings = experiment.fit_grains
+    exclusions = settings.exclusion_parameters.copy()
+    if settings.tth_max is not False:
+        exclusions['tthmax'] = (
+            max_tth(experiment.instrument)
+            if settings.tth_max is True
+            else np.radians(settings.tth_max)
+        )
+    if settings.reset_exclusions:
+        material._material.planeData.exclude(**exclusions)
+    return material
+
+
+def select_grains(
+    grains_table: np.ndarray, ids_to_refine: Sequence[int] | None = None
+) -> np.ndarray:
+    """Validate a grain table and select IDs in table order, owning the parameters."""
+    table = np.atleast_2d(np.asarray(grains_table, dtype=float))
+    if table.ndim != 2 or table.shape[1] < 15:
+        raise ValueError('grains_table must have at least 15 columns')
+    ids = table[:, 0]
+    if not np.all(np.isfinite(ids) & (ids == np.floor(ids))):
+        raise ValueError('Grain IDs must be finite integers')
+    if len(set(ids)) != len(table):
+        raise ValueError('Grain IDs in grains_table must be unique')
+    if not np.all(np.isfinite(table[:, 3:15])):
+        raise ValueError('Grain parameters must be finite')
+    if ids_to_refine is not None:
+        missing = set(ids_to_refine) - set(ids)
+        if missing:
+            raise ValueError(f'Requested grain IDs not found: {sorted(missing)}')
+        table = table[np.isin(ids, ids_to_refine)]
+    return table.copy()
+
+
+def _fit_and_score(
+    parameters: np.ndarray, reflections: Reflections, context: FitGrainsContext
+) -> tuple[np.ndarray, float]:
+    pd = context.plane_data
+    parameters = fitGrain(
+        parameters, context.instrument, reflections, pd.latVecOps['B'], pd.wavelength
+    )
+    chisq = objFuncFitGrain(
+        parameters[gFlag_ref],
+        parameters,
+        gFlag_ref,
+        context.instrument,
+        reflections,
+        pd.latVecOps['B'],
+        pd.wavelength,
+        context.omega_period,
+        return_value_flag=2,
+    )
+    return parameters, float(cast(float, chisq))
+
+
+def fit_grain(
+    grain_id: int, parameters: np.ndarray, context: FitGrainsContext
+) -> GrainFitResult:
+    """Extract and fit one grain through the tolerance schedule, then refit.
+
+    Input parameters are twelve values: exponential map, centroid, and inverse
+    stretch in Mandel-Voigt order. They are copied, never modified in place.
+    Completeness includes saturated and overlapping spots, as in prior releases.
+    """
+    parameters = np.asarray(parameters, dtype=float).copy()
+    if parameters.shape != (12,) or not np.all(np.isfinite(parameters)):
+        raise ValueError('Grain parameters must be 12 finite values')
+    settings = context.settings
+    if settings.threshold is None:
+        raise ValueError('fit_grains.threshold is required')
+    filename = SPOTS_OUT_FILE % grain_id if context.write_spots_files else None
+    chisq = np.inf
+    for tth, eta, omega in settings.tolerance.iterations():
+        complvec, spots = context.instrument.pull_spots(
+            context.plane_data,
+            parameters,
+            context.image_series,
+            tth_tol=tth,
+            eta_tol=eta,
+            ome_tol=omega,
+            npdiv=settings.npdiv,
+            threshold=settings.threshold,
+            eta_ranges=context.eta_ranges,
+            ome_period=context.omega_period,
+            dirname=context.analysis_dir,
+            filename=filename,
             return_spot_list=False,
             check_only=False,
             interp='nearest',
         )
-
-        culled_results, num_refl_valid, completeness = determine_valid_reflections(
-            results, instrument, analysis_dirname
+        reflections, count, completeness = determine_valid_reflections(
+            spots, context.instrument, context.analysis_dir, grain_id=grain_id
         )
-
-        # ======= DO LEASTSQ FIT =======
-
-        if num_refl_valid <= 12:  # not enough reflections to fit... exit
+        if count <= 12:
             warnings.warn(
-                f'Not enough valid reflections ({num_refl_valid}) to fit, ' f'exiting',
+                f'Not enough valid reflections ({count}) to fit, exiting',
                 RuntimeWarning,
+                stacklevel=2,
             )
-            result = (grain_id, completeness, np.inf, grain_params)
-            if return_pull_spots_data:
-                result += ((complvec, results),)
-            return result
-        else:
-            grain_params = fitGrain(
-                grain_params,
-                instrument,
-                culled_results,
-                plane_data.latVecOps['B'],
-                plane_data.wavelength,
+            chisq = np.inf
+            break
+        parameters, chisq = _fit_and_score(parameters, reflections, context)
+    else:
+        if settings.refit is not None:
+            pd = context.plane_data
+            calculated = cast(
+                SimulatedReflections,
+                objFuncFitGrain(
+                    parameters[gFlag_ref],
+                    parameters,
+                    gFlag_ref,
+                    context.instrument,
+                    reflections,
+                    pd.latVecOps['B'],
+                    pd.wavelength,
+                    context.omega_period,
+                    simOnly=True,
+                    return_value_flag=2,
+                ),
             )
-            # get chisq
-            # TODO: do this while evaluating fit???
-            chisq = objFuncFitGrain(
-                grain_params[gFlag_ref],
-                grain_params,
-                gFlag_ref,
-                instrument,
-                culled_results,
-                plane_data.latVecOps['B'],
-                plane_data.wavelength,
-                ome_period,
-                simOnly=False,
-                return_value_flag=2,
+            refined, count = refine_valid_reflections(
+                reflections,
+                calculated,
+                context.instrument,
+                context.image_series,
+                settings.refit,
             )
-
-    if refit is not None:
-        # first get calculated x, y, ome from previous solution
-        # NOTE: this result is a dict
-        xyo_det_fit_dict = objFuncFitGrain(
-            grain_params[gFlag_ref],
-            grain_params,
-            gFlag_ref,
-            instrument,
-            culled_results,
-            plane_data.latVecOps['B'],
-            plane_data.wavelength,
-            ome_period,
-            simOnly=True,
-            return_value_flag=2,
-        )
-
-        culled_results_r, num_refl_valid = refine_valid_reflections(
-            culled_results, xyo_det_fit_dict, instrument, imgser_dict, refit
-        )
-
-        # only execute fit if left with enough reflections
-        if num_refl_valid > 12:
-            grain_params = fitGrain(
-                grain_params,
-                instrument,
-                culled_results_r,
-                plane_data.latVecOps['B'],
-                plane_data.wavelength,
-            )
-            # get chisq
-            # TODO: do this while evaluating fit???
-            chisq = objFuncFitGrain(
-                grain_params[gFlag_ref],
-                grain_params,
-                gFlag_ref,
-                instrument,
-                culled_results_r,
-                plane_data.latVecOps['B'],
-                plane_data.wavelength,
-                ome_period,
-                simOnly=False,
-                return_value_flag=2,
-            )
-    result = (grain_id, completeness, chisq, grain_params)
-    if return_pull_spots_data:
-        result += ((complvec, results),)
-    return result
+            if count > 12:
+                parameters, chisq = _fit_and_score(parameters, refined, context)
+    return GrainFitResult(
+        grain_id,
+        completeness,
+        chisq,
+        parameters,
+        (
+            cast(PullSpotsData, (complvec, spots))
+            if context.return_pull_spots_data
+            else None
+        ),
+    )
 
 
-def determine_valid_reflections(results, instrument, analysis_dirname):
-    """Process results from `pull_spots()`
+def determine_valid_reflections(
+    results: SpotResults,
+    instrument: HEDMInstrument,
+    analysis_dirname: str | Path,
+    *,
+    grain_id: int | None = None,
+) -> tuple[SpotResults, int, float]:
+    """Cull invalid, saturated, and overlapping spots; report legacy completeness.
 
-    PARAMETERS
-    ----------
-    results: dict
-       output from `pull_spots()`
-    instrument:
-       the HEDM instrument
-    analysis_dirname: str or Path
-       the analysis output directory
-
-    RETURNS
-    -------
-    culled_results: dict
-       spot information for valid reflections
+    The returned count and completeness count detected peaks before saturation
+    and overlap exclusions, preserving the established fitting cutoff.
     """
-
-    culled_results = dict.fromkeys(results)
-    num_refl_tot = 0
-    num_refl_valid = 0
-    for det_key in culled_results:
-        panel = instrument.detectors[det_key]
-
-        '''
-        grab panel results:
-            peak_id
-            hkl_id
-            hkl
-            sum_int
-            max_int,
-            pred_angs,
-            meas_angs,
-            meas_xy
-        '''
-        presults = results[det_key]
-        nrefl = len(presults)
-
-        # make data arrays
-        refl_ids = np.empty(nrefl)
-        max_int = np.empty(nrefl)
-        for i, spot_data in enumerate(presults):
-            refl_ids[i] = spot_data[0]
-            max_int[i] = spot_data[4]
-
-        valid_refl_ids = refl_ids >= 0
-
-        # find unsaturated spots on this panel
-        unsat_spots = np.ones(len(valid_refl_ids), dtype=bool)
+    culled: SpotResults = {}
+    total = found = 0
+    for name, spots in results.items():
+        panel = instrument.detectors[name]
+        ids = np.array([spot[0] for spot in spots])
+        valid = ids >= 0
+        keep = valid.copy()
         if panel.saturation_level is not None:
-            unsat_spots[valid_refl_ids] = (
-                max_int[valid_refl_ids] < panel.saturation_level
-            )
-
-        idx = np.logical_and(valid_refl_ids, unsat_spots)
-
-        # if an overlap table has been written, load it and use it
-        overlaps = np.zeros_like(idx, dtype=bool)
-        try:
-            ot = np.load(
-                os.path.join(
-                    analysis_dirname,
-                    os.path.join(det_key, OVERLAP_TABLE_FILE),
-                )
-            )
-            for key in ot.keys():
-                for this_table in ot[key]:
-                    these_overlaps = np.where(this_table[:, 0] == grain_id)[0]
-                    if len(these_overlaps) > 0:
-                        mark_these = np.array(this_table[these_overlaps, 1], dtype=int)
-                        otidx = [np.where(refl_ids == mt)[0] for mt in mark_these]
-                        overlaps[otidx] = True
-            idx = np.logical_and(idx, ~overlaps)
-            # logger.info("found overlap table for '%s'", det_key)
-        except (IOError, IndexError):
-            # logger.info("no overlap table found for '%s'", det_key)
-            pass
-
-        # attach to proper dict entry
-        # FIXME: want to avoid looping again here
-        culled_results[det_key] = [presults[i] for i in np.where(idx)[0]]
-        num_refl_tot += len(valid_refl_ids)
-        num_refl_valid += sum(valid_refl_ids)
-        # now we have culled data
-
-    # CAVEAT: completeness from pullspots only; incl saturated and overlaps
-    # <JVB 2015-12-15>
-    try:
-        completeness = num_refl_valid / float(num_refl_tot)
-    except ZeroDivisionError:
+            intensities = np.array([spot[4] for spot in spots])
+            keep[valid] &= intensities[valid] < panel.saturation_level
+        path = Path(analysis_dirname) / name / OVERLAP_TABLE_FILE
+        if path.exists():
+            if grain_id is None:
+                raise ValueError('grain_id is required when using an overlap table')
+            with np.load(path) as tables:
+                for group in tables.values():
+                    for table in group:
+                        keep &= ~np.isin(ids, table[table[:, 0] == grain_id, 1])
+        culled[name] = [spots[i] for i in np.flatnonzero(keep)]
+        total += len(spots)
+        found += int(np.count_nonzero(valid))
+    if total == 0:
         raise RuntimeError(
-            "simulated number of relfections is 0; "
-            + "check instrument config or grain parameters"
+            'simulated number of reflections is 0; '
+            'check instrument config or grain parameters'
         )
-
-    return culled_results, num_refl_valid, completeness
+    return culled, found, found / float(total)
 
 
 def refine_valid_reflections(
-    culled_results: dict,
-    xyo_det_fit_dict: dict,
-    instrument: instrument.HEDMInstrument,
-    imgser_dict: dict,
+    culled_results: SpotResults,
+    xyo_det_fit_dict: SimulatedReflections,
+    instrument: HEDMInstrument,
+    imgser_dict: dict[str, OmegaImageSeries],
     refit: tuple[float, float],
-) -> tuple[dict, int]:
-    """Refine valid reflections list using pixel distances
-
-    Parameters
-    ----------
-    culled_results, xyo_det_fit_dict, instrument, imgser_dict, refit
-
-    Returns
-    -------
-    culled_results_r, num_refl_valid
-    """
-    tol_xy, tol_ome = refit
-
-    # make dict to contain new culled results
-    culled_results_r = defaultdict(list)
-    num_refl_valid = 0
-    for det_key, presults in culled_results.items():
-        if not presults:
+) -> tuple[SpotResults, int]:
+    """Retain centroids within pixel and omega-step tolerances of the fit."""
+    refined: SpotResults = {}
+    count = 0
+    ims = next(iter(imgser_dict.values()))
+    omega_step = sum(np.array([-1, 1]) * ims.metadata['omega'][0, :])
+    for name, spots in culled_results.items():
+        if not spots:
             continue
-
-        panel = instrument.detectors[det_key]
-        xyo_det_fit = xyo_det_fit_dict[det_key]
-
-        ims = next(iter(imgser_dict.values()))  # grab first for the omes
-        ome_step = sum(np.array([-1, 1]) * ims.metadata['omega'][0, :])
-
-        x = presults[0]
-        xyo_det = np.atleast_2d(np.vstack([np.r_[x[7], x[6][-1]] for x in presults]))
-
-        xpix_tol = tol_xy * panel.pixel_size_col
-        ypix_tol = tol_xy * panel.pixel_size_row
-        fome_tol = tol_ome * ome_step
-
-        # define difference vectors for spot fits
-        x_diff = abs(xyo_det[:, 0] - xyo_det_fit['calc_xy'][:, 0])
-        y_diff = abs(xyo_det[:, 1] - xyo_det_fit['calc_xy'][:, 1])
-        ome_diff = np.degrees(
-            rotations.angularDifference(xyo_det[:, 2], xyo_det_fit['calc_omes'])
+        panel = instrument.detectors[name]
+        calculated = xyo_det_fit_dict[name]
+        calculated_xy = calculated['calc_xy']
+        if calculated_xy is None:
+            raise ValueError(f'Missing fitted centroids for detector {name}')
+        measured = np.atleast_2d(np.vstack([np.r_[s[7], s[6][-1]] for s in spots]))
+        xdiff = abs(measured[:, 0] - calculated_xy[:, 0])
+        ydiff = abs(measured[:, 1] - calculated_xy[:, 1])
+        odiff = np.degrees(
+            rotations.angularDifference(measured[:, 2], calculated['calc_omes'])
         )
+        keep = (
+            (xdiff <= refit[0] * panel.pixel_size_col)
+            & (ydiff <= refit[0] * panel.pixel_size_row)
+            & (odiff <= refit[1] * omega_step)
+        )
+        refined[name] = [spots[i] for i in np.flatnonzero(keep)]
+        count += int(np.count_nonzero(keep))
+    return refined, count
 
-        # filter out reflections with centroids more than
-        # a pixel and delta omega away from predicted value
-        idx_new = (x_diff <= xpix_tol) & (y_diff <= ypix_tol) & (ome_diff <= fome_tol)
 
-        # attach to proper dict entry
-        culled_results_r[det_key] = [presults[i] for i in np.where(idx_new)[0]]
+_worker_context: FitGrainsContext | None = None
 
-        num_refl_valid += sum(idx_new)
 
-    return culled_results_r, num_refl_valid
+def _initialize_worker(context: FitGrainsContext) -> None:
+    global _worker_context
+    _worker_context = context
+
+
+def _fit_worker(row: np.ndarray) -> GrainFitResult:
+    assert _worker_context is not None
+    return fit_grain(int(row[0]), row[3:15], _worker_context)
 
 
 def fit_grains(
-    experiment,
-    grains_table,
-    material=None,
-    show_progress=False,
-    ids_to_refine=None,
-    write_spots_files=True,
-    check_if_canceled_func=None,
+    experiment: HedmExperiment,
+    grains_table: np.ndarray,
+    material: Material | None = None,
+    show_progress: bool = False,
+    ids_to_refine: Sequence[int] | None = None,
+    write_spots_files: bool = True,
+    check_if_canceled_func: Callable[[], bool] | None = None,
     return_pull_spots_data: bool = False,
-):
+) -> FitResults | tuple[FitResults, dict[int, PullSpotsData]] | None:
+    """Fit selected grain IDs, returning tuples in input table order.
+
+    With ``return_pull_spots_data``, also return final spot data keyed by grain
+    ID. Cancellation returns None and terminates and joins all workers. A cancel
+    callback forces process execution so an in-flight grain can be interrupted.
     """
-    Performs optimization of grain parameters.
-
-    operates on a single HEDM config block
-
-    The `check_if_canceled_func` has the following signature:
-
-        check_if_canceled_func() -> bool
-
-    If it returns `True`, it indicates that fit_grains should be canceled.
-    This is done by terminating the multiprocessing processes.
-
-    If `check_if_canceled_func` is set, multiprocessing will be performed,
-    even if there is only one grain or one process, so that it will be
-    cancelable.
-    """
-    grains_table = np.atleast_2d(grains_table)
-    grain_ids = set(grains_table[:, 0])
-    if len(grain_ids) != len(grains_table):
-        raise ValueError('Grain IDs in grains_table must be unique')
-    if ids_to_refine is not None:
-        missing_ids = set(ids_to_refine) - grain_ids
-        if missing_ids:
-            raise ValueError(f'Requested grain IDs not found: {sorted(missing_ids)}')
-        grains_table = grains_table[np.isin(grains_table[:, 0], ids_to_refine)]
-
-    # grab imageseries dict
-    imsd = experiment.image_series
-
-    # grab instrument
-    instr = experiment.instrument
-
-    # grab eta ranges and ome_period
-    eta_ranges = experiment.eta_ranges
-
-    # handle omega period
-    # !!! we assume all detector ims have the same ome ranges, so any will do!
-    oims = next(iter(imsd.values()))
-    ome_period = np.radians(oims.omega[0, 0] + np.r_[0.0, 360.0])
-
-    # number of processes
-    ncpus = experiment.max_workers
-
-    # threshold for fitting
-    threshold = experiment.fit_grains.threshold
-
-    if material is None:
-        material = experiment.get_active_material()
-
-    spots_filename = SPOTS_OUT_FILE if write_spots_files else None
-    params = dict(
-        plane_data=material._material.planeData,
-        instrument=instr,
-        imgser_dict=imsd,
-        tth_tol=experiment.fit_grains.tolerance.tth,
-        eta_tol=experiment.fit_grains.tolerance.eta,
-        ome_tol=experiment.fit_grains.tolerance.omega,
-        npdiv=experiment.fit_grains.npdiv,
-        refit=experiment.fit_grains.refit,
-        threshold=threshold,
-        eta_ranges=eta_ranges,
-        ome_period=ome_period,
-        analysis_dirname=experiment.analysis_dir,
-        spots_filename=spots_filename,
+    table = select_grains(grains_table, ids_to_refine)
+    if not len(table):
+        return ([], {}) if return_pull_spots_data else []
+    context = prepare_fit_grains(
+        experiment,
+        material,
+        write_spots_files=write_spots_files,
         return_pull_spots_data=return_pull_spots_data,
     )
-
-    # =====================================================================
-    # EXECUTE MP FIT
-    # =====================================================================
-
-    # DO FIT!
-    if (len(grains_table) == 1 or ncpus == 1) and not check_if_canceled_func:
-        logger.info("\tstarting serial fit")
-        start = timeit.default_timer()
-        fit_grain_FF_init(params)
-        fit_results = list(map(fit_grain_FF_reduced, grains_table))
-        fit_grain_FF_cleanup()
-        elapsed = timeit.default_timer() - start
-    else:
-        nproc = min(ncpus, len(grains_table))
-        chunksize = max(1, len(grains_table) // ncpus)
-
-        if constants.mp_context.get_start_method() == 'fork':
-            # For frame cache, we need to load in all of the data up-front
-            # so it can use fork multiprocessing to share with the other
-            # processes. Otherwise, every process will load in the data on
-            # its own. Accessing one frame in the imageseries is currently
-            # all we need to do to trigger frame caches to load in all the data.
-            for ims in imsd.values():
-                ims[0]
-
-        logger.info(
-            "\tstarting fit on %d processes with chunksize %d", nproc, chunksize
-        )
-        start = timeit.default_timer()
-        pool = constants.mp_context.Pool(nproc, fit_grain_FF_init, (params,))
-        try:
-            async_result = pool.map_async(
-                fit_grain_FF_reduced,
-                grains_table,
-                chunksize=chunksize,
-            )
-            while not async_result.ready():
-                if check_if_canceled_func and check_if_canceled_func():
-                    logger.info('Fit grains canceled.')
-                    # Perform an early return if we need to cancel.
-                    return None
-
-                async_result.wait(0.25)
-
-            fit_results = async_result.get()
-            pool.close()
-        finally:
-            pool.terminate()
-            pool.join()
-        elapsed = timeit.default_timer() - start
-    logger.info("fitting took %f seconds", elapsed)
+    started = perf_counter()
+    workers = min(experiment.max_workers, len(table))
+    with tqdm(total=len(table), unit='grain', disable=not show_progress) as progress:
+        if workers == 1 and check_if_canceled_func is None:
+            results = []
+            for row in table:
+                results.append(fit_grain(int(row[0]), row[3:15], context))
+                progress.update()
+        else:
+            if constants.mp_context.get_start_method() == 'fork':
+                for series in context.image_series.values():
+                    series[0]  # Share decoded frame caches through copy-on-write.
+            with constants.mp_context.Pool(
+                workers, _initialize_worker, (context,)
+            ) as pool:
+                pending = pool.imap(_fit_worker, table, chunksize=1)
+                results = []
+                while len(results) < len(table):
+                    if check_if_canceled_func and check_if_canceled_func():
+                        logger.info('Fit grains canceled.')
+                        return None
+                    try:
+                        results.append(pending.next(timeout=0.25))
+                    except TimeoutError:
+                        continue
+                    progress.update()
+    logger.info('fitting took %f seconds', perf_counter() - started)
+    fits = [result.as_tuple() for result in results]
     if return_pull_spots_data:
-        spots_data = {result[0]: result[4] for result in fit_results}
-        fit_results = [result[:4] for result in fit_results]
-        return fit_results, spots_data
-    return fit_results
+        return fits, {r.grain_id: r.spots for r in results if r.spots is not None}
+    return fits

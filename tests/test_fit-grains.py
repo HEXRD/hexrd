@@ -12,7 +12,6 @@ from hexrd.core import rotations as rot
 from hexrd.hedm.experiment import HedmExperiment
 from hexrd.hedm.fitgrains import fit_grains
 
-
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
@@ -69,9 +68,13 @@ def test_config(single_ge_config_path, single_ge_include_path, request):
     experiment = HedmExperiment(str(single_ge_config_path))
     if request.param == 'objects':
         experiment = HedmExperiment.from_objects(
-            experiment.instrument, experiment.image_series,
-            experiment.get_active_material()._material.planeData, experiment.config)
+            experiment.instrument,
+            experiment.image_series,
+            experiment.get_active_material()._material.planeData,
+            experiment.config,
+        )
     return experiment
+
 
 def compare_grain_fits(
     fit_grain_params, ref_grain_params, mtol=1.0e-4, ctol=1.0e-3, vtol=1.0e-4
@@ -136,17 +139,24 @@ def compare_grain_fits(
         ii += 1
     return cresult
 
+
 def test_fit_grains(
     single_ge_include_path,
     test_config,
     grains_file_path,
     grains_reference_file_path,
     monkeypatch,
+    test_data_dir,
 ):
     monkeypatch.chdir(single_ge_include_path)
 
     grains_table = np.loadtxt(grains_reference_file_path, ndmin=2)
-    ref_grain_params = grains_table[:, 3:15]
+    # Capture of the pre-refactor workflow at c40a4ab6. The old fitter mutated
+    # grains_table, so comparing a view of it with the fit was a tautology.
+    with np.load(test_data_dir / 'fit_grains_pipeline/ruby.npz') as baseline:
+        np.testing.assert_array_equal(grains_table, baseline['initial'])
+        expected = baseline['fitted']
+    initial = grains_table.copy()
     gresults = fit_grains(
         test_config,
         grains_table,
@@ -155,15 +165,9 @@ def test_fit_grains(
         write_spots_files=False,
     )
 
-    cresult = compare_grain_fits(
-        np.vstack([i[-1] for i in gresults]),
-        ref_grain_params,
-        mtol=1.0e-4,
-        ctol=1.0e-3,
-        vtol=1.0e-4,
-    )
-
-    assert cresult
+    np.testing.assert_array_equal(grains_table, initial)
+    actual = np.vstack([np.r_[row[:3], row[3]] for row in gresults])
+    np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
 
 
 @pytest.mark.parametrize('workers', [1, 2])
@@ -183,8 +187,8 @@ def test_fit_grains_noncontiguous_ids(
 
     for selection in (None, [3]):
         results = fit_grains(
-            test_config, table.copy(), ids_to_refine=selection,
-            write_spots_files=False)
+            test_config, table.copy(), ids_to_refine=selection, write_spots_files=False
+        )
         assert [row[0] for row in results] == ([7, 3] if selection is None else [3])
         assert compare_grain_fits(results[-1][-1], reference[3:15], ctol=2e-3)
 
@@ -244,9 +248,7 @@ def test_fit_grains_return_pull_spots_data(
 
             for spot in det_results:
                 # Each spot should have 9 elements (including pred_xy)
-                assert len(spot) == 9, (
-                    f'Expected 9 elements per spot, got {len(spot)}'
-                )
+                assert len(spot) == 9, f'Expected 9 elements per spot, got {len(spot)}'
 
                 peak_id = spot[0]
                 hkl = spot[2]
@@ -270,3 +272,29 @@ def test_fit_grains_return_pull_spots_data(
 
                 assert isinstance(pred_xy, np.ndarray)
                 assert pred_xy.shape == (2,)
+
+
+def test_fit_grains_spawn(
+    single_ge_include_path: Path,
+    test_config: HedmExperiment,
+    grains_reference_file_path: Path,
+    test_data_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import multiprocessing as mp
+    from hexrd.hedm import fitgrains
+
+    monkeypatch.chdir(single_ge_include_path)
+    monkeypatch.setattr(fitgrains.constants, 'mp_context', mp.get_context('spawn'))
+    test_config.max_workers = 2
+    table = np.repeat(np.loadtxt(grains_reference_file_path, ndmin=2), 2, axis=0)
+    table[:, 0] = [7, 3]
+    children = {p.pid for p in mp.active_children()}
+    fits = fit_grains(test_config, table, write_spots_files=False)
+    assert [r[0] for r in fits] == [7, 3]
+    with np.load(test_data_dir / 'fit_grains_pipeline/ruby.npz') as reference:
+        for row in fits:
+            np.testing.assert_allclose(
+                row[3], reference['fitted'][0, 3:15], rtol=1e-10, atol=1e-12
+            )
+    assert {p.pid for p in mp.active_children()} == children
