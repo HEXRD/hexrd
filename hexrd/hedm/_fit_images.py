@@ -20,6 +20,7 @@ from hexrd.core.imageseries.imageseriesabc import RegionType
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
 from hexrd.core.imageseries.load._fch5 import _column_reader, compact_frame
 from hexrd.core.imageseries.omega import OmegaImageSeries
+from hexrd.hedm._progress import activity, check_cancelled
 from hexrd.hedm.experiment import HedmExperiment, _AdapterImageSeries
 
 
@@ -284,6 +285,7 @@ def _build_foreground(
     directory: Path,
     threshold: float,
     canceled: Callable[[], bool | None] | None,
+    detector: str | None = None,
 ) -> _Foreground | None:
     group = view._datasets()
     indices, data, frames = (group[k] for k in ('indices', 'data', 'frame_ids'))
@@ -340,6 +342,8 @@ def _build_foreground(
             ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 1))
         )
         for first in range(0, len(view), 24):
+            if detector is not None:
+                activity(f'{detector} · indexing frame {first + 1:,} of {len(view):,}')
             for frame in pool.map(read, range(first, min(first + 24, len(view)))):
                 if canceled and canceled():
                     raise _FitCanceled
@@ -368,8 +372,6 @@ def _exchange(adapter: FrameCacheImageSeriesAdapter, threshold: float) -> tuple[
 def indexed_frames(experiment: HedmExperiment, series: _AdapterImageSeries, rows: np.ndarray,
                    threshold: float, chunk_size: int) -> Iterator[tuple[np.ndarray, ...]]:
     """Yield map pixels and publish a single-use index for the following fit."""
-    from hexrd.hedm._progress import check_cancelled
-
     settings = experiment.fit_grains
     adapter = getattr(series._series, '_adapter', None)
     cut = settings.threshold
@@ -447,6 +449,7 @@ def foreground_cache(
     with ExitStack() as stack:
         result = series.copy()
         for name, omega in series.items():
+            activity(f'{name} · {len(omega):,} frames')
             view = getattr(omega, '_adapter', None)
             if not (
                 enabled
@@ -464,7 +467,9 @@ def foreground_cache(
                 cached = _claim_index(omega, view.frame_cache, threshold, stack)
                 if cached is None:
                     scratch = Path(stack.enter_context(TemporaryDirectory(prefix='hexrd-fit-')))
-                    cached = _build_foreground(view, scratch / 'pixels', threshold, canceled)
+                    cached = _build_foreground(view, scratch / 'pixels', threshold, canceled, name)
+                else:
+                    activity(f'{name} · reused foreground index for {len(omega):,} frames')
             except _FitCanceled:
                 yield None
                 return

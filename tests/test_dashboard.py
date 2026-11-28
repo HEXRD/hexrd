@@ -96,3 +96,77 @@ assert dashboard.stages['Material'].status == 'done'
         capture_output=True, text=True, timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_fit_dashboard_updates_between_studies() -> None:
+    import asyncio
+    from threading import Event
+
+    from textual.widgets import DataTable, Static
+    from hexrd.hedm._dashboard import WorkflowDashboard
+    from hexrd.hedm._progress import Dashboard, diagnostic, progress_bar, report_fit, stage
+
+    dashboard = Dashboard(fitting=True)
+    advance = Event()
+
+    def workflow() -> None:
+        dashboard.start()
+        try:
+            for i in (1, 2):
+                dashboard.begin_analysis(f'Study {i}')
+                with stage('Initial grains'), stage('Clustering'):
+                    pass  # Indexing can supply the initial table.
+                with stage('Fit grains'), progress_bar(total=i, unit='grain') as progress:
+                    for grain in range(i):
+                        report_fit(i * 10 + grain, 0.75, 1e-6)
+                        progress.update()
+                    if i == 1:
+                        assert advance.wait(10)
+                with stage('Write results'):
+                    diagnostic('Mean completeness', '75.0%')
+        finally:
+            dashboard.close()
+
+    app = WorkflowDashboard(dashboard, workflow, 'study.yml')
+
+    async def interact() -> None:
+        async with app.run_test(size=(90, 30)) as pilot:
+            grains = app.query_one('#grains', DataTable)
+            try:
+                async with asyncio.timeout(10):
+                    while not grains.row_count:
+                        await pilot.pause(0.05)
+                assert app.sub_title == 'FIT GRAINS'
+                assert grains.get_row_at(0) == ['10', '75.0%', '1e-06']
+                assert '1 / 1 grain' in str(app.query_one('#counts', Static).render())
+            finally:
+                advance.set()
+            async with asyncio.timeout(10):
+                while not app.presented:
+                    await pilot.pause(0.05)
+            assert app.failure is None
+            assert [grains.get_row_at(i)[0] for i in range(grains.row_count)] == ['21', '20']
+            assert 'Study 2' in str(app.query_one('#config', Static).render())
+            assert '75.0%' in str(app.query_one('#throughput', Static).render())
+            await pilot.press('q')
+
+    asyncio.run(interact())
+
+
+@pytest.mark.parametrize('quiet, plain, stdin, stderr, term', [
+    (True, False, True, True, 'xterm'), (False, True, True, True, 'xterm'),
+    (False, False, False, True, 'xterm'), (False, False, True, False, 'xterm'),
+    (False, False, True, True, 'dumb'),
+])
+def test_fit_cli_batch_modes(monkeypatch, quiet, plain, stdin, stderr, term) -> None:
+    from argparse import Namespace
+    from hexrd.hedm.cli import fit_grains
+
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: stdin)
+    monkeypatch.setattr(sys.stderr, 'isatty', lambda: stderr)
+    monkeypatch.setenv('TERM', term)
+    workflow = Mock()
+    monkeypatch.setattr(fit_grains, '_execute', workflow)
+    args = Namespace(quiet=quiet, no_tui=plain)
+    fit_grains.execute(args, None)
+    workflow.assert_called_once_with(args, None)

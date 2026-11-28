@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack, closing
 from dataclasses import replace
 
 import logging
 from multiprocessing import TimeoutError
 from pathlib import Path
 from time import perf_counter
-from typing import Callable, Sequence, cast
+from typing import Callable, Generator, Sequence, cast
 import warnings
 
 import numpy as np
 from pydantic.dataclasses import dataclass
-from tqdm import tqdm
 
 from hexrd.core import constants, rotations
 from hexrd.core.imageseries.omega import OmegaImageSeries
+from hexrd.hedm._progress import activity, progress_bar, report_fit, stage
 from hexrd.hedm._fit_images import fit_image_series, foreground_cache
 from hexrd.core.instrument import HEDMInstrument
 from hexrd.core.material.crystallography import PlaneData
@@ -329,6 +330,29 @@ def _fit_worker(row: np.ndarray) -> GrainFitResult:
     return fit_grain(int(row[0]), row[3:15], _worker_context)
 
 
+def _fit_rows(table: np.ndarray, context: FitGrainsContext, workers: int,
+              canceled: Callable[[], bool] | None) -> Generator[GrainFitResult, None, None]:
+    if workers == 1 and canceled is None:
+        for row in table:
+            yield fit_grain(int(row[0]), row[3:15], context)
+        return
+    if constants.mp_context.get_start_method() == 'fork':
+        for series in context.image_series.values():
+            adapter = getattr(series, '_adapter', None)
+            if getattr(adapter, '_budget', 0) is None:
+                series[0]  # Share eager frames through copy-on-write.
+    with constants.mp_context.Pool(workers, _initialize_worker, (context,)) as pool:
+        pending = pool.imap(_fit_worker, table, chunksize=1)
+        remaining = len(table)
+        while remaining and (canceled is None or not canceled()):
+            try:
+                result = pending.next(timeout=0.25)
+            except TimeoutError:
+                continue
+            remaining -= 1
+            yield result
+
+
 def fit_grains(
     experiment: HedmExperiment,
     grains_table: np.ndarray,
@@ -347,48 +371,40 @@ def fit_grains(
     """
     table = select_grains(grains_table, ids_to_refine)
     if not len(table):
+        for name in ('Detector images', 'Fit grains'):
+            with stage(name):
+                activity('No grains selected')
         return ([], {}) if return_pull_spots_data else []
-    context = prepare_fit_grains(
-        experiment,
-        material,
-        write_spots_files=write_spots_files,
-        return_pull_spots_data=return_pull_spots_data,
-    )
     started = perf_counter()
-    workers = min(experiment.max_workers, len(table))
-    with foreground_cache(
-        context.image_series,
-        context.settings.require_threshold(),
-        len(table) >= 16,
-        check_if_canceled_func,
-    ) as images:
-        if images is None or (check_if_canceled_func and check_if_canceled_func()):
-            logger.info('Fit grains canceled.')
-            return None
-        context = replace(context, image_series=images)
-        with tqdm(table, unit='grain', disable=not show_progress) as progress:
-            if workers == 1 and check_if_canceled_func is None:
-                results = [fit_grain(int(row[0]), row[3:15], context) for row in progress]
-            else:
-                if constants.mp_context.get_start_method() == 'fork':
-                    for series in context.image_series.values():
-                        adapter = getattr(series, '_adapter', None)
-                        if getattr(adapter, '_budget', 0) is None:
-                            series[0]  # Share eager frames through copy-on-write.
-                with constants.mp_context.Pool(
-                    workers, _initialize_worker, (context,)
-                ) as pool:
-                    pending = pool.imap(_fit_worker, table, chunksize=1)
-                    results = []
-                    while len(results) < len(table):
-                        if check_if_canceled_func and check_if_canceled_func():
-                            logger.info('Fit grains canceled.')
-                            return None
-                        try:
-                            results.append(pending.next(timeout=0.25))
-                        except TimeoutError:
-                            continue
-                        progress.update()
+    with ExitStack() as stack:
+        with stage('Detector images'):
+            context = prepare_fit_grains(
+                experiment, material, write_spots_files=write_spots_files,
+                return_pull_spots_data=return_pull_spots_data,
+            )
+            images = stack.enter_context(foreground_cache(
+                context.image_series, context.settings.require_threshold(),
+                len(table) >= 16, check_if_canceled_func,
+            ))
+            if images is None or (check_if_canceled_func and check_if_canceled_func()):
+                logger.info('Fit grains canceled.')
+                return None
+            context = replace(context, image_series=images)
+        workers = min(experiment.max_workers, len(table))
+        with (
+            stage('Fit grains'),
+            closing(_fit_rows(table, context, workers, check_if_canceled_func)) as rows,
+            progress_bar(total=len(table), unit='grain', disable=not show_progress) as progress,
+        ):
+            activity(f'Workers: {workers} · Tolerance passes: {len(context.settings.tolerance.iterations())}')
+            results = []
+            for result in rows:
+                results.append(result)
+                report_fit(result.grain_id, result.completeness, result.chisq)
+                progress.update()
+            if len(results) < len(table):
+                logger.info('Fit grains canceled.')
+                return None
     logger.info('fitting took %f seconds', perf_counter() - started)
     fits = [result.as_tuple() for result in results]
     if return_pull_spots_data:

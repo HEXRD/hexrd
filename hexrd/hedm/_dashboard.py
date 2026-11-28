@@ -1,5 +1,6 @@
-"""Textual presentation, imported only for interactive find-orientations runs."""
+"""Textual presentation, imported only for interactive HEDM workflows."""
 
+from collections.abc import Callable
 from dataclasses import replace
 import multiprocessing as mp
 import threading
@@ -8,13 +9,16 @@ from time import monotonic
 import psutil
 from rich.text import Text
 from rich.traceback import Traceback
+from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.widgets import Button, DataTable, Footer, Header, Label, ProgressBar, RichLog, Static
 
+from hexrd.hedm._progress import Dashboard
 
-def _memory_usage():
+
+def _memory_usage() -> tuple[int, int]:
     """Resident bytes for HEXRD and its children, apportioning shared pages when supported."""
     process = psutil.Process()
     used = 0
@@ -30,7 +34,7 @@ def _memory_usage():
     return used, psutil.virtual_memory().total
 
 
-class OrientationDashboard(App):
+class WorkflowDashboard(App):
     TITLE = 'HEXRD'
     SUB_TITLE = 'FIND ORIENTATIONS'
     AUTO_FOCUS = '#events'
@@ -66,7 +70,7 @@ class OrientationDashboard(App):
     #memory-label { width: auto; padding-right: 2; color: #91a5be; }
     #memory-bar { width: 1fr; }
     #data { height: 1fr; min-height: 5; margin: 0 1; }
-    #reflections { width: 2fr; border: round #24425a; padding: 0 1; }
+    .results { width: 2fr; border: round #24425a; padding: 0 1; }
     #events { width: 3fr; height: 1fr; border: round #24425a; }
     RichLog { background: #0d1628; }
     #status { height: 1; padding: 0 2; color: #91a5be; }
@@ -79,18 +83,21 @@ class OrientationDashboard(App):
     .short #panels { height: 9; }
     """
 
-    def __init__(self, dashboard, workflow, config):
+    def __init__(self, dashboard: Dashboard, workflow: Callable[[], None], config: str) -> None:
         super().__init__()
         self._startup_lock = mp.get_context('spawn').RLock()
         self.dashboard = dashboard
+        if dashboard.fitting:
+            self.sub_title = 'FIT GRAINS'
         self.workflow = workflow
         self.config = config
         self.finished = threading.Event()
-        self.failure = None
-        self.selected = None
-        self.ended = None
+        self.failure: BaseException | None = None
+        self.selected: str | None = None
+        self.ended: float | None = None
         self.presented = False
-        self.reflection_rows = None
+        self.recent_grains: tuple[tuple[int, float, float], ...] = ()
+        self.reflection_rows: dict[tuple[int, ...], tuple[str, ...]] | None = None
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=True, icon='◆')
@@ -113,7 +120,7 @@ class OrientationDashboard(App):
             yield Static('HEXRD RAM', id='memory-label', markup=False)
             yield ProgressBar(id='memory-bar', total=100, show_eta=False)
         with Horizontal(id='data'):
-            yield DataTable(id='reflections', cursor_type='none')
+            yield DataTable(id='grains' if self.dashboard.fitting else 'reflections', classes='results', cursor_type='none')
             yield RichLog(id='events', max_lines=500, wrap=True, min_width=1)
         yield Static('Select a stage to inspect it · f returns to live progress',
                      id='status', markup=False)
@@ -124,19 +131,27 @@ class OrientationDashboard(App):
             yield Button('Cancel run', id='cancel', variant='error')
         yield Footer()
 
-    def on_mount(self):
+    def on_mount(self) -> None:
         self.query_one('#workflow').border_title = 'WORKFLOW'
         self.query_one('#inspection').border_title = 'LIVE PROGRESS'
         self.query_one('#events').border_title = 'EVENT LOG'
-        reflections = self.query_one('#reflections', DataTable)
-        reflections.border_title = 'REFLECTIONS'
-        reflections.border_subtitle = 'Peaks: — not measured'
-        reflections.tooltip = (
-            'Miller indices (h k l). All listed rings are scored. Checked seed '
-            'rings also generate trial orientations. Peaks are counted during '
-            'seed peak finding and are unavailable when cached fibers are reused.')
-        for column in ('h', 'k', 'l', 'Seed', 'Peaks'):
-            reflections.add_column(column, key=column)
+        results = self.query_one('.results', DataTable)
+        columns: tuple[str, ...]
+        if self.dashboard.fitting:
+            results.border_title = 'RECENT GRAINS'
+            results.tooltip = ('Latest returned grains first. An infinite χ² can indicate '
+                               'too few detected reflections for a fit.')
+            columns = ('Grain ID', 'Completeness', 'χ²')
+        else:
+            columns = ('h', 'k', 'l', 'Seed', 'Peaks')
+            results.border_title = 'REFLECTIONS'
+            results.border_subtitle = 'Peaks: — not measured'
+            results.tooltip = (
+                'Miller indices (h k l). All listed rings are scored. Checked seed '
+                'rings also generate trial orientations. Peaks are counted during '
+                'seed peak finding and are unavailable when cached fibers are reused.')
+        for column in columns:
+            results.add_column(column, key=column)
         table = self.query_one('#stages', DataTable)
         for column in ('Stage', 'State', 'Elapsed'):
             table.add_column(column, key=column, width=9 if column == 'State' else None)
@@ -150,13 +165,13 @@ class OrientationDashboard(App):
         self.set_interval(2, self.refresh_memory)
         self.run_worker(self.run_workflow, thread=True, exit_on_error=False)
 
-    def refresh_memory(self):
+    def refresh_memory(self) -> None:
         used, total = _memory_usage()
         self.query_one('#memory-label', Static).update(
             f'HEXRD RAM  {used / 1024**3:.2f} / {total / 1024**3:.1f} GiB')
         self.query_one('#memory-bar', ProgressBar).update(total=total, progress=used)
 
-    def run_workflow(self):
+    def run_workflow(self) -> None:
         try:
             self.workflow()
         except BaseException as exc:
@@ -165,11 +180,12 @@ class OrientationDashboard(App):
             self.ended = monotonic()
             self.finished.set()
 
-    def on_resize(self, event):
+    def on_resize(self, event: events.Resize) -> None:
         self.screen.set_class(event.size.width < 90, 'compact')
         self.screen.set_class(event.size.height < 28, 'short')
 
-    def refresh_progress(self):
+    def refresh_progress(self) -> None:
+        finished = self.finished.is_set()
         with self.dashboard.lock:
             stages = {name: replace(item) for name, item in self.dashboard.stages.items()}
             events = list(self.dashboard.events)
@@ -177,7 +193,18 @@ class OrientationDashboard(App):
             diagnostics = dict(self.dashboard.diagnostics)
             hkls = dict(self.dashboard.hkls)
             peaks = dict(self.dashboard.peaks)
-        self.refresh_reflections(hkls, peaks)
+            recent = tuple(self.dashboard.recent)
+            analysis = self.dashboard.analysis
+        if self.dashboard.fitting:
+            self.query_one('#config', Static).update(f'{analysis}   {self.config}' if analysis else self.config)
+            if recent != self.recent_grains:
+                grains = self.query_one('#grains', DataTable)
+                grains.clear()
+                for grain_id, completeness, chisq in recent:
+                    grains.add_row(str(grain_id), f'{completeness:.1%}', f'{chisq:.4g}')
+                self.recent_grains = recent
+        else:
+            self.refresh_reflections(hkls, peaks)
         now = self.ended or monotonic()
         active = next((name for name, item in stages.items() if item.status == 'running'), None)
         completed = sum(item.status == 'done' for item in stages.values())
@@ -197,12 +224,13 @@ class OrientationDashboard(App):
             table.move_cursor(row=list(stages).index(name))
         item = stages[name]
         elapsed = now - item.started if item.status == 'running' else item.elapsed
-        summary = self.finished.is_set() and self.failure is None and self.selected is None
+        summary = finished and self.failure is None and self.selected is None
         detail = item.detail or item.status.capitalize()
         if summary:
             detail = '\n'.join(f'{key}: {value}' for key, value in diagnostics.items())
             detail = detail or self.dashboard.message or 'Workflow complete'
-        self.query_one('#stage-name', Static).update('INDEXING SUMMARY' if summary else name)
+        heading = 'FIT SUMMARY' if self.dashboard.fitting else 'INDEXING SUMMARY'
+        self.query_one('#stage-name', Static).update(heading if summary else name)
         self.query_one('#detail', Static).update(detail)
         counts = self.query_one('#counts', Static)
         counts.display = not summary
@@ -210,20 +238,22 @@ class OrientationDashboard(App):
             f'{item.count:,} / {item.total:,} {item.unit}' if item.total else '—')
         bar = self.query_one('#progress', ProgressBar)
         bar.display = not summary and not (
-            self.finished.is_set() and not item.total and item.status != 'done')
+            finished and not item.total and item.status != 'done')
         bar.update(
             total=item.total or (1 if item.status == 'done' else None),
             progress=item.count if item.total else int(item.status == 'done'))
         rate = item.count / elapsed if elapsed and item.count else 0
-        self.query_one('#throughput-caption', Label).update(
-            'BEST COMPLETENESS' if self.finished.is_set() else 'THROUGHPUT')
-        self.query_one('#throughput', Static).update(
-            diagnostics.get('Best trial', '—') if self.finished.is_set() else
-            f'{rate:,.0f} {item.unit}/s' if rate else '—')
+        metric, caption = (('Mean completeness', 'MEAN COMPLETENESS') if self.dashboard.fitting
+                           else ('Best trial', 'BEST COMPLETENESS'))
+        self.query_one('#throughput-caption', Label).update(caption if finished else 'THROUGHPUT')
+        throughput = '—'
+        if rate:
+            throughput = (f'{rate:,.0f} {item.unit}/s' if rate >= 1 else f'{1 / rate:,.1f} s/{item.unit}')
+        self.query_one('#throughput', Static).update(diagnostics.get(metric, '—') if finished else throughput)
         log = self.query_one(RichLog)
         for event in events:
             log.write(Text(event))
-        if self.finished.is_set() and not self.presented:
+        if finished and not self.presented:
             self.presented = True
             self.timer.pause()
             failed = self.failure is not None
@@ -243,11 +273,12 @@ class OrientationDashboard(App):
                         scroll_end=True)
             else:
                 message = self.dashboard.message or 'Workflow complete'
-            status.update(f'{message} · q to close')
+            status.update(f'q to close · {message}')
             button = self.query_one('#cancel', Button)
             button.label, button.variant, button.disabled = 'Close', 'primary', False
 
-    def refresh_reflections(self, hkls, peaks):
+    def refresh_reflections(self, hkls: dict[str, tuple[tuple[int, ...], ...]],
+                            peaks: dict[tuple[int, ...], int]) -> None:
         rings = tuple(dict.fromkeys(hkl for group in hkls.values() for hkl in group))
         seeds = set(hkls.get('Seed', ()))
         rows = {hkl: (*(str(index) for index in hkl), '✓' if hkl in seeds else '—',
@@ -268,38 +299,42 @@ class OrientationDashboard(App):
         table.border_subtitle = 'Peaks: — not measured' if hkls else 'Awaiting ring selection'
         self.reflection_rows = rows
 
-    def on_data_table_row_selected(self, event):
+    def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
         if event.data_table.id != 'stages':
             return
         self.selected = str(event.row_key.value)
         self.query_one('#inspection').border_title = 'STAGE DETAILS'
         self.refresh_progress()
 
-    def action_follow(self):
+    def action_follow(self) -> None:
         self.selected = None
         self.set_focus(None)
         self.query_one('#inspection').border_title = 'LIVE PROGRESS'
         self.refresh_progress()
 
-    def action_logs(self):
+    def action_logs(self) -> None:
         log = self.query_one(RichLog)
         log.display = not log.display
         self.query_one('#logs', Button).label = 'Hide log' if log.display else 'Show log'
 
-    def action_pause_log(self):
+    def action_pause_log(self) -> None:
         log = self.query_one(RichLog)
         log.auto_scroll = not log.auto_scroll
         self.query_one('#pause_log', Button).label = 'Pause log' if log.auto_scroll else 'Follow log'
         if log.auto_scroll:
             log.scroll_end(animate=False)
 
-    async def on_button_pressed(self, event: Button.Pressed):
-        await self.run_action(event.button.id)
+    async def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id:
+            await self.run_action(event.button.id)
 
-    def action_cancel(self):
+    def action_cancel(self) -> None:
         if self.finished.is_set():
             self.exit()
             return
         self.dashboard.cancelled.set()
         self.query_one('#cancel', Button).disabled = True
         self.query_one('#status', Static).update('Cancelling · waiting for current work to finish…')
+
+
+OrientationDashboard = WorkflowDashboard

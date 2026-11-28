@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import argparse
 import cProfile
-from contextlib import ExitStack, contextmanager, nullcontext
-import logging
+from contextlib import nullcontext
 import os
 from pathlib import Path
 import pstats
-from typing import Any, Iterator, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 import numpy as np
 
+from hexrd.hedm._progress import Dashboard, activity, diagnostic, stage
+from hexrd.hedm.cli import analysis_log, logger, run_cli
 from hexrd.hedm.experiment import HedmExperiment
 
 if TYPE_CHECKING:
@@ -38,6 +39,7 @@ def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
     p = sub_parsers.add_parser('fit-grains', description=descr, help=descr)
     p.add_argument('yml', type=str, help='YAML configuration file')
     p.add_argument('-g', '--grains', help='comma-separated list of IDs to refine, defaults to all')
+    p.add_argument('--no-tui', action='store_true', help='use plain logs and exit on completion')
     for short, name, help_text in (
         ('q', 'quiet', "don't report progress in terminal"),
         ('c', 'clean', 'overwrites existing analysis, uses initial orientations'),
@@ -53,89 +55,74 @@ def _initial_grains(
 ) -> tuple[np.ndarray, np.ndarray | None]:
     estimate = experiment.fit_grains.estimate
     if estimate is not None and not clean:
+        activity(f'Reading estimate from {estimate}')
         return np.loadtxt(estimate, ndmin=2), orientations
     from hexrd.hedm.find_orientations import _write_grains_out, find_orientations, write_results
 
     path = Path(experiment.analysis_dir) / 'grains.out'
     accepted = Path(experiment.accepted_orientations_file)
     if orientations is None and not accepted.exists():
+        activity('Finding initial orientations')
         result = find_orientations(experiment)
         write_results(result, experiment)
         orientations = result.grain_orientations
     else:
         if orientations is None:
+            activity(f'Reading orientations from {accepted}')
             orientations = np.loadtxt(accepted, ndmin=2).T
         _write_grains_out(str(path), orientations)
     return np.loadtxt(path, ndmin=2).reshape(-1, 21), orientations
 
 
-@contextmanager
-def _log_to(
-    logger: logging.Logger, handler: logging.Handler, level: int, fmt: str, datefmt: str,
-) -> Iterator[None]:
-    handler.setLevel(level)
-    handler.setFormatter(logging.Formatter(fmt, datefmt))
-    logger.addHandler(handler)
-    try:
-        yield
-    finally:
-        logger.removeHandler(handler)
-        handler.close()
-
-
 def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) -> None:
+    run_cli(args, _execute, fitting=True)
+
+
+def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
     from hexrd.hedm.fitgrains import fit_grains, load_fit_material, write_results
 
-    base = HedmExperiment(args.yml, working_dir=os.getcwd())
-    experiments = [base] + [
-        HedmExperiment(args.yml, study=i, working_dir=os.getcwd())
-        for i in range(len(base.studies))
-    ]
-    logger = logging.getLogger('hexrd')
-    level = (
-        logging.ERROR if args.quiet else (logging.DEBUG if args.debug else logging.INFO)
-    )
+    with stage('Configuration'):
+        base = HedmExperiment(args.yml, working_dir=os.getcwd())
+        experiments = [base] + [
+            HedmExperiment(args.yml, study=i, working_dir=os.getcwd())
+            for i in range(len(base.studies))
+        ]
+        ids = None if args.grains is None else list(map(int, args.grains.split(',')))
     orientations = None
-    with ExitStack() as stack:
-        stack.callback(logger.setLevel, logger.level)
-        logger.setLevel(level)
-        stack.enter_context(_log_to(
-            logger, logging.StreamHandler(), logging.CRITICAL if args.quiet else level,
-            '%(asctime)s - %(message)s', '%y-%m-%d %H:%M:%S',
-        ))
-        for experiment in experiments:
-            directory = Path(experiment.analysis_dir)
-            if (directory / 'grains.out').exists() and not (args.force or args.clean):
-                raise FileExistsError(
-                    f'Analysis "{experiment.analysis_name}" already exists; '
-                    'specify --force or --clean to overwrite it'
-                )
-            directory.mkdir(parents=True, exist_ok=True)
-            logfile = logging.FileHandler(directory / 'fit-grains.log', mode='w')
-            with _log_to(logger, logfile, level, '%(asctime)s - %(name)s - %(message)s',
-                         '%m-%d %H:%M:%S'):
-                logger.info('*** begin analysis "%s" ***', experiment.analysis_name)
-                with cProfile.Profile() if args.profile else nullcontext() as profiler:
-                    table, orientations = _initial_grains(
-                        experiment, args.clean, orientations
-                    )
+    for i, experiment in enumerate(experiments, 1):
+        directory = Path(experiment.analysis_dir)
+        if dashboard:
+            dashboard.begin_analysis(f'{i}/{len(experiments)} · {experiment.analysis_name}')
+        if (directory / 'grains.out').exists() and not (args.force or args.clean):
+            raise FileExistsError(
+                f'Analysis "{experiment.analysis_name}" already exists; '
+                'specify --force or --clean to overwrite it'
+            )
+        directory.mkdir(parents=True, exist_ok=True)
+        with analysis_log(directory / 'fit-grains.log') as logfile:
+            logger.info('*** begin analysis "%s" ***', experiment.analysis_name)
+            with cProfile.Profile() if args.profile else nullcontext() as profiler:
+                with stage('Initial grains'):
+                    table, orientations = _initial_grains(experiment, args.clean, orientations)
+                with stage('Fit material'):
                     material = load_fit_material(experiment)
-                    logger.info(
-                        'using %d HKLs',
-                        np.count_nonzero(~material._material.planeData.exclusions),
-                    )
-                    ids = None if args.grains is None else list(map(int, args.grains.split(',')))
-                    fits = fit_grains(
-                        experiment,
-                        table,
-                        material,
-                        show_progress=not args.quiet,
-                        ids_to_refine=ids,
-                    )
-                    assert isinstance(fits, list)
+                    count = np.count_nonzero(~material._material.planeData.exclusions)
+                    activity(f'{material.name} · {count} HKLs')
+                    logger.info('using %d HKLs', count)
+                fits = fit_grains(
+                    experiment, table, material, show_progress=not args.quiet, ids_to_refine=ids,
+                    check_if_canceled_func=dashboard.cancelled.is_set if dashboard else None,
+                )
+                if dashboard:
+                    dashboard.check_cancelled()
+                assert isinstance(fits, list)
+                with stage('Write results'):
                     write_results(fits, experiment)
-                if profiler is not None:
-                    pstats.Stats(profiler, stream=logfile.stream).sort_stats(
-                        'cumulative'
-                    ).print_stats(50)
-                logger.info('*** end analysis "%s" ***', experiment.analysis_name)
+                    if dashboard:
+                        diagnostic('Grains written', len(fits))
+                        mean = f'{np.mean([r[1] for r in fits]):.1%}' if fits else '—'
+                        diagnostic('Mean completeness', mean)
+                        diagnostic('Output directory', directory)
+            if profiler is not None:
+                pstats.Stats(profiler, stream=logfile.stream).sort_stats('cumulative').print_stats(50)
+            logger.info('Wrote %d grains to %s', len(fits), directory)
