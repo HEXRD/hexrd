@@ -38,7 +38,7 @@ def run_cli(
     quiet = getattr(args, 'quiet', False)
     plain = getattr(args, 'no_tui', False)
     interactive = not (quiet or plain) and sys.stdin.isatty() and Dashboard.supported(sys.stderr)
-    dashboard = Dashboard(fitting=fitting) if interactive else None
+    dashboard = Dashboard(fitting=fitting, realtime=bool(getattr(args, 'realtime', None))) if interactive else None
 
     def run() -> None:
         level = logging.ERROR if quiet else (

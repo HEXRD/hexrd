@@ -219,38 +219,16 @@ def sample_pixels(frame: csr_array, key: tuple, *, flatten: bool = False) -> np.
     return dense.reshape(shape)
 
 
-class _Foreground(ImageSeries):
-    """Temporary shared, canonical CSR data for nearest-neighbor spot summaries."""
+class SpotImageSeries(ImageSeries):
+    """Nearest-neighbor spot measurement on frame-indexed CSR buffers."""
 
-    def __init__(self, source: Any, path: str, offsets: np.ndarray) -> None:
-        super().__init__(source)
-        self.path, self.offsets = path, offsets
-
-    def __reduce__(self) -> tuple:
-        return type(self), (self._adapter, self.path, self.offsets)
+    @property
+    def arrays(self) -> tuple[np.ndarray, ...]:
+        raise NotImplementedError
 
     @cached_property
     def executor(self) -> ThreadPoolExecutor:
         return ThreadPoolExecutor(max_workers=4)
-
-    def close(self) -> None:
-        pool = self.__dict__.pop('executor', None)
-        if pool is not None:
-            pool.shutdown()
-        arrays = self.__dict__.pop('arrays', None)
-        if arrays is not None:
-            for array in arrays[:3]:
-                array._mmap.close()
-
-    @cached_property
-    def arrays(self) -> tuple[np.ndarray, ...]:
-        directory = Path(self.path)
-        return (
-            np.memmap(directory / 'values', np.float64, mode='r'),
-            np.memmap(directory / 'columns', np.int32, mode='r'),
-            np.memmap(directory / 'pointers', np.int32, mode='r', shape=(len(self), self.shape[0] + 1)),
-            self.offsets,
-        )
 
     def get_peaks(
         self, patches: list, frames: np.ndarray, valid: np.ndarray, threshold: float
@@ -274,6 +252,36 @@ class _Foreground(ImageSeries):
             return batch_spots(*args, first, min(first + step, len(patches)))
 
         return np.vstack(list(self.executor.map(measure, range(0, len(patches), step))))
+
+
+class _Foreground(SpotImageSeries):
+    """Temporary shared, canonical CSR data for nearest-neighbor spot summaries."""
+
+    def __init__(self, source: Any, path: str, offsets: np.ndarray) -> None:
+        super().__init__(source)
+        self.path, self.offsets = path, offsets
+
+    def __reduce__(self) -> tuple:
+        return type(self), (self._adapter, self.path, self.offsets)
+
+    def close(self) -> None:
+        pool = self.__dict__.pop('executor', None)
+        if pool is not None:
+            pool.shutdown()
+        arrays = self.__dict__.pop('arrays', None)
+        if arrays is not None:
+            for array in arrays[:3]:
+                array._mmap.close()
+
+    @cached_property
+    def arrays(self) -> tuple[np.ndarray, ...]:
+        directory = Path(self.path)
+        return (
+            np.memmap(directory / 'values', np.float64, mode='r'),
+            np.memmap(directory / 'columns', np.int32, mode='r'),
+            np.memmap(directory / 'pointers', np.int32, mode='r', shape=(len(self), self.shape[0] + 1)),
+            self.offsets,
+        )
 
 
 class _FitCanceled(Exception):

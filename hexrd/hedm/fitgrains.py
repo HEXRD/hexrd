@@ -138,12 +138,13 @@ def prepare_fit_grains(
     *,
     write_spots_files: bool = True,
     return_pull_spots_data: bool = False,
+    image_series: dict[str, OmegaImageSeries] | None = None,
 ) -> FitGrainsContext:
     """Resolve inputs preserving exclusions; CLI selection uses load_fit_material."""
     settings = experiment.fit_grains
     settings.tolerance.iterations()  # Validate required settings before loading data.
     settings.require_threshold()
-    series = fit_image_series(experiment)
+    series = fit_image_series(experiment) if image_series is None else image_series
     if not series:
         raise ValueError('fit-grains requires at least one image series')
     omega_start = next(iter(series.values())).omega[0, 0]
@@ -248,6 +249,10 @@ def fit_grain(
     )
 
 
+class NoPredictedReflections(RuntimeError):
+    """No reflections intersect the measured detector and omega range."""
+
+
 def determine_valid_reflections(
     results: SpotResults,
     instrument: HEDMInstrument,
@@ -284,7 +289,7 @@ def determine_valid_reflections(
         total += len(spots)
         found += int(np.count_nonzero(valid))
     if total == 0:
-        raise RuntimeError(
+        raise NoPredictedReflections(
             'simulated number of reflections is 0; '
             'check instrument config or grain parameters'
         )

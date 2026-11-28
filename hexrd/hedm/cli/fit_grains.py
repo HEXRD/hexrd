@@ -39,6 +39,10 @@ def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
     p = sub_parsers.add_parser('fit-grains', description=descr, help=descr)
     p.add_argument('yml', type=str, help='YAML configuration file')
     p.add_argument('-g', '--grains', help='comma-separated list of IDs to refine, defaults to all')
+    p.add_argument('--realtime', metavar='ENDPOINT', help='fit rolling windows from an EIGER ZeroMQ stream')
+    p.add_argument('--channel', help='Stream2 threshold channel (automatic for a single channel)')
+    p.add_argument('--window', type=int, default=360, metavar='FRAMES', help='frames per rolling fit (default 360)')
+    p.add_argument('--stride', type=int, default=100, metavar='FRAMES', help='minimum frames between rolling fits')
     p.add_argument('--no-tui', action='store_true', help='use plain logs and exit on completion')
     for short, name, help_text in (
         ('q', 'quiet', "don't report progress in terminal"),
@@ -75,7 +79,11 @@ def _initial_grains(
 
 
 def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) -> None:
-    run_cli(args, _execute, fitting=True)
+    if getattr(args, 'realtime', None):
+        from hexrd.hedm.realtime import run_realtime
+        run_cli(args, run_realtime, fitting=True)
+    else:
+        run_cli(args, _execute, fitting=True)
 
 
 def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:

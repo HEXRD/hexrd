@@ -445,10 +445,11 @@ class HedmExperiment(Experiment):
     """Shared experiment inputs and settings for HEDM analyses."""
 
     def __init__(self, filename: str, study: int | None = None, *,
-                 working_dir: str | None = None, new_file_placement: bool = False):
+                 working_dir: str | None = None, new_file_placement: bool = False,
+                 load_images: bool = True) -> None:
         self._default_working_dir = working_dir
         self._default_file_placement = new_file_placement
-        super().__init__(filename, study)
+        super().__init__(filename, study, load_images=load_images)
         self._configure_hedm()
 
     def _configure_hedm(self):
@@ -488,7 +489,6 @@ class HedmExperiment(Experiment):
         """
         from copy import deepcopy
         from types import SimpleNamespace
-        from hexrd.core.imageseries.omega import OmegaImageSeries
         from hexrd.core.material.material_data import Material
 
         experiment = cls.__new__(cls)
@@ -500,16 +500,7 @@ class HedmExperiment(Experiment):
         experiment._instrument = instrument
         experiment.beam = Beam(instrument.beam_energy, instrument.beam_vector,
                                instrument.source_distance, instrument.energy_correction)
-        experiment._image_series = {
-            panel: series if isinstance(series, OmegaImageSeries) else OmegaImageSeries(series)
-            for panel, series in image_series.items()}
-        experiment.image_series_list = []
-        for panel, series in image_series.items():
-            if panel not in experiment.detectors:
-                raise ValueError(f'unknown detector panel: {panel}')
-            view = _AdapterImageSeries.__new__(_AdapterImageSeries)
-            view._initialize(panel, series, experiment.max_workers)
-            experiment.image_series_list.append(view)
+        experiment._set_image_series(image_series)
         groups = {'ci': 2, 'c2h': 5, 'd2h': 8, 'c4h': 11, 'd4h': 15,
                   'c3i': 17, 's6': 17, 'd3d': 20, 'c6h': 23, 'd6h': 27,
                   'th': 29, 'oh': 32}
@@ -524,6 +515,20 @@ class HedmExperiment(Experiment):
         experiment._materials_file = None
         experiment._configure_hedm()
         return experiment
+
+    def _set_image_series(self, image_series: dict) -> None:
+        from hexrd.core.imageseries.omega import OmegaImageSeries
+
+        self._image_series = {
+            panel: series if isinstance(series, OmegaImageSeries) else OmegaImageSeries(series)
+            for panel, series in image_series.items()}
+        self.image_series_list = []
+        for panel, series in image_series.items():
+            if panel not in self.detectors:
+                raise ValueError(f'unknown detector panel: {panel}')
+            view = _AdapterImageSeries.__new__(_AdapterImageSeries)
+            view._initialize(panel, series, self.max_workers)
+            self.image_series_list.append(view)
 
     def get_active_material(self):
         if hasattr(self, '_active_material'):

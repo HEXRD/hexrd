@@ -451,7 +451,7 @@ class Experiment:
     selects one by index; the default runs the base document alone.
     """
 
-    def __init__(self, filename: str, study: int | None = None):
+    def __init__(self, filename: str, study: int | None = None, *, load_images: bool = True) -> None:
         self.experiment_dir = os.path.dirname(filename)
         with open(filename) as f:
             config, *studies = yaml.load_all(f, Loader=_YamlLoader)
@@ -464,7 +464,7 @@ class Experiment:
         self._configure(config, instrument)
 
         self.image_series_list = []
-        for d in config['image_series']['data']:
+        for d in config['image_series']['data'] if load_images else ():
             if isinstance(d.get('panel'), (list, tuple)) and len(d['panel']) == 1:
                 d = dict(d, panel=d['panel'][0])
             panel, parent = self._load_image_series(d)

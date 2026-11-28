@@ -1720,7 +1720,7 @@ class HEDMInstrument(object):
                 hkl_id, hkl = hkl_ids[patch_id], hkls_p[patch_id, :]
                 frame_indices = frames[patch_id].tolist()
                 if -1 in frame_indices:
-                    logger.warning(f"window for {hkl} falls outside omega range")
+                    logger.warning("window for %s falls outside omega range", hkl)
                     continue
 
                 if check_only:

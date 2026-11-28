@@ -100,7 +100,7 @@ def _validate_planar_detectors(experiment: HedmExperiment) -> None:
 
 
 def find_orientations(experiment: HedmExperiment, material: Optional[Material] = None,
-                      clean: bool = False) -> FindOrientationsResult:
+                      clean: bool = False, *, maps: Optional[EtaOmegaMaps] = None) -> FindOrientationsResult:
     """Find grain orientations, trials, and scores for planar detectors.
 
     The material defaults to the experiment's active material. ``clean``
@@ -113,7 +113,8 @@ def find_orientations(experiment: HedmExperiment, material: Optional[Material] =
     with ThreadPoolExecutor(1) as pool, cancel_sibling_on_error():
         grid = (pool.submit(copy_context().run, generate_trial_orientations, experiment, plane_data, None)
                 if independent_grid and experiment.max_workers > 1 else None)
-        maps = load_or_build_eta_omega_maps(experiment, plane_data, clean=clean)
+        if maps is None:
+            maps = load_or_build_eta_omega_maps(experiment, plane_data, clean=clean)
         orientations = grid.result() if grid else generate_trial_orientations(experiment, plane_data, maps)
     min_samples = select_min_samples(experiment, plane_data, maps, orientations)
     completeness = score_orientations(experiment, plane_data, maps, orientations)
@@ -290,6 +291,14 @@ def _temporary_roi_cache(series):
             parent._images = None
 
 
+def _map_rings(experiment: HedmExperiment, plane_data: PlaneData) -> tuple[np.ndarray, np.ndarray]:
+    """Select ring families and their calibrated two-theta intervals in radians."""
+    ring_ids = _resolve_active_rings(experiment.find_orientations.orientation_maps.active_hkls, plane_data)
+    half = np.radians(experiment.active_material.two_theta_width) / 2
+    ring_tths = plane_data.two_thetas[~plane_data.exclusions][ring_ids]
+    return ring_ids, np.column_stack([ring_tths - half, ring_tths + half])
+
+
 def build_eta_omega_maps(experiment: HedmExperiment,
                          plane_data: PlaneData) -> EtaOmegaMaps:
     """Bin streamed detector frames into per-ring eta-omega intensity maps.
@@ -300,12 +309,8 @@ def build_eta_omega_maps(experiment: HedmExperiment,
     _validate_planar_detectors(experiment)
     fo = experiment.find_orientations
 
-    ring_ids = _resolve_active_rings(fo.orientation_maps.active_hkls, plane_data)
+    ring_ids, two_theta_ranges = _map_rings(experiment, plane_data)
     report_hkls('Map', plane_data.unexcluded_hkls[ring_ids])
-
-    half = np.radians(experiment.active_material.two_theta_width) / 2
-    ring_tths = plane_data.two_thetas[~plane_data.exclusions][ring_ids]
-    two_theta_ranges = np.column_stack([ring_tths - half, ring_tths + half])
 
     eta_step = np.radians(fo.orientation_maps.eta_step)
     eta_edges = _eta_bin_edges(fo.orientation_maps.eta_step)
