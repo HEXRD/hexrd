@@ -6,7 +6,8 @@ from contextlib import ExitStack, closing
 from dataclasses import replace
 
 import logging
-from multiprocessing import TimeoutError
+from functools import partial
+from multiprocessing import TimeoutError, get_context
 from pathlib import Path
 from time import perf_counter
 from typing import Callable, Generator, Sequence, cast
@@ -213,7 +214,8 @@ def fit_grain(
     if parameters.shape != (12,) or not np.all(np.isfinite(parameters)):
         raise ValueError('Grain parameters must be 12 finite values')
     settings = context.settings
-    for tolerance in settings.tolerance.iterations():
+    tolerances = settings.tolerance.iterations()
+    for i, tolerance in enumerate(tolerances):
         observations, extracted = context.extract(grain_id, parameters, tolerance)
         if observations.detected_count <= 12:
             warnings.warn(
@@ -225,9 +227,8 @@ def fit_grain(
             break
         problem = context.problem(observations.panels)
         parameters = problem.fit(parameters)
-        chisq = problem.chisq(parameters, context.omega_period)
-    else:
-        if settings.refit is not None:
+        # The refit already validates the mapped predictions for the final pass.
+        if i + 1 == len(tolerances) and settings.refit is not None:
             calculated = problem.predict(parameters, context.omega_period)
             refined = refine_valid_reflections(
                 observations,
@@ -239,7 +240,7 @@ def fit_grain(
             if refined.count > 12:
                 problem = context.problem(refined.panels)
                 parameters = problem.fit(parameters)
-                chisq = problem.chisq(parameters, context.omega_period)
+        chisq = problem.chisq(parameters, context.omega_period)
     return GrainFitResult(
         grain_id,
         observations.completeness,
@@ -325,31 +326,54 @@ def refine_valid_reflections(
 _worker_context: FitGrainsContext | None = None
 
 
-def _initialize_worker(context: FitGrainsContext) -> None:
+def _fit_row(
+    row: np.ndarray, *, rolling: bool, context: FitGrainsContext | None = None,
+) -> GrainFitResult:
+    context = context or _worker_context
+    assert context is not None
+    grain_id, parameters = int(row[0]), row[3:15]
+    try:
+        return fit_grain(grain_id, parameters, context)
+    except NoPredictedReflections:
+        if not rolling:
+            raise
+        return GrainFitResult(grain_id, 0., np.inf, parameters)
+
+
+def _initialize_worker(context: FitGrainsContext, rolling: bool) -> None:
     global _worker_context
     _worker_context = context
+    if rolling:
+        warnings.filterwarnings('ignore', message='Not enough valid reflections', category=RuntimeWarning)
+        logging.getLogger().addFilter(lambda r: r.msg != 'window for %s falls outside omega range')
 
 
-def _fit_worker(row: np.ndarray) -> GrainFitResult:
-    assert _worker_context is not None
-    return fit_grain(int(row[0]), row[3:15], _worker_context)
-
-
-def _fit_rows(table: np.ndarray, context: FitGrainsContext, workers: int,
-              canceled: Callable[[], bool] | None) -> Generator[GrainFitResult, None, None]:
-    if workers == 1 and canceled is None:
-        for row in table:
-            yield fit_grain(int(row[0]), row[3:15], context)
+def fit_rows(
+    table: np.ndarray, context: FitGrainsContext, workers: int,
+    canceled: Callable[[], bool] | None = None, *, rolling: bool = False,
+) -> Generator[GrainFitResult, None, None]:
+    """Yield results in table order and isolate live detector threads from workers."""
+    if not len(table):
         return
-    if constants.mp_context.get_start_method() == 'fork':
+    workers = min(workers, len(table))
+    if workers == 1 and canceled is None:
+        yield from map(partial(_fit_row, context=context, rolling=rolling), table)
+        return
+    processes = get_context('spawn') if rolling else constants.mp_context
+    if processes.get_start_method() == 'fork':
         for series in context.image_series.values():
             adapter = getattr(series, '_adapter', None)
             if getattr(adapter, '_budget', 0) is None:
                 series[0]  # Share eager frames through copy-on-write.
-    with constants.mp_context.Pool(workers, _initialize_worker, (context,)) as pool:
-        pending = pool.imap(_fit_worker, table, chunksize=1)
+    with processes.Pool(workers, _initialize_worker, (context, rolling)) as pool:
+        run = partial(_fit_row, rolling=rolling)
+        if canceled is None:
+            chunksize = max(1, min(4, len(table) // (4 * workers)))
+            yield from pool.imap(run, table, chunksize=chunksize)
+            return
+        pending = pool.imap(run, table, chunksize=1)
         remaining = len(table)
-        while remaining and (canceled is None or not canceled()):
+        while remaining and not canceled():
             try:
                 result = pending.next(timeout=0.25)
             except TimeoutError:
@@ -398,7 +422,7 @@ def fit_grains(
         workers = min(experiment.max_workers, len(table))
         with (
             stage('Fit grains'),
-            closing(_fit_rows(table, context, workers, check_if_canceled_func)) as rows,
+            closing(fit_rows(table, context, workers, check_if_canceled_func)) as rows,
             progress_bar(total=len(table), unit='grain', disable=not show_progress) as progress,
         ):
             activity(f'Workers: {workers} · Tolerance passes: {len(context.settings.tolerance.iterations())}')

@@ -199,3 +199,24 @@ def test_hdf5_grain_writer_preserves_patch_schema(
         for dataset in spot.values():
             assert dataset.compression == 'gzip'
             assert dataset.compression_opts == 1 and dataset.shuffle
+
+
+def test_spot_text_format_preserves_precision_and_special_values() -> None:
+    from decimal import Decimal
+    from io import StringIO
+    from hexrd.core.instrument.hedm_instrument import PatchDataWriter
+
+    writer = PatchDataWriter(StringIO())
+    fmt = '  '.join(['{:<6d}'] * 5 + ['{:<12e}'] * 2 + ['{:<23.16e}'] * 10)
+    rng = np.random.default_rng(401)
+    special = [np.nextafter(0., 1.), np.finfo(float).max, -0., np.nan, -np.nan, np.inf, -np.inf]
+    for sample in [special + special[:3], *rng.normal(size=(5, 10))]:
+        values = np.asarray(sample)
+        p, m, px, mx = np.split(values, [3, 6, 8])
+        hkl = np.array([4, 2, -1])
+        for inten in [np.uint16(14), Decimal('1.2345678'), 3. + 2.j]:
+            row = writer.dump_patch(-1, 7, hkl, inten, 9., p, m, px, mx)
+            assert row == fmt.format(-1, 7, 4, 2, -1, inten, 9., *values.tolist())
+        row = writer.dump_patch(-1, 7, hkl, 1., 9., p, None, px, None)
+        assert row == fmt.format(-1, 7, 4, 2, -1, np.nan, np.nan,
+                                 *p, *([np.nan] * 3), *px, np.nan, np.nan)

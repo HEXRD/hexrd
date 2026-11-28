@@ -32,6 +32,7 @@ import logging
 import copy
 import csv
 import os
+from collections.abc import Iterable
 from math import pi
 from typing import Literal, Sequence, Optional, Union, List, Tuple, TypedDict, overload
 
@@ -802,14 +803,8 @@ class PlaneData(object):
             self._strainMag,
             self.wavelength,
         )
-        'sort by tTheta'
-        tThs = np.array(
-            [hklDataList[iHKL]['tTheta'] for iHKL in range(len(hklDataList))]
-        )
         if self._doTThSort:
-            # sorted hkl -> _hkl
-            # _hkl -> sorted hkl
-            self.tThSort = np.argsort(tThs)
+            self.tThSort = np.argsort([hkl['tTheta'] for hkl in hklDataList])
             self.tThSortInv = np.empty(len(hklDataList), dtype=int)
             self.tThSortInv[self.tThSort] = np.arange(len(hklDataList))
             self.hklDataList = [hklDataList[iHKL] for iHKL in self.tThSort]
@@ -818,7 +813,7 @@ class PlaneData(object):
             self.tThSortInv = np.arange(len(hklDataList))
             self.hklDataList = hklDataList
         self._latVecOps = latVecOps
-        self.nHKLs = len(self.getHKLs())
+        self.nHKLs = len(self._hkl_indices())
 
     def __str__(self):
         s = '========== plane data ==========\n'
@@ -897,15 +892,7 @@ class PlaneData(object):
 
         Read as a mask of length getNhklRef().
         """
-        retval = np.zeros(self.getNhklRef(), dtype=bool)
-        if self._exclusions is not None:
-            # report in current hkl ordering
-            retval[:] = self._exclusions[self.tThSort]
-        if self._tThMax is not None:
-            for iHKLr, hklData in enumerate(self.hklDataList):
-                if hklData['tTheta'] > self._tThMax:
-                    retval[iHKLr] = True
-        return retval
+        return self._excluded_hkls(skip_nan=False)
 
     @exclusions.setter
     def exclusions(self, new_exclusions: Optional[np.ndarray]) -> None:
@@ -974,35 +961,24 @@ class PlaneData(object):
         self.exclusions = None
         self.tThMax = None
 
-        if (dmin is not None) or (dmax is not None):
-            d = np.array(self.getPlaneSpacings())
-            if dmin is not None:
-                excl[d < dmin] = True
-            if dmax is not None:
-                excl[d > dmax] = True
+        def apply_limits(
+            values: np.ndarray, low: float | None, high: float | None
+        ) -> None:
+            if low is not None:
+                excl[values < low] = True
+            if high is not None:
+                excl[values > high] = True
 
-        if (tthmin is not None) or (tthmax is not None):
-            tth = self.getTTh()
-            if tthmin is not None:
-                excl[tth < tthmin] = True
-            if tthmax is not None:
-                excl[tth > tthmax] = True
-
-        if (sfacmin is not None) or (sfacmax is not None):
+        if dmin is not None or dmax is not None:
+            apply_limits(np.asarray(self.getPlaneSpacings()), dmin, dmax)
+        if tthmin is not None or tthmax is not None:
+            apply_limits(self.getTTh(), tthmin, tthmax)
+        if sfacmin is not None or sfacmax is not None:
             sfac = self.structFact
-            sfac = sfac / sfac.max()
-            if sfacmin is not None:
-                excl[sfac < sfacmin] = True
-            if sfacmax is not None:
-                excl[sfac > sfacmax] = True
-
-        if (pintmin is not None) or (pintmax is not None):
+            apply_limits(sfac / sfac.max(), sfacmin, sfacmax)
+        if pintmin is not None or pintmax is not None:
             pint = self.powder_intensity
-            pint = pint / pint.max()
-            if pintmin is not None:
-                excl[pint < pintmin] = True
-            if pintmax is not None:
-                excl[pint > pintmax] = True
+            apply_limits(pint / pint.max(), pintmin, pintmax)
 
         self.exclusions = excl
 
@@ -1292,12 +1268,7 @@ class PlaneData(object):
         List[float]
             List of plane spacings for each hkl
         """
-        dspacings = []
-        for iHKLr, hklData in enumerate(self.hklDataList):
-            if not self._thisHKL(iHKLr):
-                continue
-            dspacings.append(hklData['dSpacings'])
-        return dspacings
+        return [self.hklDataList[i]['dSpacings'] for i in self._hkl_indices()]
 
     @property
     def latVecOps(self) -> LatVecOps:
@@ -1311,58 +1282,49 @@ class PlaneData(object):
         """
         return copy.deepcopy(self._latVecOps)
 
-    def _thisHKL(self, iHKLr: int) -> bool:
-        hklData = self.hklDataList[iHKLr]
-        if self._exclusions is not None:
-            if self._exclusions[self.tThSort[iHKLr]]:
-                return False
+    def _excluded_hkls(self, skip_nan: bool) -> NDArray[np.bool_]:
+        if self._exclusions is None:
+            excluded = np.zeros(len(self.hklDataList), dtype=bool)
+        else:
+            excluded = np.asarray(self._exclusions, dtype=bool)[self.tThSort]
         if self._tThMax is not None:
-            if hklData['tTheta'] > self._tThMax or np.isnan(hklData['tTheta']):
-                return False
-        return True
+            angles = self.getTTh(allHKLs=True)
+            excluded |= angles > self._tThMax
+            if skip_nan:
+                excluded |= np.isnan(angles)
+        return excluded
+
+    def _hkl_indices(self, all_hkls: bool | None = False) -> range | np.ndarray:
+        """Indices in current two-theta order, respecting exclusions and angle limits."""
+        if all_hkls or (self._exclusions is None and self._tThMax is None):
+            return range(len(self.hklDataList))
+        return np.flatnonzero(~self._excluded_hkls(skip_nan=True))
 
     def _getTThRange(self, iHKLr: int) -> Tuple[float, float]:
         hklData = self.hklDataList[iHKLr]
-        if self.tThWidth is not None:  # tThHi-tThLo < self.tThWidth
-            tTh = hklData['tTheta']
-            tThHi = tTh + self.tThWidth * 0.5
-            tThLo = tTh - self.tThWidth * 0.5
-        else:
-            tThHi = hklData['tThetaHi']
-            tThLo = hklData['tThetaLo']
-        return (tThLo, tThHi)
+        if self.tThWidth is None:
+            return hklData['tThetaLo'], hklData['tThetaHi']
+        half_width = self.tThWidth * 0.5
+        return hklData['tTheta'] - half_width, hklData['tTheta'] + half_width
 
     def getTThRanges(self, strainMag: Optional[float] = None) -> NDArray[np.float64]:
-        """
-        Get the 2-theta ranges for included hkls
+        """Return the lower and upper two-theta bounds in radians for each included HKL.
 
-        Parameters:
-        -----------
-        strainMag : Optional[float]
-            Optional swag of strain magnitude
-
-        Returns:
-        -------
-        np.ndarray:
-            hstacked array of hstacked tThLo and tThHi for each hkl (n x 2)
+        Specify a strain magnitude to compute new bounds from the plane spacings.
         """
-        tThRanges = []
-        for iHKLr, hklData in enumerate(self.hklDataList):
-            if not self._thisHKL(iHKLr):
-                continue
-            if strainMag is None:
-                tThRanges.append(self._getTThRange(iHKLr))
-            else:
-                hklData = self.hklDataList[iHKLr]
-                d = hklData['dSpacings']
-                tThLo = 2.0 * np.arcsin(
-                    self._wavelength / 2.0 / (d * (1.0 + strainMag))
-                )
-                tThHi = 2.0 * np.arcsin(
-                    self._wavelength / 2.0 / (d * (1.0 - strainMag))
-                )
-                tThRanges.append((tThLo, tThHi))
-        return np.array(tThRanges, dtype=np.float64)
+        if strainMag is None:
+            return np.array(
+                [self._getTThRange(i) for i in self._hkl_indices()], dtype=float
+            )
+        half_wavelength = self._wavelength / 2.0
+        stretches = (1.0 + strainMag, 1.0 - strainMag)
+        return np.array(
+            [
+                [2.0 * np.arcsin(half_wavelength / (d * stretch)) for stretch in stretches]
+                for d in self.getPlaneSpacings()
+            ],
+            dtype=float,
+        )
 
     def getMergedRanges(
         self, cullDupl: Optional[bool] = False
@@ -1388,27 +1350,18 @@ class PlaneData(object):
         tThs = self.getTTh()
         tThRanges = self.getTThRanges()
 
-        # if you end exlcusions in a doublet (or multiple close rings)
-        # then this will 'fail'.  May need to revisit...
         nonoverlapNexts = np.hstack((tThRanges[:-1, 1] < tThRanges[1:, 0], True))
         iHKLLists = []
         mergedRanges = []
         hklsCur = []
         tThLoIdx = 0
-        tThHiCur = 0.0
         for iHKL, nonoverlapNext in enumerate(nonoverlapNexts):
-            tThHi = tThRanges[iHKL, -1]
-            if not nonoverlapNext:
-                if cullDupl and abs(tThs[iHKL] - tThs[iHKL + 1]) < sqrt_epsf:
-                    continue
-                else:
-                    hklsCur.append(iHKL)
-                    tThHiCur = tThHi
-            else:
-                hklsCur.append(iHKL)
-                tThHiCur = tThHi
+            if cullDupl and not nonoverlapNext and abs(tThs[iHKL] - tThs[iHKL + 1]) < sqrt_epsf:
+                continue
+            hklsCur.append(iHKL)
+            if nonoverlapNext:
                 iHKLLists.append(hklsCur)
-                mergedRanges.append([tThRanges[tThLoIdx, 0], tThHiCur])
+                mergedRanges.append([tThRanges[tThLoIdx, 0], tThRanges[iHKL, 1]])
                 tThLoIdx = iHKL + 1
                 hklsCur = []
         return iHKLLists, mergedRanges
@@ -1428,12 +1381,7 @@ class PlaneData(object):
         np.ndarray
             Array of 2-theta values for each hkl
         """
-        tTh = []
-        for iHKLr, hklData in enumerate(self.hklDataList):
-            if not allHKLs and not self._thisHKL(iHKLr):
-                continue
-            tTh.append(hklData['tTheta'])
-        return np.array(tTh)
+        return np.array([self.hklDataList[i]['tTheta'] for i in self._hkl_indices(allHKLs)])
 
     def getMultiplicity(self, allHKLs: Optional[bool] = False) -> np.ndarray:
         """
@@ -1450,82 +1398,51 @@ class PlaneData(object):
         np.ndarray
             Array of multiplicities for each hkl
         """
-        # ... JVB: is this incorrect?
-        multip = []
-        for iHKLr, hklData in enumerate(self.hklDataList):
-            if allHKLs or self._thisHKL(iHKLr):
-                multip.append(hklData['symHKLs'].shape[1])
-        return np.array(multip)
+        return np.array([self.hklDataList[i]['symHKLs'].shape[1] for i in self._hkl_indices(allHKLs)])
 
     def getHKLID(
         self,
-        hkl: int | Sequence[int, int, int] | NDArray[np.int_],
+        hkl: int | tuple[int, int, int] | list[int | Sequence[int]] | NDArray[np.int_],
         master: bool = False,
-    ) -> List[int] | int:
-        """
-        Return the unique ID of a list of hkls.
+    ) -> list[int] | int:
+        """Look up HKL families by any symmetry-equivalent Miller indices.
 
-        Parameters
-        ----------
-        hkl : int | tuple | list | numpy.ndarray
-            The input hkl.  If an int, or a list of ints, it just passes
-            through (FIXME).
-            If a tuple, treated as a single (h, k, l).
-            If a list of lists/tuples, each is treated as an (h, k, l).
-            If an numpy.ndarray, it is assumed to have shape (3, N) with the
-            N (h, k, l) vectors stacked column-wise
-
-        master : bool, optional
-            If True, return the master hklID, else return the index from the
-            external (sorted and reduced) list.
-
-        Returns
-        -------
-        hkl_ids : list
-            The list of requested hklID values associate with the input.
-
-        Notes
-        -----
-        TODO: revisit this weird API???
-
-        Changes:
-        -------
-        2020-05-21 (JVB) -- modified to handle all symmetric equavlent reprs.
-        """
-        if isinstance(hkl, np.ndarray):
-            # if is ndarray, assume is 3xN
-            return [self._getHKLID(x, master=master) for x in hkl.T]
-        elif isinstance(hkl, list):
-            return [self._getHKLID(x, master=master) for x in hkl]
-        else:
-            assert isinstance(hkl, (int, tuple))
-            return self._getHKLID(hkl, master=master)
-
-    def _getHKLID(
-        self,
-        hkl: int | tuple[int, int, int] | NDArray[np.float64],
-        master: bool = False,
-    ) -> int:
-        """
-        for hkl that is a tuple, return externally visible hkl index
+        A tuple selects one HKL. A list selects multiple HKLs or IDs, and a
+        (3, N) array selects HKLs by column. Integer IDs pass through.
+        Set master to return original IDs in place of visible family indices.
         """
         if isinstance(hkl, int):
             return hkl
+        single = isinstance(hkl, tuple)
+        queries: Iterable[int | Sequence[int]]
+        if isinstance(hkl, np.ndarray):
+            queries = hkl.T
+        elif isinstance(hkl, list):
+            indices = [q for q in hkl if isinstance(q, int)]
+            if len(indices) == len(hkl):
+                return indices
+            queries = hkl
         else:
-            hklList = self.getSymHKLs()  # !!! list, reduced by exclusions
-            intl_hklIDs = np.asarray([i['hklID'] for i in self.hklDataList])
-            intl_hklIDs_sorted = intl_hklIDs[~self.exclusions]
-            dHKLInv = {}
-            for iHKL, symHKLs in enumerate(hklList):
-                idx = intl_hklIDs_sorted[iHKL] if master else iHKL
-                for thisHKL in symHKLs.T:
-                    dHKLInv[tuple(thisHKL)] = idx
-            try:
-                return dHKLInv[tuple(hkl)]
-            except KeyError:
-                raise RuntimeError(
-                    f"hkl '{tuple(hkl)}' is not present in this material!"
-                )
+            assert single
+            queries = [hkl]
+
+        families = self.getSymHKLs()
+        ids = (
+            np.asarray([p['hklID'] for p in self.hklDataList])[~self.exclusions]
+            if master else range(len(families))
+        )
+        lookup = {
+            tuple(plane): idx
+            for idx, family in zip(ids, families)
+            for plane in family.T
+        }
+        try:
+            result = [q if isinstance(q, int) else lookup[tuple(q)] for q in queries]
+        except KeyError as exc:
+            raise RuntimeError(
+                f"hkl '{exc.args[0]}' is not present in this material!"
+            ) from exc
+        return result[0] if single else result
 
     def getHKLs(
         self,
@@ -1577,16 +1494,12 @@ class PlaneData(object):
         """
         hkls = []
         if len(hkl_ids) == 0:
-            for iHKLr, hklData in enumerate(self.hklDataList):
-                if not allHKLs:
-                    if not self._thisHKL(iHKLr):
-                        continue
+            for iHKLr in self._hkl_indices(allHKLs):
                 if thisTTh is not None:
                     tThLo, tThHi = self._getTThRange(iHKLr)
-                    if thisTTh < tThHi and thisTTh > tThLo:
-                        hkls.append(hklData['hkl'])
-                else:
-                    hkls.append(hklData['hkl'])
+                    if not tThLo < thisTTh < tThHi:
+                        continue
+                hkls.append(self.hklDataList[iHKLr]['hkl'])
         else:
             # !!! changing behavior here; if the hkl_id is invalid, raises
             #     RuntimeError, and if allHKLs=True and the hkl_id is
@@ -1622,15 +1535,7 @@ class PlaneData(object):
     def getSymHKLs(
         self,
         asStr: Literal[False] = ...,
-        withID: Literal[False] = ...,
-        indices: Optional[list[int]] = ...,
-    ) -> list[NDArray[np.float64]]: ...
-
-    @overload
-    def getSymHKLs(
-        self,
-        asStr: Literal[False] = ...,
-        withID: Literal[True] = ...,
+        withID: bool = ...,
         indices: Optional[list[int]] = ...,
     ) -> list[NDArray[np.float64]]: ...
 
@@ -1659,37 +1564,22 @@ class PlaneData(object):
             List of symmetry HKLs for each HKL, either as strings or as a
             vstacked array.
         """
-        hkl_index = 0
+        included = [self.hklDataList[i] for i in self._hkl_indices()]
         if indices is not None:
-            indB = np.zeros(self.nHKLs, dtype=bool)
-            indB[np.array(indices)] = True
-        else:
-            indB = np.ones(self.nHKLs, dtype=bool)
-
+            selected = np.zeros(self.nHKLs, dtype=bool)
+            selected[np.array(indices)] = True
+            included = [hkl for i, hkl in enumerate(included) if selected[i]]
         if asStr:
-            out_s: list[list[str]] = []
-            for iHKLr, hklData in enumerate(self.hklDataList):
-                if not self._thisHKL(iHKLr):
-                    continue
-                if indB[hkl_index]:
-                    hkls = hklData["symHKLs"]
-                    out_s.append(list(map(hklToStr, np.asarray(hkls).T)))
-                hkl_index += 1
-            return out_s
-
-        out_a: list[NDArray[np.float64]] = []
-        for iHKLr, hklData in enumerate(self.hklDataList):
-            if not self._thisHKL(iHKLr):
-                continue
-            if indB[hkl_index]:
-                hkls = np.asarray(hklData["symHKLs"], dtype=np.float64)
-                if withID:
-                    hkl_id = np.asarray(hklData["hklID"], dtype=np.float64)
-                    out_a.append(np.vstack([np.tile(hkl_id, (1, hkls.shape[1])), hkls]))
-                else:
-                    out_a.append(hkls)
-            hkl_index += 1
-        return out_a
+            return [list(map(hklToStr, np.asarray(hkl['symHKLs']).T)) for hkl in included]
+        if not withID:
+            return [np.asarray(hkl['symHKLs'], dtype=float) for hkl in included]
+        result = []
+        for hkl in included:
+            planes = np.asarray(hkl['symHKLs'])
+            block = np.empty((4, planes.shape[1]), dtype=float)
+            block[0], block[1:] = hkl['hklID'], planes
+            result.append(block)
+        return result
 
     @staticmethod
     def makeScatteringVectors(
@@ -1767,9 +1657,8 @@ class PlaneData(object):
         Qs_vec = []
         Qs_ang0 = []
         Qs_ang1 = []
-        for iHKLr, hklData in enumerate(self.hklDataList):
-            if not self._thisHKL(iHKLr):
-                continue
+        for i in self._hkl_indices():
+            hklData = self.hklDataList[i]
             thisQs, thisAng0, thisAng1 = PlaneData.makeScatteringVectors(
                 hklData['symHKLs'],
                 rMat,

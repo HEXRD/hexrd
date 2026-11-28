@@ -616,7 +616,8 @@ struct OscillationGeometry {
 
   void predict(Index n, const double *reciprocal, const double *rmat,
                double *out0, double *out1, const double *lengths = nullptr,
-               const Index *opposites = nullptr, const double *visibility = nullptr) const {
+               const Index *opposites = nullptr, const double *visibility = nullptr,
+               bool omegaOnly = false) const {
     for (Index i = 0; i < n; ++i) {
       if (visibility) {
         double y = std::abs(rmat[3]*reciprocal[3*i]+rmat[4]*reciprocal[3*i+1]+
@@ -678,6 +679,13 @@ struct OscillationGeometry {
       double angle = std::asin(rhs);
       outputs[0][2] = angle-phase;
       outputs[1][2] = pi-angle-phase;
+      // Grain refinement only consumes omega. Preserve the tth/eta feasibility
+      // check, avoiding six unused trigonometric evaluations per reflection.
+      if (omegaOnly && consistent && std::abs(sintht) <= 1. &&
+          std::isfinite(angle) && std::isfinite(phase)) {
+        for (auto out : outputs) out[0] = out[1] = 0.;
+        continue;
+      }
       double tth = consistent ? 2.*std::asin(sintht) : NAN;
       if (consistent) for (auto out : outputs) {
         double co = std::cos(out[2]), so = std::sin(out[2]);
@@ -694,6 +702,7 @@ struct OscillationGeometry {
   }
 };
 
+template <bool omegaOnly = false>
 static py::tuple oscillAnglesOfHKLs(CArray<double> hkls, double chi,
     CArray<double> rmat, CArray<double> bmat, double wavelength,
     CArray<double> vinv, CArray<double> beam, CArray<double> eta) {
@@ -704,8 +713,59 @@ static py::tuple oscillAnglesOfHKLs(CArray<double> hkls, double chi,
   OscillationGeometry geometry(chi, wavelength, vinv.data(), beam.data(), eta.data());
   { py::gil_scoped_release release;
     geometry.predict(hkls.shape(0), reciprocal.data(), rmat.data(),
-                     out0.mutable_data(), out1.mutable_data()); }
+                     out0.mutable_data(), out1.mutable_data(), nullptr, nullptr, nullptr, omegaOnly); }
   return py::make_tuple(out0, out1);
+}
+
+// Complete a grain prediction after the BLAS reciprocal-vector transforms.
+static CArray<double> projectGrain(StridedArray<double> crystal, CArray<double> omega,
+    double chi, CArray<double> rd, CArray<double> rc, CArray<double> td,
+    CArray<double> ts, CArray<double> tc, CArray<double> beam) {
+  Index n = omega.size();
+  checkShape(omega, {n}); checkShape(crystal, {3, n});
+  CArray<double> unit({n, Index(3)}), sample({n, Index(3), Index(3)});
+  auto vectors = unit.mutable_unchecked<2>();
+  auto input = crystal.unchecked<2>();
+  auto rotations = makeOscillRotMat(chi, Eigen::Map<const Eigen::VectorXd>(omega.data(), n));
+  Eigen::Map<Eigen::Matrix<double, Eigen::Dynamic, 3, Eigen::RowMajor>>(
+      sample.mutable_data(), 3*n, 3) = rotations;
+  for (Index i = 0; i < n; ++i) {
+    // Keep NumPy's separate square/reduction rounding, including on FMA CPUs.
+    volatile double squares[3] = {input(0,i)*input(0,i), input(1,i)*input(1,i), input(2,i)*input(2,i)};
+    double norm = std::sqrt((squares[0]+squares[1])+squares[2]);
+    if (norm <= 10.*eps) norm = 1.;
+    for (int j = 0; j < 3; ++j) vectors(i,j) = input(j,i)/norm;
+  }
+  auto xy = projectGvecs<false>(unit, rd, sample, rc, td, ts, tc, beam);
+  CArray<double> xyo({n, Index(3)});
+  for (Index i = 0; i < n; ++i) {
+    const double *point = xy.data()+2*i;
+    if (std::isnan(point[0]) || std::isnan(point[1]))
+      throw std::runtime_error("infeasible pFull: may want to scale back finite difference step size");
+    std::copy(point, point+2, xyo.mutable_data()+3*i);
+    xyo.mutable_data()[3*i+2] = omega.data()[i];
+  }
+  return xyo;
+}
+
+static py::tuple closestOmegas(StridedArray<double> observed, StridedArray<double> first,
+                               StridedArray<double> second) {
+  Index n = observed.size();
+  checkShape(observed, {n}); checkShape(first, {n}); checkShape(second, {n});
+  CArray<double> omega(n);
+  CArray<bool> mask({Index(2), n});
+  auto distance = [](double a, double b) {
+    double d = std::abs(a-b);
+    return std::min(d, 2.*pi-d);
+  };
+  for (Index i = 0; i < n; ++i) {
+    double a = distance(*observed.data(i), *first.data(i));
+    double b = distance(*observed.data(i), *second.data(i));
+    bool later = b < a || (std::isnan(a) && !std::isnan(b));
+    mask.mutable_data()[i] = !later; mask.mutable_data()[n+i] = later;
+    omega.mutable_data()[i] = later ? *second.data(i) : *first.data(i);
+  }
+  return py::make_tuple(mask, omega);
 }
 
 static py::object reduceFiber(StridedArray<double> fiber, StridedArray<double> symmetry) {
@@ -1534,8 +1594,11 @@ PYBIND11_MODULE(transforms, m) {
   if (_import_array() < 0) throw py::error_already_set();
   m.def("_reduceFiber", &reduceFiber);
   m.doc() = "HEXRD transforms plugin";
-  m.def("oscillAnglesOfHKLs", &oscillAnglesOfHKLs);
+  m.def("oscillAnglesOfHKLs", &oscillAnglesOfHKLs<>);
+  m.def("_grainOmegaSolutions", &oscillAnglesOfHKLs<true>);
   m.def("_measuredXY", &measuredXY);
+  m.def("_projectGrain", &projectGrain);
+  m.def("_closestOmegas", &closestOmegas);
   m.def("projectGvecs", &projectGvecs<true>, py::arg("vectors"), py::arg("rmat_d"),
         py::arg("rmat_s"), py::arg("rmat_c"), py::arg("tvec_d"), py::arg("tvec_s"),
         py::arg("tvec_c"), py::arg("beam") = py::none());

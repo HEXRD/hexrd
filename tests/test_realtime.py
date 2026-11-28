@@ -231,23 +231,23 @@ def test_bitshuffle_high_counts_and_tail(tmp_path):
 
 def test_grain_rows_are_visible_before_window_completes(tmp_path, monkeypatch):
     from threading import Event
-    from hexrd.hedm import realtime
+    from hexrd.hedm import fitgrains, realtime
 
     ready, finish = Event(), Event()
     table = np.zeros((2, 21))
     table[:, 0] = [3, 8]
     table[:, 9:12] = 1.0
 
-    def fit(context, row):
-        if row[0] == 8:
+    def fit(grain_id, parameters, context):
+        if grain_id == 8:
             ready.set()
             assert finish.wait(timeout=5)
-        return int(row[0]), 0.8, 0.02, row[3:15]
+        return fitgrains.GrainFitResult(grain_id, 0.8, 0.02, parameters)
 
-    monkeypatch.setattr(realtime, '_window_grain', fit)
+    monkeypatch.setattr(fitgrains, 'fit_grain', fit)
     path = tmp_path / 'grains-0-9.out'
     with ThreadPoolExecutor(1) as ex:
-        future = ex.submit(realtime._refine_window, None, table, 1, Event(), path)
+        future = ex.submit(realtime._refine_window, object(), table, 1, Event(), path)
         try:
             assert ready.wait(timeout=5)
             assert not path.exists()

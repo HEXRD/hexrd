@@ -549,15 +549,16 @@ Patch = tuple[
 
 
 @lru_cache(maxsize=128)
+def _angular_offsets(count: int, width: float) -> np.ndarray:
+    return np.radians(np.arange(count + 1) * width / count - 0.5 * width)
+
+
+@lru_cache(maxsize=128)
 def _reflection_grid(
     ntth: int, neta: int, tth_tol: float, eta_tol: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    tth = np.arange(ntth + 1) * tth_tol / float(ntth) - 0.5 * tth_tol
-    eta = np.arange(neta + 1) * eta_tol / float(neta) - 0.5 * eta_tol
-    tth, eta = np.meshgrid(tth, eta)
-    offsets = np.radians(
-        np.column_stack((tth.ravel(), eta.ravel(), np.zeros(tth.size)))
-    )
+    tth, eta = np.meshgrid(_angular_offsets(ntth, tth_tol), _angular_offsets(neta, eta_tol))
+    offsets = np.column_stack((tth.ravel(), eta.ravel(), np.zeros(tth.size)))
     connectivity = gutil.cellConnectivity(neta, ntth, origin='ll')
     offsets.flags.writeable = connectivity.flags.writeable = False
     return offsets, connectivity
@@ -578,24 +579,28 @@ def _planar_pixels(tth: np.ndarray, eta: np.ndarray, rotation: np.ndarray,
     cols = np.empty_like(rows)
     if tth.min() < 1e-5 or tth.max() > 1.4:
         return None
+    intercept = (origin[:2] - edge) / step
+    tilt = rotation[2, :2] / step
+    unsafe = False
     for r, angle in enumerate(azimuth):
         c, s = np.cos(angle), np.sin(angle)
+        # In panel axes the ray components are affine in tan(two-theta).
+        # Convert the two in-plane components to pixels once per eta.
+        cx = (rotation[0, 0]*c + rotation[1, 0]*s) / step[0]
+        cy = (rotation[0, 1]*c + rotation[1, 1]*s) / step[1]
+        cz = rotation[0, 2]*c + rotation[1, 2]*s
         for j, tangent in enumerate(radius):
-            x, y = tangent * c, tangent * s
-            normal = rotation[0, 2]*x + rotation[1, 2]*y - rotation[2, 2]
-            if abs(normal) < .1 or origin[2] * normal >= 0:
-                return None
-            distance = -origin[2] / normal
-            for axis in range(2):
-                ray = rotation[0, axis]*x + rotation[1, axis]*y - rotation[2, axis]
-                pixel = (origin[axis] + distance*ray - edge[axis]) / step[axis]
-                if not 0 < pixel < shape[1-axis] - 1 or abs(pixel - np.rint(pixel)) < error:
-                    return None
-                if axis == 0:
-                    cols[r, j] = int(pixel)
-                else:
-                    rows[r, j] = int(pixel)
-    return rows, cols
+            normal = tangent*cz - rotation[2, 2]
+            valid_ray = (abs(normal) >= .1) & (origin[2] * normal < 0)
+            distance = -origin[2] / (normal if valid_ray else 1.)
+            col = intercept[0] + distance * (tangent*cx - tilt[0])
+            row = intercept[1] + distance * (tangent*cy - tilt[1])
+            inside = (row > 0) & (row < shape[0] - 1) & (col > 0) & (col < shape[1] - 1)
+            near_edge = (abs(col - np.rint(col)) < error) | (abs(row - np.rint(row)) < error)
+            unsafe |= (not valid_ray) | (not inside) | near_edge
+            if inside:
+                rows[r, j], cols[r, j] = int(row), int(col)
+    return None if unsafe else (rows, cols)
 
 
 def make_reflection_patches(
@@ -687,8 +692,8 @@ def make_reflection_patches(
         scale = 1 + np.sum(np.abs(tvec_c)) + np.sum(np.abs(tvec_s)) + np.sum(np.abs(tvec_d))
         error = 1e-10 * scale / min(abs(pixel_step))
         for i, ((ntth, neta), angles, origin) in enumerate(zip(shapes, full_angs, origins)):
-            tth = angles[0] + np.radians(np.arange(ntth+1) * tth_tol / ntth - .5*tth_tol)
-            eta = angles[1] + np.radians(np.arange(neta+1) * eta_tol / neta - .5*eta_tol)
+            tth = angles[0] + _angular_offsets(ntth, tth_tol)
+            eta = angles[1] + _angular_offsets(neta, eta_tol)
             pixels = _planar_pixels(tth, eta, rmat_d, origin, pixel_step, edge, (nrows, ncols), error)
             if pixels is None:
                 yield from make_reflection_patches(instr_cfg, tth_eta[i:i+1], ang_pixel_size[i:i+1],

@@ -14,7 +14,7 @@ def _root(parents: np.ndarray, i: int) -> int:
 
 @njit(cache=True, nogil=True)
 def integer_spot(
-    values: np.ndarray, threshold: float
+    values: np.ndarray, threshold: float, limits: np.ndarray | None = None
 ) -> tuple[np.ndarray, float, float]:
     """Join overlapping row runs across the 26-neighborhood in raster order.
 
@@ -27,7 +27,10 @@ def integer_spot(
         return best, -1., 0.
     depth, height, width = values.shape
     capacity = depth * height * ((width + 1) // 2)
-    starts = np.zeros((depth, height + 1), np.intp)
+    if limits is not None:
+        # An occupied span of n cells contains at most ceil(n / 2) disjoint runs.
+        capacity = np.maximum(0, (limits[:, :, 1] - limits[:, :, 0] + 1) // 2).sum()
+    starts = np.empty((depth, height + 1), np.intp)
     parents = np.empty(capacity, np.intp)
     bounds = np.empty((capacity, 2), np.int32)
     # Per-run mass, maximum, first moments and bounding-box origin.
@@ -36,8 +39,8 @@ def integer_spot(
     for z in range(depth):
         for y in range(height):
             starts[z, y] = count
-            x = 0
-            while x < width:
+            x, end = (0, width) if limits is None else (limits[z, y, 0], limits[z, y, 1])
+            while x < end:
                 v = float(values[z, y, x])
                 if not np.isfinite(v):
                     return best, -1., 0.
@@ -46,7 +49,7 @@ def integer_spot(
                     continue
                 left = x
                 mass = maximum = moment = 0.
-                while x < width and values[z, y, x] > threshold:
+                while x < end and values[z, y, x] > threshold:
                     v = float(values[z, y, x])
                     if v >= 2**51 or v * 2 != np.floor(v * 2):
                         return best, -1., 0.
@@ -107,30 +110,38 @@ def sample_patch(
     rows: np.ndarray,
     cols: np.ndarray,
     valid: np.ndarray | None = None,
+    limits: np.ndarray | None = None,
 ) -> np.ndarray:
+    """Scatter CSR counts to every subpixel that samples them, in every exposure.
+
+    When requested, record the occupied span of each subpixel row for labeling.
+    """
     output = np.zeros((len(frames), rows.size))
     r0, r1, c0, c1 = rows.min(), rows.max() + 1, cols.min(), cols.max() + 1
     width = c1 - c0
-    last = (r1 - r0) * width
-    indices = np.empty(rows.size, np.intp)
-    for j in range(rows.size):
-        r, c = rows.flat[j], cols.flat[j]
-        indices[j] = (r - r0)*width + c - c0 if valid is None or valid[r, c] else last
-    dense = np.zeros(last + 1)
+    head = np.full((r1 - r0) * width, -1, np.intp)
+    following = np.empty(rows.size, np.intp)
+    for cell in range(rows.size):
+        r, c = rows.flat[cell], cols.flat[cell]
+        if valid is None or valid[r, c]:
+            pixel = (r - r0) * width + c - c0
+            following[cell], head[pixel] = head[pixel], cell
     for k, frame in enumerate(frames):
-        offset = offsets[frame]
-        indptr = pointers[frame]
-        present = False
+        base = offsets[frame]
         for row in range(r0, r1):
-            for j in range(indptr[row], indptr[row + 1]):
-                col = columns[offset + j]
+            lo = base + pointers[frame, row]
+            hi = base + pointers[frame, row + 1]
+            for j in range(lo, hi):
+                col = columns[j]
                 if c0 <= col < c1:
-                    dense[(row-r0)*width + col-c0] = data[offset+j]
-                    present = True
-        if present:
-            for j in range(len(indices)):
-                output[k, j] = dense[indices[j]]
-            dense[:] = 0
+                    cell = head[(row - r0) * width + col - c0]
+                    while cell >= 0:
+                        output[k, cell] = data[j]
+                        if limits is not None:
+                            y, x = divmod(cell, rows.shape[1])
+                            limits[k, y, 0] = min(limits[k, y, 0], x)
+                            limits[k, y, 1] = max(limits[k, y, 1], x + 1)
+                        cell = following[cell]
     return output.reshape((len(frames), rows.shape[0], rows.shape[1]))
 
 
@@ -156,8 +167,10 @@ def batch_spots(
             continue
         r = rows[starts[i] : starts[i + 1]].reshape((shapes[i, 0], shapes[i, 1]))
         c = cols[starts[i] : starts[i + 1]].reshape(r.shape)
-        values = sample_patch(data, columns, pointers, offsets, frames[i], r, c, valid)
-        center, mass, maximum = integer_spot(values, threshold)
+        limits = np.empty((frames.shape[1], r.shape[0], 2), np.intp)
+        limits[:, :, 0], limits[:, :, 1] = r.shape[1], 0
+        values = sample_patch(data, columns, pointers, offsets, frames[i], r, c, valid, limits)
+        center, mass, maximum = integer_spot(values, threshold, limits)
         if mass > 0:
             results[i - first, 0] = 1
             results[i - first, 1:4] = center

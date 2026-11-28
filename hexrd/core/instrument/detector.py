@@ -884,13 +884,11 @@ class Detector:
         if apply_distortion and self.distortion is not None:
             xy_det = self.distortion.apply(xy_det)
 
-        npts = len(xy_det)
-
-        tmp_ji = xy_det - np.tile(self.corner_ul, (npts, 1))
-        i_pix = -tmp_ji[:, 1] / self.pixel_size_row - 0.5
-        j_pix = tmp_ji[:, 0] / self.pixel_size_col - 0.5
-
-        ij_det = np.vstack([i_pix, j_pix]).T
+        ji = xy_det - self.corner_ul
+        ij_det = np.vstack((
+            -ji[:, 1] / self.pixel_size_row - 0.5,
+            ji[:, 0] / self.pixel_size_col - 0.5,
+        )).T
         if pixels:
             # Hide any runtime warnings in this conversion. Their output values
             # will certainly be off the detector, which is fine.
@@ -911,94 +909,38 @@ class Detector:
         y = (self.rows - ij_det[:, 0] - 0.5) * self.pixel_size_row + self.corner_ll[1]
         return np.vstack([x, y]).T
 
-    def angularPixelSize(self, xy, rMat_s=None, tVec_s=None, tVec_c=None):
-        """
-        Notes
-        -----
-        !!! assumes xy are in raw (distorted) frame, if applicable
-        """
-        # munge kwargs
-        if rMat_s is None:
-            rMat_s = ct.identity_3x3
-        if tVec_s is None:
-            tVec_s = ct.zeros_3x1
-        if tVec_c is None:
-            tVec_c = ct.zeros_3x1
-
-        # FIXME: perhaps not necessary, but safe...
-        xy = np.atleast_2d(xy)
-
-        '''
-        # ---------------------------------------------------------------------
-        # TODO: needs testing and memoized gradient arrays!
-        # ---------------------------------------------------------------------
-        # need origin arg
-        origin = np.dot(rMat_s, tVec_c).flatten() + tVec_s.flatten()
-
-        # get pixel indices
-        i_crds = cellIndices(self.row_edge_vec, xy[:, 1])
-        j_crds = cellIndices(self.col_edge_vec, xy[:, 0])
-
-        ptth_grad = self.pixel_tth_gradient(origin=origin)[i_crds, j_crds]
-        peta_grad = self.pixel_eta_gradient(origin=origin)[i_crds, j_crds]
-
-        return np.vstack([ptth_grad, peta_grad]).T
-        '''
-        # call xrdutil function
-        ang_ps = xrdutil.angularPixelSize(
-            xy,
-            (self.pixel_size_row, self.pixel_size_col),
-            self.rmat,
-            rMat_s,
-            self.tvec,
-            tVec_s,
-            tVec_c,
-            distortion=self.distortion,
-            beamVec=self.bvec,
-            etaVec=self.evec,
+    def angularPixelSize(
+        self, xy: np.ndarray, rMat_s: np.ndarray | None = None,
+        tVec_s: np.ndarray | None = None, tVec_c: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Return the angular extent of each pixel at its raw detector coordinates."""
+        return xrdutil.angularPixelSize(
+            np.atleast_2d(xy), (self.pixel_size_row, self.pixel_size_col),
+            self.rmat, ct.identity_3x3 if rMat_s is None else rMat_s, self.tvec,
+            ct.zeros_3x1 if tVec_s is None else tVec_s,
+            ct.zeros_3x1 if tVec_c is None else tVec_c,
+            distortion=self.distortion, beamVec=self.bvec, etaVec=self.evec,
         )
-        return ang_ps
 
-    def clip_to_panel(self, xy, buffer_edges=True):
-        """
-        if self.roi is not None, uses it by default
-
-        TODO: check if need shape kwarg
-        TODO: optimize ROI search better than list comprehension below
-        TODO: panel_buffer can be a 2-d boolean mask, but needs testing
-
-        """
+    def clip_to_panel(
+        self, xy: np.ndarray, buffer_edges: bool = True,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Select panel coordinates in mm, optionally applying the panel buffer."""
         xy = np.atleast_2d(xy)
-
-        xlim = 0.5 * self.col_dim
-        ylim = 0.5 * self.row_dim
-        if buffer_edges and self.panel_buffer is not None:
-            panel_buffer = self.panel_buffer
-            if isinstance(panel_buffer, str):
-                # Convert it to a known panel buffer
-                panel_buffer = panel_buffer_from_str(panel_buffer, self)
-
-            if panel_buffer.ndim == 2:
-                pix = self.cartToPixel(xy, pixels=True)
-
-                roff = np.logical_or(pix[:, 0] < 0, pix[:, 0] >= self.rows)
-                coff = np.logical_or(pix[:, 1] < 0, pix[:, 1] >= self.cols)
-
-                idx = np.logical_or(roff, coff)
-
-                on_panel = np.full(pix.shape[0], False)
-                valid_pix = pix[~idx, :]
-                on_panel[~idx] = panel_buffer[valid_pix[:, 0], valid_pix[:, 1]]
-            else:
-                xlim -= panel_buffer[0]
-                ylim -= panel_buffer[1]
-                on_panel_x = np.logical_and(xy[:, 0] >= -xlim, xy[:, 0] <= xlim)
-                on_panel_y = np.logical_and(xy[:, 1] >= -ylim, xy[:, 1] <= ylim)
-                on_panel = np.logical_and(on_panel_x, on_panel_y)
-        elif not buffer_edges or self.panel_buffer is None:
-            on_panel_x = np.logical_and(xy[:, 0] >= -xlim, xy[:, 0] <= xlim)
-            on_panel_y = np.logical_and(xy[:, 1] >= -ylim, xy[:, 1] <= ylim)
-            on_panel = np.logical_and(on_panel_x, on_panel_y)
+        buffer = self.panel_buffer if buffer_edges else None
+        if isinstance(buffer, str):
+            buffer = panel_buffer_from_str(buffer, self)
+        if buffer is not None and buffer.ndim == 2:
+            row, col = self.cartToPixel(xy, pixels=True).T
+            on_panel = (row >= 0) & (row < self.rows) & (col >= 0) & (col < self.cols)
+            on_panel[on_panel] = buffer[row[on_panel], col[on_panel]]
+        else:
+            xlim, ylim = 0.5 * self.col_dim, 0.5 * self.row_dim
+            if buffer is not None:
+                xlim -= buffer[0]
+                ylim -= buffer[1]
+            x, y = xy[:, 0], xy[:, 1]
+            on_panel = (x >= -xlim) & (x <= xlim) & (y >= -ylim) & (y <= ylim)
         return xy[on_panel, :], on_panel
 
     def interpolate_nearest(self, xy, img, pad_with_nans=True):

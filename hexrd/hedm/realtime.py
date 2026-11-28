@@ -5,21 +5,16 @@ from __future__ import annotations
 import argparse
 import cProfile
 from collections import deque
-from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from copy import copy
-from contextlib import ExitStack
-from functools import cached_property, partial
-import multiprocessing as mp
+from contextlib import ExitStack, closing
 import logging
-import warnings
 import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory, mkdtemp
+from tempfile import TemporaryDirectory, mkdtemp
 from threading import Event
 from time import monotonic
-from typing import overload
 
 import numpy as np
 from pydantic import BaseModel, Field, PositiveInt
@@ -27,7 +22,7 @@ from scipy.sparse import csr_array
 
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.core.instrument import GrainDataWriter
-from hexrd.hedm._fit_images import SpotImageSeries, sample_pixels
+from hexrd.hedm._fit_images import SparseImageSeries, SpotImageSeries, store_frames
 from hexrd.hedm._progress import (
     Dashboard,
     activity,
@@ -42,13 +37,12 @@ from hexrd.hedm.eiger_stream import Acquisition, Frame, frames
 from hexrd.hedm.experiment import HedmExperiment
 from hexrd.hedm.fitgrains import (
     FitGrainsContext,
-    NoPredictedReflections,
-    fit_grain,
+    fit_rows,
     load_fit_material,
     prepare_fit_grains,
     select_grains,
 )
-from hexrd.hedm.grain_data import GrainData, GrainFit, grains_from_orientations
+from hexrd.hedm.grain_data import GrainData, grains_from_orientations, load_grain_seeds
 
 logger = logging.getLogger(__name__)
 
@@ -89,20 +83,16 @@ class RingIntensities:
         )
 
 
-class WindowImages(SpotImageSeries):
+class WindowImages(SparseImageSeries, SpotImageSeries):
     """Immutable snapshot sharing the same peak kernel as the batch fitter."""
+
+    dtype = np.dtype(float)
 
     def __init__(self, directory: Path, shape: tuple[int, int]) -> None:
         self._shape = shape
-        self.directory = directory
+        self.path = str(directory)
+        self.offsets = np.load(directory / 'offsets.npy')
         self._omega = np.load(directory / 'omega.npy')
-
-    @cached_property
-    def arrays(self) -> tuple[np.memmap, ...]:
-        return tuple(
-            np.load(self.directory / f'{key}.npy', mmap_mode='r')
-            for key in ('values', 'columns', 'pointers', 'offsets')
-        )
 
     @classmethod
     def snapshot(
@@ -110,34 +100,13 @@ class WindowImages(SpotImageSeries):
     ) -> WindowImages:
         if records[0].omega[1] < records[0].omega[0]:
             records = records[::-1]
-        offsets = np.r_[0, np.cumsum([len(r.values) for r in records])]
+        offsets = store_frames(directory, ((r.values, r.columns, r.pointers) for r in records))
         np.save(directory / 'offsets.npy', offsets)
-        np.save(directory / 'omega.npy', np.array([sorted(r.omega) for r in records]))
-        for key, dtype in [('values', np.float64), ('columns', np.int32)]:
-            array = np.lib.format.open_memmap(
-                directory / f'{key}.npy',
-                mode='w+',
-                dtype=dtype,
-                shape=(int(offsets[-1]),),
-            )
-            for r, lo, hi in zip(records, offsets, offsets[1:]):
-                array[lo:hi] = getattr(r, key)
-            del array
-        np.save(directory / 'pointers.npy', np.stack([r.pointers for r in records]))
+        np.save(directory / 'omega.npy', [sorted(r.omega) for r in records])
         return cls(directory, shape)
 
     def __reduce__(self) -> tuple:
-        return type(self), (self.directory, self.shape)
-
-    def close(self) -> None:
-        executor = self.__dict__.pop('executor', None)
-        if executor is not None:
-            executor.shutdown()
-        for array in self.__dict__.pop('arrays', ()):
-            array._mmap.close()
-
-    def __iter__(self) -> Iterator[csr_array]:
-        return (self[i] for i in range(len(self)))
+        return type(self), (Path(self.path), self.shape)
 
     def __len__(self) -> int:
         return len(self._omega)
@@ -147,61 +116,16 @@ class WindowImages(SpotImageSeries):
         return {'omega': self._omega}
 
     @property
-    def dtype(self) -> np.dtype:
-        return np.dtype(float)
-
-    @property
     def shape(self) -> tuple[int, int]:
         return self._shape
 
-    @overload
-    def __getitem__(self, key: int) -> csr_array: ...
-    @overload
-    def __getitem__(self, key: slice) -> list[csr_array]: ...
-    @overload
-    def __getitem__(self, key: tuple) -> np.ndarray: ...
-
-    def __getitem__(
-        self, key: int | slice | tuple
-    ) -> np.ndarray | csr_array | list[csr_array]:
-        if isinstance(key, slice):
-            return [self[i] for i in range(*key.indices(len(self)))]
-        i = key[0] if isinstance(key, tuple) else key
+    def _frame(self, index: int) -> csr_array:
         values, columns, pointers, offsets = self.arrays
-        i = range(len(self))[i]
+        i = range(len(self))[index]
         lo, hi = offsets[i : i + 2]
-        frame = csr_array(
+        return csr_array(
             (values[lo:hi], columns[lo:hi], pointers[i]), shape=self.shape
         )
-        return sample_pixels(frame, key[1:]) if isinstance(key, tuple) else frame
-
-
-def _window_grain(context: FitGrainsContext, row: np.ndarray) -> GrainFit:
-    grain = int(row[0])
-    try:
-        return fit_grain(grain, row[3:15], context).as_tuple()
-    except NoPredictedReflections:
-        return grain, 0.0, np.inf, row[3:15]
-
-
-_worker: FitGrainsContext | None = None
-
-
-def _initialize(context: FitGrainsContext) -> None:
-    global _worker
-    _worker = context
-    # Window edges and insufficient coverage are expected during partial rotations.
-    warnings.filterwarnings(
-        'ignore', message='Not enough valid reflections', category=RuntimeWarning
-    )
-    logging.getLogger().addFilter(
-        lambda record: record.msg != 'window for %s falls outside omega range'
-    )
-
-
-def _worker_fit(row: np.ndarray) -> GrainFit:
-    assert _worker is not None
-    return _window_grain(_worker, row)
 
 
 def _index_window(
@@ -237,31 +161,20 @@ def _refine_window(
 ) -> GrainData:
     rows = np.empty((len(table), 21))
     partial_path = path.with_suffix('.partial.out')
-    with ExitStack() as stack, progress_bar(
-        total=len(table), unit='grain', disable=True
-    ) as bar:
-        stream = stack.enter_context(partial_path.open('x', buffering=1))
+    with (partial_path.open('x', buffering=1) as stream,
+          closing(fit_rows(table, context, workers, rolling=True)) as results,
+          progress_bar(total=len(table), unit='grain', disable=True) as bar):
         writer = GrainDataWriter(stream)
-        workers = min(workers, len(table))
-        results: Iterator[GrainFit]
-        if workers > 1:
-            # Spawn isolates solver workers from the live ZeroMQ socket and decoder threads.
-            pool = stack.enter_context(
-                mp.get_context('spawn').Pool(workers, _initialize, (context,))
-            )
-            results = pool.imap(_worker_fit, table, chunksize=4)
-        else:
-            results = map(partial(_window_grain, context), table)
         for i, result in enumerate(results):
             check_cancelled()
             if stopped.is_set():
                 raise KeyboardInterrupt
-            row = writer.grain_row(*result)
+            row = writer.grain_row(*result.as_tuple())
             writer.dump_row(row)
             rows[i] = row
             if i == 0:
                 logger.info('First grain published to %s', partial_path.name)
-            report_fit(*result[:3])
+            report_fit(result.grain_id, result.completeness, result.chisq)
             bar.update()
     partial_path.replace(path)
     return GrainData.from_array(rows)
@@ -285,13 +198,9 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
         panel, detector = next(iter(experiment.instrument.detectors.items()))
         material = load_fit_material(experiment)
         ids = None if args.grains is None else list(map(int, args.grains.split(',')))
-        estimate = experiment.fit_grains.estimate
-        accepted = Path(experiment.accepted_orientations_file)
-        initial = None
-        if estimate and not args.clean:
-            initial = np.loadtxt(estimate, ndmin=2)
-        elif accepted.is_file():
-            initial = grains_from_orientations(np.loadtxt(accepted, ndmin=2).T)
+        initial, orientations = load_grain_seeds(experiment, args.clean)
+        if initial is None and orientations is not None:
+            initial = grains_from_orientations(orientations)
         # Zero-valued detector pixels are implicit in the sparse image, including
         # when the configured fitter uses a negative detection threshold.
         threshold = max(0.0, experiment.fit_grains.require_threshold())
@@ -366,11 +275,10 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
                 stopped,
                 path.with_suffix('.out'),
             )
-            with NamedTemporaryFile(dir=output, suffix='.npz', delete=False) as tmp:
-                temporary = Path(tmp.name)
+            temporary = path.with_suffix('.partial.npz')
             try:
                 grains.save(temporary)
-                os.replace(temporary, path)
+                temporary.replace(path)
             finally:
                 temporary.unlink(missing_ok=True)
             published += 1

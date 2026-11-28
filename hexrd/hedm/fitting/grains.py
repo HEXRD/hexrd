@@ -10,6 +10,7 @@ from pydantic.dataclasses import dataclass
 from scipy import optimize
 
 from hexrd.core import constants, matrixutil as mutil, rotations
+from hexrd.core.extensions import transforms as native
 from hexrd.core.instrument import HEDMInstrument
 from hexrd.core.transforms import xfcapi
 from hexrd.hedm.xrdutil import apply_correction_to_wavelength
@@ -120,22 +121,17 @@ class GrainFitProblem:
         calculated = {}
         for name, data in self._panels.items():
             sample = np.dot(stretch, np.dot(rotation, data.reciprocal))
-            crystal = mutil.unitVector(np.dot(rotation.T, sample))
+            crystal = np.dot(rotation.T, sample)
             _, omega = matchOmegas(
                 data.measured, data.hkls, data.chi, rotation, self.bmat, wavelength,
                 vInv=parameters[6:], beamVec=instrument.beam_vector,
                 etaVec=instrument.eta_vector, omePeriod=omega_period,
             )
-            xy = xfcapi.gvec_to_xy(
-                crystal.T, data.detector_rotation, xfcapi.make_sample_rmat(data.chi, omega),
-                rotation, data.detector_translation, data.stage_translation, centroid,
-                beam_vec=instrument.beam_vector,
+            calculated[name] = native._projectGrain(
+                crystal, omega, data.chi, data.detector_rotation, rotation,
+                data.detector_translation.ravel(), data.stage_translation.ravel(),
+                parameters[3:6], instrument.beam_vector.ravel(),
             )
-            if np.any(np.isnan(xy)):
-                raise RuntimeError(
-                    'infeasible pFull: may want to scale back finite difference step size'
-                )
-            calculated[name] = np.column_stack((xy, omega))
         return calculated
 
     def residual(
@@ -201,22 +197,16 @@ def matchOmegas(
     rMat_c: np.ndarray,
     bMat: np.ndarray,
     wavelength: float,
-    vInv: np.ndarray = vInv_ref,
+    vInv: np.ndarray | None = vInv_ref,
     beamVec: np.ndarray = bVec_ref,
     etaVec: np.ndarray = eta_ref,
     omePeriod: np.ndarray | list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Match each measured omega to the nearer oscillation-angle solution."""
     measured = xyo_det[:, 2]
-    angles = xfcapi.oscill_angles_of_hkls(
-        hkls_idx.T,
-        chi,
-        rMat_c,
-        bMat,
-        wavelength,
-        v_inv=vInv,
-        beam_vec=beamVec,
-        eta_vec=etaVec,
+    angles = native._grainOmegaSolutions(
+        hkls_idx.T, chi, rMat_c, bMat, wavelength, vInv_ref if vInv is None else np.ravel(vInv),
+        np.ravel(beamVec), np.ravel(etaVec),
     )
     if np.any(np.isnan(angles[0])):
         invalid = np.flatnonzero(np.isnan(angles[0][:, 0]))
@@ -226,11 +216,10 @@ def matchOmegas(
             + families
             + 'you may need to deselect this hkl family.'
         )
-    candidates = np.stack([a[:, 2] for a in angles])
+    first, second = (angles[i][:, 2] for i in (0, 1))
     if omePeriod is not None:
         measured = rotations.mapAngle(measured, omePeriod)
-        candidates = rotations.mapAngle(candidates, omePeriod)
-    first, second = rotations.angularDifference(measured, candidates)
-    # A stable two-way sort keeps solution zero on ties and sorts NaNs last.
-    choose_second = (second < first) | (np.isnan(first) & ~np.isnan(second))
-    return np.stack((~choose_second, choose_second)), np.where(choose_second, candidates[1], candidates[0])
+        first, second = rotations.mapAngle([first, second], omePeriod)
+    if measured.shape != first.shape:
+        measured, first, second = np.broadcast_arrays(measured, first, second)
+    return native._closestOmegas(measured, first, second)

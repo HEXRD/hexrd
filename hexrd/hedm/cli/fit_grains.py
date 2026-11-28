@@ -57,25 +57,20 @@ def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
 def _initial_grains(
     experiment: HedmExperiment, clean: bool, orientations: np.ndarray | None
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    estimate = experiment.fit_grains.estimate
-    if estimate is not None and not clean:
-        activity(f'Reading estimate from {estimate}')
-        return np.loadtxt(estimate, ndmin=2), orientations
+    from hexrd.hedm.grain_data import load_grain_seeds
+
+    table, orientations = load_grain_seeds(experiment, clean, orientations)
+    if table is not None:
+        return table, orientations
     from hexrd.hedm.find_orientations import _write_grains_out, find_orientations, write_results
 
     path = Path(experiment.analysis_dir) / 'grains.out'
-    accepted = Path(experiment.accepted_orientations_file)
-    if orientations is None and not accepted.exists():
-        activity('Finding initial orientations')
-        result = find_orientations(experiment)
-        write_results(result, experiment)
-        orientations = result.grain_orientations
-    else:
-        if orientations is None:
-            activity(f'Reading orientations from {accepted}')
-            orientations = np.loadtxt(accepted, ndmin=2).T
-        _write_grains_out(str(path), orientations)
-    return np.loadtxt(path, ndmin=2).reshape(-1, 21), orientations
+    if orientations is not None:
+        return _write_grains_out(str(path), orientations), orientations
+    activity('Finding initial orientations')
+    result = find_orientations(experiment)
+    write_results(result, experiment)
+    return np.loadtxt(path, ndmin=2).reshape(-1, 21), result.grain_orientations
 
 
 def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) -> None:

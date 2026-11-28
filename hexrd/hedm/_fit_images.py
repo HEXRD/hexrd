@@ -10,7 +10,7 @@ from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 import os
 from threading import Lock
-from typing import Any, Callable, Iterator, overload
+from typing import Any, Callable, Iterable, Iterator, overload
 
 import numpy as np
 from scipy.sparse import csr_array
@@ -24,7 +24,41 @@ from hexrd.hedm._progress import activity, check_cancelled
 from hexrd.hedm.experiment import HedmExperiment, _AdapterImageSeries
 
 
-class _FitImageSeries(ImageSeries):
+class SparseImageSeries(ImageSeries):
+    """Expose CSR frames and dense pixel selections through the ImageSeries interface."""
+
+    def _frame(self, index: int) -> csr_array:
+        raise NotImplementedError
+
+    def __iter__(self) -> Iterator[csr_array]:
+        return (self._frame(i) for i in range(len(self)))
+
+    @overload
+    def __getitem__(self, key: int) -> csr_array: ...
+
+    @overload
+    def __getitem__(self, key: tuple) -> np.ndarray: ...
+
+    @overload
+    def __getitem__(self, key: slice) -> list[csr_array]: ...
+
+    def __getitem__(
+        self, key: int | tuple | slice
+    ) -> csr_array | np.ndarray | list[csr_array]:
+        if isinstance(key, slice):
+            return [self._frame(i) for i in range(*key.indices(len(self)))]
+        if isinstance(key, tuple):
+            return self._pixels(key)
+        return self._frame(key)
+
+    def _pixels(self, key: tuple) -> np.ndarray:
+        return sample_pixels(self._frame(key[0]), key[1:])
+
+    def get_region(self, index: int, region: RegionType) -> np.ndarray:
+        return self._frame(index)[slice(*region[0]), slice(*region[1])].toarray()
+
+
+class _FitImageSeries(SparseImageSeries):
     """Read sparse frames without materializing a registered cache's dense images.
 
     Lazy FCH5 frames share a byte-bounded LRU. Dataset handles are process-local
@@ -141,25 +175,7 @@ class _FitImageSeries(ImageSeries):
                 self._remember(index, frame)
             return frame
 
-    def __iter__(self) -> Iterator[csr_array]:
-        return (self._frame(i) for i in range(len(self)))
-
-    @overload
-    def __getitem__(self, key: int) -> csr_array: ...
-
-    @overload
-    def __getitem__(self, key: tuple) -> np.ndarray: ...
-
-    @overload
-    def __getitem__(self, key: slice) -> list[csr_array]: ...
-
-    def __getitem__(
-        self, key: int | tuple | slice
-    ) -> csr_array | np.ndarray | list[csr_array]:
-        if isinstance(key, slice):
-            return [self._frame(i) for i in range(*key.indices(len(self)))]
-        if not isinstance(key, tuple):
-            return self._frame(key)
+    def _pixels(self, key: tuple) -> np.ndarray:
         cached = isinstance(self.frame_cache, FrameCacheImageSeriesAdapter)
         rows = None
         if (
@@ -174,9 +190,6 @@ class _FitImageSeries(ImageSeries):
         result = sample_pixels(self._frame(key[0], rows), key[1:], flatten=cached)
         # The historical experiment view accumulates sparse values into dense zeros.
         return result + np.zeros((), dtype=self.dtype) if cached else result
-
-    def get_region(self, index: int, region: RegionType) -> np.ndarray:
-        return self._frame(index)[slice(*region[0]), slice(*region[1])].toarray()
 
 
 def fit_image_series(experiment: HedmExperiment) -> dict[str, OmegaImageSeries]:
@@ -219,12 +232,57 @@ def sample_pixels(frame: csr_array, key: tuple, *, flatten: bool = False) -> np.
     return dense.reshape(shape)
 
 
+CSRFrame = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
+def store_frames(directory: Path, frames: Iterable[CSRFrame]) -> np.ndarray:
+    """Write canonical CSR buffers in frame order, returning their pixel offsets."""
+    offsets = [0]
+    with ExitStack() as stack:
+        files = [stack.enter_context((directory / key).open('wb'))
+                 for key in ('values', 'columns', 'pointers')]
+        for frame in frames:
+            for part, stream, dtype in zip(frame, files, (np.float64, np.int32, np.int32)):
+                np.asarray(part, dtype=dtype).tofile(stream)
+            offsets.append(offsets[-1] + len(frame[0]))
+    return np.asarray(offsets, dtype=np.int64)
+
+
 class SpotImageSeries(ImageSeries):
     """Nearest-neighbor spot measurement on frame-indexed CSR buffers."""
 
-    @property
+    def __init__(self, source: Any, path: str, offsets: np.ndarray) -> None:
+        super().__init__(source)
+        self.path, self.offsets = path, offsets
+
+    def __reduce__(self) -> tuple:
+        return type(self), (self._adapter, self.path, self.offsets)
+
+    def close(self) -> None:
+        pool = self.__dict__.pop('executor', None)
+        if pool is not None:
+            pool.shutdown()
+        arrays = self.__dict__.pop('arrays', None)
+        if arrays is not None:
+            for array in arrays[:3]:
+                if (mapping := getattr(array, '_mmap', None)) is not None:
+                    mapping.close()
+
+    @cached_property
     def arrays(self) -> tuple[np.ndarray, ...]:
-        raise NotImplementedError
+        directory = Path(self.path)
+
+        def column(name: str, dtype: type) -> np.ndarray:
+            if self.offsets[-1]:
+                return np.memmap(directory / name, dtype, mode='r')
+            return np.empty(0, dtype)
+
+        return (
+            column('values', np.float64),
+            column('columns', np.int32),
+            np.memmap(directory / 'pointers', np.int32, mode='r', shape=(len(self), self.shape[0] + 1)),
+            self.offsets,
+        )
 
     @cached_property
     def executor(self) -> ThreadPoolExecutor:
@@ -254,34 +312,7 @@ class SpotImageSeries(ImageSeries):
         return np.vstack(list(self.executor.map(measure, range(0, len(patches), step))))
 
 
-class _Foreground(SpotImageSeries):
-    """Temporary shared, canonical CSR data for nearest-neighbor spot summaries."""
-
-    def __init__(self, source: Any, path: str, offsets: np.ndarray) -> None:
-        super().__init__(source)
-        self.path, self.offsets = path, offsets
-
-    def __reduce__(self) -> tuple:
-        return type(self), (self._adapter, self.path, self.offsets)
-
-    def close(self) -> None:
-        pool = self.__dict__.pop('executor', None)
-        if pool is not None:
-            pool.shutdown()
-        arrays = self.__dict__.pop('arrays', None)
-        if arrays is not None:
-            for array in arrays[:3]:
-                array._mmap.close()
-
-    @cached_property
-    def arrays(self) -> tuple[np.ndarray, ...]:
-        directory = Path(self.path)
-        return (
-            np.memmap(directory / 'values', np.float64, mode='r'),
-            np.memmap(directory / 'columns', np.int32, mode='r'),
-            np.memmap(directory / 'pointers', np.int32, mode='r', shape=(len(self), self.shape[0] + 1)),
-            self.offsets,
-        )
+_Foreground = SpotImageSeries  # Older pickles refer to this class name.
 
 
 class _FitCanceled(Exception):
@@ -294,7 +325,7 @@ def _build_foreground(
     threshold: float,
     canceled: Callable[[], bool | None] | None,
     detector: str | None = None,
-) -> _Foreground | None:
+) -> SpotImageSeries | None:
     group = view._datasets()
     indices, data, frames = (group[k] for k in ('indices', 'data', 'frame_ids'))
     int_limit = np.iinfo(np.int32).max
@@ -319,7 +350,7 @@ def _build_foreground(
         return None
     data_column, pixel_column = _column_reader(data), _column_reader(indices)
 
-    def read(index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    def read(index: int) -> CSRFrame | None:
         first, last = map(int, bounds[index])
         return compact_frame(
             data_column(first, last, 0),
@@ -340,29 +371,20 @@ def _build_foreground(
     ):
         return None
     directory.mkdir()
-    offsets = [0]
-    with ExitStack() as stack:
-        files = [
-            stack.enter_context((directory / key).open('wb'))
-            for key in ('values', 'columns', 'pointers')
-        ]
-        pool = stack.enter_context(
-            ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 1))
-        )
-        for first in range(0, len(view), 24):
-            if detector is not None:
-                activity(f'{detector} · indexing frame {first + 1:,} of {len(view):,}')
-            for frame in pool.map(read, range(first, min(first + 24, len(view)))):
-                if canceled and canceled():
-                    raise _FitCanceled
-                if frame is None:
-                    return None
-                for part, stream in zip(frame, files):
-                    part.tofile(stream)
-                offsets.append(offsets[-1] + len(frame[0]))
-    if not offsets[-1]:
-        return None
-    return _Foreground(view, str(directory), np.asarray(offsets))
+    with ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 1)) as pool:
+        def frames_to_store() -> Iterator[CSRFrame]:
+            for first in range(0, len(view), 24):
+                if detector is not None:
+                    activity(f'{detector} · indexing frame {first + 1:,} of {len(view):,}')
+                for frame in pool.map(read, range(first, min(first + 24, len(view)))):
+                    if canceled and canceled():
+                        raise _FitCanceled
+                    if frame is None:
+                        return
+                    yield frame
+
+        offsets = store_frames(directory, frames_to_store())
+    return SpotImageSeries(view, str(directory), offsets) if len(offsets) == len(view) + 1 else None
 
 
 def _exchange(adapter: FrameCacheImageSeriesAdapter, threshold: float) -> tuple[Path, str]:
@@ -425,7 +447,7 @@ def indexed_frames(experiment: HedmExperiment, series: _AdapterImageSeries, rows
 
 
 def _claim_index(omega: OmegaImageSeries, adapter: FrameCacheImageSeriesAdapter,
-                 threshold: float, stack: ExitStack) -> _Foreground | None:
+                 threshold: float, stack: ExitStack) -> SpotImageSeries | None:
     if not isinstance(adapter._fname, (str, os.PathLike)):
         return None
     try:
@@ -440,7 +462,7 @@ def _claim_index(omega: OmegaImageSeries, adapter: FrameCacheImageSeriesAdapter,
                         and (path / 'values').stat().st_size == 8 * int(offsets[-1])
                         and (path / 'columns').stat().st_size == 4 * int(offsets[-1])
                         and (path / 'pointers').stat().st_size == 4 * len(omega) * (omega.shape[0] + 1)):
-                    return _Foreground(omega, str(path), offsets)
+                    return SpotImageSeries(omega, str(path), offsets)
     except (OSError, ValueError, KeyError, BadZipFile):
         pass
     return None

@@ -114,21 +114,19 @@ def compact_frame(
     width: int,
     threshold: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    count, previous_row, previous_col = 0, -1, -1
+    # Separate reductions let the compiler check several pixel coordinates at once.
+    if len(rows) != len(data) or len(cols) != len(data):
+        return None
+    count, valid = 0, True
     for i in range(len(data)):
-        row, col = int(rows[i]), int(cols[i])
-        if (
-            not np.isfinite(data[i])
-            or row < previous_row
-            or row >= height
-            or row < 0
-            or col < 0
-            or col >= width
-            or (row == previous_row and col <= previous_col)
-        ):
-            return None
-        previous_row, previous_col = row, col
+        r, c = int(rows[i]), int(cols[i])
+        valid &= np.isfinite(data[i]) & (r >= 0) & (r < height) & (c >= 0) & (c < width)
         count += data[i] > threshold
+    for i in range(1, len(data)):
+        r, prev = int(rows[i]), int(rows[i - 1])
+        valid &= (r > prev) | ((r == prev) & (int(cols[i]) > int(cols[i - 1])))
+    if not valid:
+        return None
     values, columns = np.empty(count), np.empty(count, dtype=np.int32)
     pointers = np.zeros(height + 1, dtype=np.int32)
     count = 0

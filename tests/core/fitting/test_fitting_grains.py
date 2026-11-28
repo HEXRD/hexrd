@@ -41,7 +41,8 @@ def problem(env: dict, monkeypatch: pytest.MonkeyPatch) -> GrainFitProblem:
         grains, 'matchOmegas', lambda *a, **k: (None, np.array([0.1, -0.03]))
     )
     monkeypatch.setattr(
-        grains.xfcapi, 'gvec_to_xy', lambda *a, **k: np.array([[0.4, -0.2], [0.2, 0.3]])
+        grains.native, '_projectGrain',
+        lambda _, omega, *a: np.column_stack(([[0.4, -0.2], [0.2, 0.3]], omega))
     )
     return GrainFitProblem(
         env['instrument'], {'panel': env['data']}, env['bmat'], env['wavelength']
@@ -181,29 +182,21 @@ def test_detector_order_and_empty_panels(env: dict, problem: GrainFitProblem) ->
 
 
 @pytest.mark.parametrize('bad_panel', [0, 1])
-def test_infeasible_projection_on_any_panel(
-    env: dict, problem: GrainFitProblem, monkeypatch: pytest.MonkeyPatch, bad_panel: int
-) -> None:
+def test_infeasible_projection_on_any_panel(env: dict, monkeypatch: pytest.MonkeyPatch, bad_panel: int) -> None:
     instrument = env['instrument']
     instrument.detectors['second'] = MagicMock(distortion=None)
     instrument.detectors['second'].rmat = np.eye(3)
-    instrument.detectors['second'].tvec = np.zeros(3)
-    problem = replace(
-        problem, reflections={'panel': env['data'], 'second': env['data']}
-    )
-    with patch.object(
-        grains.xfcapi,
-        'gvec_to_xy',
-        side_effect=[
-            np.full((2, 2), np.nan if i == bad_panel else 0.0) for i in range(2)
-        ],
-    ):
-        with pytest.raises(RuntimeError, match='infeasible'):
-            problem.predict(env['parameters'])
+    for i, panel in enumerate(instrument.detectors.values()):
+        panel.tvec = np.array([0., 0., -1. if i == bad_panel else 1.])
+    monkeypatch.setattr(grains, 'matchOmegas', lambda *a, **k: (None, np.array([0.1, -0.03])))
+    problem = GrainFitProblem(instrument, {k: env['data'] for k in instrument.detectors},
+                              env['bmat'], env['wavelength'])
+    with pytest.raises(RuntimeError, match='infeasible'):
+        problem.predict(env['parameters'])
 
 
 @pytest.mark.parametrize("case", ["success", "period", "error"])
-@patch('hexrd.hedm.fitting.grains.xfcapi.oscill_angles_of_hkls')
+@patch('hexrd.hedm.fitting.grains.native._grainOmegaSolutions')
 def test_matchOmegas(mock_os, case, env):
     xyo = np.array([[0, 0, 0]])
 
@@ -239,3 +232,45 @@ def test_invalid_problem_inputs(env: dict, problem: GrainFitProblem, case: str) 
         ),
     ):
         replace(problem, reflections=data)
+
+
+@pytest.mark.parametrize('origin', [None, -7.3, 12.4])
+@pytest.mark.parametrize('singleton', [False, True])
+def test_omega_matches_full_diffraction_solution(origin: float | None, singleton: bool) -> None:
+    # A triclinic reciprocal basis, tilted beam and nonzero chi exercise the
+    # general geometry; a shifted full turn can change ties at a branch cut.
+    bmat = np.array([[0.3, -0.1, 0.14], [0.0, 0.25, 0.05], [0.0, 0.0, 0.4]])
+    hkls = np.array([[2, 1, -1, 2], [-1, 0, 1, 0], [2, -1, 0, 1]])
+    beam, eta = np.array([0.12, -0.04, -0.99]), np.array([1., 0., 0.])
+    rotation = grains.xfcapi.make_rmat_of_expmap([1., 0.3, -0.1])
+    period = None if origin is None else [origin, origin + 2*np.pi]
+    observed = np.array([[0., 0., 0.1], [0., 0., -1.7], [0., 0., 2.], [0., 0., 3.1]])
+    if singleton:
+        observed = observed[:1]
+    angles = grains.xfcapi.oscill_angles_of_hkls(
+        hkls.T, 0.3, rotation, bmat, 0.35, v_inv=None, beam_vec=beam, eta_vec=eta)
+    candidates = np.stack([a[:, 2] for a in angles])
+    measured = observed[:, 2]
+    if period is not None:
+        candidates = rotations.mapAngle(candidates, period)
+        measured = rotations.mapAngle(measured, period)
+    winners = np.argmin(rotations.angularDifference(measured, candidates), axis=0)
+    selected, omega = matchOmegas(observed, hkls, 0.3, rotation, bmat, 0.35,
+                                  vInv=None, beamVec=beam, etaVec=eta, omePeriod=period)
+    np.testing.assert_array_equal(selected, [winners == 0, winners == 1])
+    np.testing.assert_array_equal(omega, np.choose(winners, candidates))
+
+
+def test_native_grain_projection_matches_normalized_vectors() -> None:
+    rotation = grains.xfcapi.make_rmat_of_expmap([0.1, -0.2, 0.03])
+    omega = np.array([0., 0.01, -0.02, 0.1, -0.07, 0.49])
+    crystal = np.array([[0.2, 0.06, -0.03]]).T * [0., 1e-200, 1e-16, 2., 1e140, 1e200]
+    rd = np.eye(3)
+    td, ts, tc = np.array([1., 2., -800.]), np.zeros(3), np.array([0.01, 0.02, 0.03])
+    beam = np.array([0.01, 0., -1.])
+    with np.errstate(over='ignore'):
+        xy = grains.xfcapi.gvec_to_xy(
+            grains.mutil.unitVector(crystal).T, rd, grains.xfcapi.make_sample_rmat(.1, omega),
+            rotation, td, ts, tc, beam_vec=beam)
+        actual = grains.native._projectGrain(crystal, omega, .1, rd, rotation, td, ts, tc, beam)
+    np.testing.assert_array_equal(actual, np.column_stack((xy, omega)))

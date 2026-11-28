@@ -1651,13 +1651,24 @@ class HEDMInstrument(object):
             det_xy, mask = self._get_panel_mask(
                 tth_tol, eta_tol, predictions[2][0], panel, rMat_c, tVec_c
             )
-            hkl_ids, hkls_p, ang_centers, xy_centers, ang_pixel_size = (
-                item[0][mask] for item in predictions
-            )
             omega_image_series = _parse_imgser_dict(
                 imgser_dict, detector_id, roi=panel.roi, group=panel.group
             )
             assert isinstance(omega_image_series, OmegaImageSeries)
+            evaluated = np.degrees(predictions[2][0][mask, 2, None]) + ome_grid
+            frames = _spot_frames(omega_image_series, evaluated)
+            # Original patch IDs are part of the spot table and overlap files.
+            # Clip incomplete scan windows before projecting their sampling grids.
+            complete = np.all(frames != -1, axis=1)
+            patch_ids = np.flatnonzero(complete)
+            if len(patch_ids) != len(frames):
+                for hkl in predictions[1][0][mask][~complete]:
+                    logger.warning("window for %s falls outside omega range", hkl)
+                frames, evaluated = frames[complete], evaluated[complete]
+                mask[mask] = complete
+            hkl_ids, hkls_p, ang_centers, xy_centers, ang_pixel_size = (
+                item[0][mask] for item in predictions
+            )
             nrows, ncols = panel.shape
             panel_buffer = panel_buffer_as_2d_array(panel)
             patches: Iterable[Any] = (
@@ -1686,8 +1697,6 @@ class HEDMInstrument(object):
                 )
             )
 
-            evaluated = np.degrees(ang_centers[:, 2, None]) + ome_grid
-            frames = _spot_frames(omega_image_series, evaluated)
             bulk = getattr(omega_image_series._adapter, 'get_peaks', None)
             peaks = None
             if (bulk and len(frames) and tuple(omega_image_series.shape) == (nrows, ncols)
@@ -1718,11 +1727,6 @@ class HEDMInstrument(object):
 
             for patch_id, patch in enumerate(patches):
                 hkl_id, hkl = hkl_ids[patch_id], hkls_p[patch_id, :]
-                frame_indices = frames[patch_id].tolist()
-                if -1 in frame_indices:
-                    logger.warning("window for %s falls outside omega range", hkl)
-                    continue
-
                 if check_only:
                     vertices = panel.cartToPixel(patch)
                     ijs = polygon(vertices[:, 0], vertices[:, 1])
@@ -1740,6 +1744,7 @@ class HEDMInstrument(object):
                 else:
                     ijs = np.clip(ijs[0], 0, nrows - 1), np.clip(ijs[1], 0, ncols - 1)
                     valid = panel_buffer[ijs]
+                    frame_indices = frames[patch_id].tolist()
                     raw = np.stack([omega_image_series[i, *ijs] for i in frame_indices])
                     contains_signal = np.any(raw[:, valid] > threshold)
                     raw[:, ~valid] = 0
@@ -1764,7 +1769,7 @@ class HEDMInstrument(object):
                     next_invalid_peak_id -= 1
                     sum_intensities = max_intensities = np.nan
                 else:
-                    peak_id = patch_id
+                    peak_id = int(patch_ids[patch_id])
                     centroid, sum_intensities, max_intensities = peak
                     tth, eta = vtx_angs
                     edges[patch_id] = tth[0, 0], tth[0, 1], eta[0, 0], eta[1, 0]
@@ -1778,7 +1783,7 @@ class HEDMInstrument(object):
                     text_rows.append(summary)
                 if full_record:
                     record = [
-                        detector_id, patch_id, peak_id, hkl_id, hkl,
+                        detector_id, int(patch_ids[patch_id]), peak_id, hkl_id, hkl,
                         vtx_angs[0][0, :], vtx_angs[1][:, 0], np.radians(evaluated[patch_id]),
                         xy_eval.T.reshape(2, *ijs[0].shape), ijs, frame_indices, patch_data,
                         ang_centers[patch_id], xy_centers[patch_id], meas_angs, meas_xy,
@@ -1953,8 +1958,7 @@ class _TextDataWriter:
         self.fid = filename if isinstance(filename, IOBase) else open(filename, 'w')
         self.fid.write(self._HEADER + '\n')
 
-    def _write_row(self, values: Sequence[Any]) -> str:
-        line = self._ROW_FORMAT.format(*values)
+    def _write_line(self, line: str) -> str:
         self.fid.write(line + '\n')
         return line
 
@@ -1975,6 +1979,8 @@ class PatchDataWriter(_TextDataWriter):
         'pred tth', 'pred eta', 'pred ome', 'meas tth', 'meas eta', 'meas ome',
         'pred X', 'pred Y', 'meas X', 'meas Y')
     _ROW_FORMAT = '  '.join(['{:<6d}']*5 + ['{:<12e}']*2 + ['{:<23.16e}']*10)
+    _REAL_ROW = '  '.join(['%-6d']*5 + ['%-12e']*2 + ['%-23.16e']*10)
+    _REAL_TYPES = {float, int, *(np.dtype(t).type for t in np.typecodes['AllInteger'] + np.typecodes['Float'])}
     # fmt: on
 
     def dump_patch(
@@ -1987,8 +1993,16 @@ class PatchDataWriter(_TextDataWriter):
             spot_int = max_int = np.nan
             mangs, mxy = np.full(3, np.nan), np.full(2, np.nan)
         assert mxy is not None
-        return self._write_row([int(peak_id), int(hkl_id), *map(int, hkl), spot_int, max_int,
-                                *pangs.tolist(), *mangs.tolist(), *pxy.tolist(), *mxy.tolist()])
+        # Convert numeric NumPy scalars in bulk before text formatting.
+        indices = (hkl.tolist() if type(hkl) is np.ndarray and hkl.ndim == 1
+                   and hkl.dtype.kind in 'fiu' else hkl)
+        fields = (int(peak_id), int(hkl_id), *map(int, indices), spot_int, max_int,
+                  *pangs.tolist(), *mangs.tolist(), *pxy.tolist(), *mxy.tolist())
+        if (len(fields) == 17 and type(pangs) is type(mangs) is type(pxy) is type(mxy) is np.ndarray
+                and pangs.dtype.kind == mangs.dtype.kind == pxy.dtype.kind == mxy.dtype.kind == 'f'
+                and type(spot_int) in self._REAL_TYPES and type(max_int) in self._REAL_TYPES):
+            return self._write_line(self._REAL_ROW % fields)
+        return self._write_line(self._ROW_FORMAT.format(*fields))
 
 
 class GrainDataWriter(_TextDataWriter):
@@ -2041,7 +2055,7 @@ class GrainDataWriter(_TextDataWriter):
             self._array_row += 1
             return res
 
-        return self._write_row(res)
+        return self._write_line(self._ROW_FORMAT.format(*res))
 
 
 class GrainDataWriter_h5(object):

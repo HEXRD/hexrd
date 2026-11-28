@@ -1337,11 +1337,13 @@ def write_results(results: FindOrientationsResult,
     return analysis_dir
 
 
-def _write_grains_out(path: str, qbar: np.ndarray) -> None:
+def _write_grains_out(path: str, qbar: np.ndarray) -> np.ndarray:
     """Write the shared grain-table format from scalar-first orientations."""
     from contextlib import closing
     from hexrd.hedm.grain_data import GrainDataWriter, grains_from_orientations
 
+    table = grains_from_orientations(qbar)
     with closing(GrainDataWriter(filename=path)) as writer:
-        for row in grains_from_orientations(qbar):
+        for row in table:
             writer.dump_row([int(row[0]), *row[1:]])
+    return table

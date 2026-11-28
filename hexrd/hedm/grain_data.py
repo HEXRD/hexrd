@@ -123,6 +123,23 @@ def write_results(
     GrainData.from_array(table).save(directory / grains_npz)
 
 
+def load_grain_seeds(
+    experiment: HedmExperiment, clean: bool, orientations: np.ndarray | None = None,
+) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """Load a configured estimate or, in its absence, accepted orientations."""
+    from hexrd.hedm._progress import activity
+
+    estimate = experiment.fit_grains.estimate
+    if estimate is not None and not clean:
+        activity(f'Reading estimate from {estimate}')
+        return np.loadtxt(estimate, ndmin=2), orientations
+    accepted = Path(experiment.accepted_orientations_file)
+    if orientations is None and accepted.is_file():
+        activity(f'Reading orientations from {accepted}')
+        orientations = np.loadtxt(accepted, ndmin=2).T
+    return None, orientations
+
+
 def grains_from_orientations(quaternions: np.ndarray) -> np.ndarray:
     """Build a standard (n, 21) grain table from quaternion columns (4, n)."""
     quaternions = np.asarray(quaternions)

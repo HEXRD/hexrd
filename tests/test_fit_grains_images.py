@@ -200,7 +200,7 @@ def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
     rows, cols = np.meshgrid(np.arange(50), np.arange(50), indexing='ij')
     with backend.foreground_cache({'det': raw}, 1000, True) as series:
         compact = series['det']._adapter
-        assert isinstance(compact, backend._Foreground)
+        assert isinstance(compact, backend.SpotImageSeries)
         from hexrd.hedm._fit_kernels import sample_patch
 
         actual = sample_patch(*compact.arrays, np.array([0, 3]), rows, cols)
@@ -245,6 +245,20 @@ def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
     with backend.foreground_cache({'det': raw}, 1000, True) as series:
         assert series['det'] is raw
         np.testing.assert_array_equal(raw[0, rows, cols], frames[0, rows, cols])
+
+
+def test_empty_foreground_stays_sparse(cache_file) -> None:
+    frames = np.ones((2, 40, 60), dtype=float)
+    raw = backend.OmegaImageSeries(reader(str(cache_file(frames)), cache_size_mb=1))
+    with backend.foreground_cache({'det': raw}, 10., True) as series:
+        view = series['det']._adapter
+        assert isinstance(view, backend.SpotImageSeries)
+        values, columns, pointers, offsets = view.arrays
+        assert not (values.size or columns.size or pointers.any() or offsets.any())
+        rows = cols = np.array([[0, 2, 2], [1, 0, 1]])
+        result = view.get_peaks([((rows, cols),)], np.array([[0, 1]]),
+                                np.ones(view.shape, dtype=bool), 10.)
+        np.testing.assert_array_equal(result, np.zeros((1, 6)))
 
 
 @pytest.mark.parametrize('stale', [False, True])

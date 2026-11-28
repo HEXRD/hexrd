@@ -71,6 +71,8 @@ def test_exclusions_with_unsorted_hkls() -> None:
         # Master IDs refer to the input order, not the sorted order.
         assert pd.getHKLID((2, 0, 0), master=True) == 2
         assert pd.getHKLID((2, 2, 0), master=True) == 0
+        assert pd.getHKLID(pd.hkls, master=True) == [2, 0]
+        assert pd.getHKLID([8, (0, 0, -2), (-2, 0, 2), (0, 0, -2)]) == [8, 0, 1, 0]
         assert pd.getHKLs(2).tolist() == [[2, 0, 0]]
         with pytest.raises(RuntimeError, match='excluded'):
             pd.getHKLs(1)
