@@ -39,7 +39,6 @@ from hexrd.core.rotations import mapAngle
 from hexrd.core.transforms.xfcapi import (
     angles_to_dvec,
     make_rmat_of_expmap,
-    oscill_angles_of_hkls,
 )
 from hexrd.core.utils.decorators import memoize
 from hexrd.core.utils.panel_buffer import panel_buffer_from_str
@@ -793,155 +792,69 @@ class Detector:
 
     def config_dict(
         self,
-        chi=0,
-        tvec=ct.zeros_3,
-        beam_energy=beam_energy_DFLT,
-        beam_vector=ct.beam_vec,
-        sat_level=None,
-        panel_buffer=None,
-        style='yaml',
-    ):
+        chi: float = 0,
+        tvec: np.ndarray = ct.zeros_3,
+        beam_energy: float = beam_energy_DFLT,
+        beam_vector: np.ndarray = ct.beam_vec,
+        sat_level: float | None = None,
+        panel_buffer: np.ndarray | list | str | None = None,
+        style: str = 'yaml',
+    ) -> dict:
+        """Serialize the panel with the beam and stage used for projection.
+
+        HDF5 retains the pixel mask. YAML represents a 2-D mask with zero
+        border widths. Both formats retain named masks and explicit borders.
         """
-        Return a dictionary of detector parameters.
+        style = style.lower()
+        assert style in (
+            'yaml',
+            'hdf5',
+        ), f"style must be either 'yaml', or 'hdf5'; you gave '{style}'"
 
-        Optional instrument level parameters.  This is a convenience function
-        to work with the APIs in several functions in xrdutil.
+        def encode(array: np.ndarray) -> list | np.ndarray:
+            return array.tolist() if style == 'yaml' else array
 
-        Parameters
-        ----------
-        chi : float, optional
-            DESCRIPTION. The default is 0.
-        tvec : array_like (3,), optional
-            DESCRIPTION. The default is ct.zeros_3.
-        beam_energy : float, optional
-            DESCRIPTION. The default is beam_energy_DFLT.
-        beam_vector : aray_like (3,), optional
-            DESCRIPTION. The default is ct.beam_vec.
-        sat_level : scalar, optional
-            DESCRIPTION. The default is None.
-        panel_buffer : scalar, array_like (2,), or str, optional
-            DESCRIPTION. The default is None.
-
-        Returns
-        -------
-        config_dict : dict
-            DESCRIPTION.
-
-        """
-        assert style.lower() in ['yaml', 'hdf5'], (
-            "style must be either 'yaml', or 'hdf5'; you gave '%s'" % style
+        pixels = dict(
+            rows=int(self.rows),
+            columns=int(self.cols),
+            size=[float(self.pixel_size_row), float(self.pixel_size_col)],
         )
-
-        config_dict = {}
-
-        # =====================================================================
-        # DETECTOR PARAMETERS
-        # =====================================================================
-        # transform and pixels
-        #
-        # assign local vars; listify if necessary
-        tilt = self.tilt
-        translation = self.tvec
-        roi = (
-            None
-            if self.roi is None
-            else np.array([self.roi[0][0], self.roi[1][0]]).flatten()
-        )
-        if style.lower() == 'yaml':
-            tilt = tilt.tolist()
-            translation = translation.tolist()
-            tvec = tvec.tolist()
-            roi = None if roi is None else roi.tolist()
-
-        det_dict = dict(
+        if self.roi is not None:
+            pixels['roi'] = encode(np.array([self.roi[0][0], self.roi[1][0]]).flatten())
+        detector = dict(
             detector_type=self.detector_type,
-            transform=dict(
-                tilt=tilt,
-                translation=translation,
-            ),
-            pixels=dict(
-                rows=int(self.rows),
-                columns=int(self.cols),
-                size=[float(self.pixel_size_row), float(self.pixel_size_col)],
-            ),
+            transform=dict(tilt=encode(self.tilt), translation=encode(self.tvec)),
+            pixels=pixels,
         )
-
-        if roi is not None:
-            # Only add roi if it is not None
-            det_dict['pixels']['roi'] = roi
-
         if self.group is not None:
-            # Only add group if it is not None
-            det_dict['group'] = self.group
-
-        # distortion
+            detector['group'] = self.group
         if self.distortion is not None:
-            dparams = self.distortion.params
-            if style.lower() == 'yaml':
-                dparams = dparams.tolist()
-            dist_d = dict(function_name=self.distortion.maptype, parameters=dparams)
-            det_dict['distortion'] = dist_d
-
-        # saturation level
-        if sat_level is None:
-            sat_level = self.saturation_level
-        det_dict['saturation_level'] = float(sat_level)
-
-        # panel buffer
+            detector['distortion'] = dict(
+                function_name=self.distortion.maptype,
+                parameters=encode(self.distortion.params),
+            )
+        detector['saturation_level'] = float(
+            self.saturation_level if sat_level is None else sat_level
+        )
         if panel_buffer is None:
-            # could be none, a 2-element list, a 2-d array (rows, cols),
-            # or a str of a known panel buffer name
             panel_buffer = copy.deepcopy(self.panel_buffer)
-        # !!! now we have to do some style-dependent munging of panel_buffer
         if isinstance(panel_buffer, np.ndarray):
-            if panel_buffer.ndim == 1:
-                if len(panel_buffer) != 2:
-                    raise ValueError(
-                        'panel_buffer must be a 2-element array-like or a 2-d array'
-                    )
-                # if here is a 2-element array
-                if style.lower() == 'yaml':
-                    panel_buffer = panel_buffer.tolist()
-            elif panel_buffer.ndim == 2:
-                if style.lower() == 'yaml':
-                    # !!! can't practically write array-like buffers to YAML
-                    #     so forced to clobber
-                    logger.debug("clobbering panel buffer array in yaml-ready output")
-                    panel_buffer = [0.0, 0.0]
-            else:
+            if panel_buffer.shape == (2,):
+                panel_buffer = encode(panel_buffer)
+            elif panel_buffer.ndim != 2:
                 raise ValueError(
                     'panel_buffer must be a 2-element array-like or a 2-d array'
                 )
-        elif panel_buffer is None or isinstance(panel_buffer, str):
-            pass
-        det_dict['buffer'] = panel_buffer
-
-        det_dict.update(self.extra_config_kwargs)
-
-        # =====================================================================
-        # SAMPLE STAGE PARAMETERS
-        # =====================================================================
-        stage_dict = dict(chi=chi, translation=tvec)
-
-        # =====================================================================
-        # BEAM PARAMETERS
-        # =====================================================================
-        # !!! make_reflection_patches is still using the vector
-        # azim, pola = calc_angles_from_beam_vec(beam_vector)
-        # beam_dict = dict(
-        #     energy=beam_energy,
-        #     vector=dict(
-        #         azimuth=azim,
-        #         polar_angle=pola
-        #     )
-        # )
-        beam_dict = dict(energy=beam_energy, vector=beam_vector)
-
-        config_dict['detector'] = det_dict
-        config_dict['oscillation_stage'] = stage_dict
-        config_dict['beam'] = beam_dict
-
-        return config_dict
+            elif style == 'yaml':
+                logger.debug("clobbering panel buffer array in yaml-ready output")
+                panel_buffer = [0.0, 0.0]
+        detector['buffer'] = panel_buffer
+        detector.update(self.extra_config_kwargs)
+        return dict(
+            detector=detector,
+            oscillation_stage=dict(chi=chi, translation=encode(tvec)),
+            beam=dict(energy=beam_energy, vector=beam_vector),
+        )
 
     def cartToPixel(self, xy_det, pixels=False, apply_distortion=False):
         """
@@ -1576,54 +1489,13 @@ class Detector:
         wavelength: float | None = None,
         energy_correction: dict[str, float] | None = None,
     ):
-        """
-        Simulate a monochromatic rotation series for a list of grains.
-
-        Parameters
-        ----------
-        plane_data : PlaneData
-            DESCRIPTION.
-        grain_param_list : list[Sequence[float]]
-            DESCRIPTION.
-        eta_ranges : TYPE, optional
-            DESCRIPTION. The default is [(-np.pi, np.pi)].
-        ome_ranges : TYPE, optional
-            DESCRIPTION. The default is [(-np.pi, np.pi)].
-        ome_period : TYPE, optional
-            DESCRIPTION. The default is (-np.pi, np.pi).
-        chi : TYPE, optional
-            DESCRIPTION. The default is 0..
-        tVec_s : TYPE, optional
-            DESCRIPTION. The default is ct.zeros_3.
-        wavelength : TYPE, optional
-            DESCRIPTION. The default is None.
-
-        Returns
-        -------
-        valid_ids : TYPE
-            DESCRIPTION.
-        valid_hkls : TYPE
-            DESCRIPTION.
-        valid_angs : TYPE
-            DESCRIPTION.
-        valid_xys : TYPE
-            DESCRIPTION.
-        ang_pixel_size : TYPE
-            DESCRIPTION.
-
-        """
-        # grab B-matrix from plane data
+        """Predict visible HKL IDs, indices, angles, positions and angular pixel sizes per grain."""
         bMat = plane_data.latVecOps['B']
 
-        # reconcile wavelength
-        #   * added sanity check on exclusions here; possible to
-        #   * make some reflections invalid (NaN)
         if wavelength is None:
             wavelength = plane_data.wavelength
-        else:
-            # TODO: This function should not be modifying input arguments
-            if plane_data.wavelength != wavelength:
-                plane_data.wavelength = ct.keVToAngstrom(wavelength)
+        elif plane_data.wavelength != wavelength:
+            plane_data.wavelength = ct.keVToAngstrom(wavelength)
         assert not np.any(np.isnan(plane_data.getTTh())), (
             "plane data exclusions incompatible with wavelength"
         )
@@ -1631,7 +1503,6 @@ class Detector:
         # vstacked G-vector id, h, k, l
         full_hkls = xrdutil._fetch_hkls_from_planedata(plane_data)
 
-        """ LOOP OVER GRAINS """
         valid_ids = []
         valid_hkls = []
         valid_angs = []
@@ -1651,24 +1522,16 @@ class Detector:
                 tVec_c,
             )
 
-            # All possible bragg conditions as vstacked [tth, eta, ome]
-            # for each omega solution
-            angList = np.vstack(
-                oscill_angles_of_hkls(
-                    full_hkls[:, 1:],
-                    chi,
-                    rMat_c,
-                    bMat,
-                    corrected_wavelength,
-                    v_inv=vInv_s,
-                    beam_vec=self.bvec,
-                )
-            )
-
-            # filter by eta and omega ranges
-            # ??? get eta range from detector?
-            allAngs, allHKLs = xrdutil._filter_hkls_eta_ome(
-                full_hkls, angList, eta_ranges, ome_ranges
+            allAngs, allHKLs = xrdutil.rotation_series_angles(
+                full_hkls,
+                bMat,
+                rMat_c,
+                vInv_s,
+                corrected_wavelength,
+                chi,
+                self.bvec,
+                eta_ranges,
+                ome_ranges,
             )
             allAngs[:, 2] = mapAngle(allAngs[:, 2], ome_period)
 
@@ -1687,14 +1550,8 @@ class Detector:
             xys_p, on_panel = self.clip_to_panel(det_xy)
             valid_xys.append(xys_p)
 
-            # filter angs and hkls that are on the detector plane
-            # !!! check this -- seems unnecessary but the results of
-            #     _project_on_detector_plane() can have len < the input?
-            #     the output of _project_on_detector_plane has been modified to
-            #     hand back the index array to remedy this JVB 2020-05-27
-            if np.any(~on_plane):
-                allAngs = np.atleast_2d(allAngs[on_plane, :])
-                allHKLs = np.atleast_2d(allHKLs[on_plane, :])
+            if not np.all(on_plane):
+                allAngs, allHKLs = allAngs[on_plane], allHKLs[on_plane]
 
             # grab hkls and gvec ids for this panel
             valid_hkls.append(allHKLs[on_panel, 1:])

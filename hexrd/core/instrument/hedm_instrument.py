@@ -30,10 +30,12 @@ Created on Fri Dec  9 13:05:27 2016
 
 @author: bernier2
 """
+
 from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 import copy
 import logging
+import os
 from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from functools import partial
@@ -53,7 +55,6 @@ from io import IOBase
 
 from scipy import ndimage
 from scipy.linalg import logm
-from skimage.measure import regionprops
 
 from hexrd.core import constants
 from hexrd.core.imageseries import ImageSeries
@@ -94,7 +95,6 @@ from .planar_detector import PlanarDetector
 from skimage.draw import polygon
 from skimage.util import random_noise
 from hexrd.powder.wppf import wppfsupport
-
 
 logger = logging.getLogger()
 logger.setLevel('INFO')
@@ -1084,7 +1084,9 @@ class HEDMInstrument(object):
         par_dict: InstrumentConfig = {
             'id': self.id,
             # Preserve the classical single-beam representation.
-            'beam': next(iter(beam_dict.values())) if len(beam_dict) == 1 else beam_dict,
+            'beam': (
+                next(iter(beam_dict.values())) if len(beam_dict) == 1 else beam_dict
+            ),
             'oscillation_stage': {'chi': self.chi, 'translation': self.tvec.tolist()},
             'detectors': det_dict,
         }
@@ -1101,8 +1103,10 @@ class HEDMInstrument(object):
                 def _write_group(file: h5py.File) -> None:
                     instr_grp = file.create_group('instrument')
                     unwrap_dict_to_h5(
-                        instr_grp, cast(dict[str, HDF5Value], par_dict),
-                        asattr=False, **dataset_options,
+                        instr_grp,
+                        cast(dict[str, HDF5Value], par_dict),
+                        asattr=False,
+                        **dataset_options,
                     )
                     if self.active_beam_name is not None:
                         instr_grp.attrs['active_beam'] = self.active_beam_name
@@ -1415,9 +1419,11 @@ class HEDMInstrument(object):
 
         images = []
         for detector_id, panel in self.detectors.items():
-            images.append(_parse_imgser_dict(
-                imgser_dict, detector_id, roi=panel.roi, group=panel.group
-            ))
+            images.append(
+                _parse_imgser_dict(
+                    imgser_dict, detector_id, roi=panel.roi, group=panel.group
+                )
+            )
 
         panels = [self.detectors[k] for k in self.detectors]
         instr_cfgs = [make_instr_cfg(x) for x in panels]
@@ -1637,45 +1643,16 @@ class HEDMInstrument(object):
 
     def simulate_rotation_series(
         self,
-        plane_data,
-        grain_param_list,
-        eta_ranges=[
-            (-np.pi, np.pi),
-        ],
-        ome_ranges=[
-            (-np.pi, np.pi),
-        ],
-        ome_period=(-np.pi, np.pi),
-        wavelength=None,
-    ):
-        """
-        Simulate a monochromatic rotation series over the instrument.
-
-        Parameters
-        ----------
-        plane_data : TYPE
-            DESCRIPTION.
-        grain_param_list : TYPE
-            DESCRIPTION.
-        eta_ranges : TYPE, optional
-            DESCRIPTION. The default is [(-np.pi, np.pi), ].
-        ome_ranges : TYPE, optional
-            DESCRIPTION. The default is [(-np.pi, np.pi), ].
-        ome_period : TYPE, optional
-            DESCRIPTION. The default is (-np.pi, np.pi).
-        wavelength : TYPE, optional
-            DESCRIPTION. The default is None.
-
-        Returns
-        -------
-        results : TYPE
-            DESCRIPTION.
-
-        TODO: revisit output; dict, or concatenated list?
-        """
-        results = dict.fromkeys(self.detectors)
-        for det_key, panel in self.detectors.items():
-            results[det_key] = panel.simulate_rotation_series(
+        plane_data: PlaneData,
+        grain_param_list: list[Sequence[float]],
+        eta_ranges: Sequence[tuple] = ((-np.pi, np.pi),),
+        ome_ranges: Sequence[tuple] = ((-np.pi, np.pi),),
+        ome_period: tuple | np.ndarray = (-np.pi, np.pi),
+        wavelength: float | None = None,
+    ) -> dict[str, tuple]:
+        """Predict rotation-series reflections for each detector and grain."""
+        return {
+            name: panel.simulate_rotation_series(
                 plane_data,
                 grain_param_list,
                 eta_ranges=eta_ranges,
@@ -1686,102 +1663,8 @@ class HEDMInstrument(object):
                 wavelength=wavelength,
                 energy_correction=self.energy_correction,
             )
-        return results
-
-    def _pull_spots_check_only(
-        self,
-        plane_data: PlaneData,
-        grain_params: tuple[float, ...] | NDArray[np.float64],
-        imgser_dict: Mapping[str, OmegaImageSeries | NDArray[np.float64]],
-        tth_tol: float = 0.25,
-        eta_tol: float = 1.0,
-        ome_tol: float = 1.0,
-        threshold: int = 10,
-        eta_ranges: Sequence[tuple[float, float]] = ((-np.pi, np.pi),),
-        ome_period: Optional[tuple[float, float]] = None,
-    ):
-        rMat_c = make_rmat_of_expmap(grain_params[:3])
-        tVec_c = np.asarray(grain_params[3:6])
-
-        oims0 = next(iter(imgser_dict.values()))
-        # Assert because subsequent nested function calls are too broadly typed
-        assert isinstance(oims0, OmegaImageSeries)
-        omega_ranges = [
-            np.radians([i['ostart'], i['ostop']]) for i in oims0.omegawedges.wedges
-        ]
-        if ome_period is None:
-            ims = next(iter(imgser_dict.values()))
-            assert isinstance(ims, OmegaImageSeries)
-            ome_period = np.radians(ims.omega[0, 0] + np.array([0.0, 360.0]))
-
-        delta_omega = oims0.omega[0, 1] - oims0.omega[0, 0]
-        _, ome_grid = make_tolerance_grid(delta_omega, ome_tol, 1, adjust_window=True)
-
-        sim_results = self.simulate_rotation_series(
-            plane_data,
-            [grain_params],
-            eta_ranges=eta_ranges,
-            ome_ranges=omega_ranges,
-            ome_period=ome_period,
-        )
-
-        patch_has_signal = []
-        output = defaultdict(list)
-        for detector_id, panel in self.detectors.items():
-            # pull out the OmegaImageSeries for this panel from input dict
-            omega_image_series = _parse_imgser_dict(
-                imgser_dict, detector_id, roi=panel.roi, group=panel.group
-            )
-            assert isinstance(omega_image_series, OmegaImageSeries)
-            panel_buffer = panel_buffer_as_2d_array(panel)
-
-            hkl_ids, hkls_p, ang_centers, xy_centers, ang_pixel_size = [
-                item[0] for item in sim_results[detector_id]
-            ]
-
-            det_xy, mask = self._get_panel_mask(
-                tth_tol, eta_tol, ang_centers, panel, rMat_c, tVec_c
-            )
-
-            patch_xys = det_xy.reshape(-1, 4, 2)[mask]
-            hkls_p = hkls_p[mask]
-            ang_centers = ang_centers[mask]
-            hkl_ids = hkl_ids[mask]
-            xy_centers = xy_centers[mask]
-            ang_pixel_size = ang_pixel_size[mask]
-
-            for ang_index, angs in enumerate(ang_centers):
-                omega_eval = np.degrees(angs[2]) + ome_grid
-
-                frame_indices = [
-                    omega_image_series.omega_to_frame(omega)[0] for omega in omega_eval
-                ]
-                if -1 in frame_indices:
-                    logger.warning(
-                        f"window for {hkls_p[ang_index, :]} falls outside omega range"
-                    )
-                    continue
-
-                ijs = panel.cartToPixel(patch_xys[ang_index])
-                ii, jj = polygon(ijs[:, 0], ijs[:, 1])
-
-                # Clip pixel indices to valid detector dimensions
-                nrows, ncols = panel.shape
-                np.clip(ii, 0, nrows - 1, out=ii)
-                np.clip(jj, 0, ncols - 1, out=jj)
-
-                patch_data_raw = np.stack(
-                    [omega_image_series[i_frame, ii, jj] for i_frame in frame_indices],
-                    axis=0,
-                )
-
-                # Pixels excluded by the panel buffer cannot count as signal
-                patch_has_signal.append(
-                    np.any(patch_data_raw[:, panel_buffer[ii, jj]] > threshold)
-                )
-                output[detector_id].append((ii, jj, frame_indices))
-
-        return patch_has_signal, output
+            for name, panel in self.detectors.items()
+        }
 
     def pull_spots(
         self,
@@ -1802,86 +1685,33 @@ class HEDMInstrument(object):
         check_only: bool = False,
         interp: Literal['nearest', 'bilinear'] = 'nearest',
         quiet: Optional[Any] = None,
-    ) -> tuple[list[np.bool_], defaultdict[str, list[list]]]:
-        """Extract reflection info from a rotation series.
+    ) -> tuple[list[np.bool_], defaultdict[str, list[Any]]]:
+        """Extract spots from panel-to-OmegaImageSeries inputs.
 
-        Input must be encoded as an OmegaImageseries object.
+        Grain parameters are exponential-map orientation (3), centroid (3),
+        inverse stretch (6 Mandel components). Tolerances use degrees; eta/omega
+        ranges use radians. The first series determines a missing omega period.
 
-        plane_data : PlaneData
-            Object containing crystallographic plane data
-        grain_params : list or NDArray[np.float64]
-            A 6-element array defining the grain's orientation and position.
-            The first 3 elements are orientation parameters (exponential map),
-            and the last 3 are the translation vector in the sample frame.
-        imgser_dict : dict
-            Map for detector IDs to OmegaImageSeries objects.
-        tth_tol : float, optional
-            Tolerance in 2-theta (radial direction) in degrees. Default 0.25.
-        eta_tol : float, optional
-            Tolerance in eta (azimuthal direction) in degrees. Default 1.0.
-        ome_tol : float, optional
-            Tolerance in omega (rotation) in degrees. Default 1.0.
-        npdiv : int, optional
-            Number of sub-pixel divisions for patch interpolation. Default 2.
-        threshold : int, optional
-            Intensity threshold for peak detection. Default 10.
-        eta_ranges : list of tuple, optional
-            List of (min, max) tuples defining valid eta ranges in radians.
-            Default [(-np.pi, np.pi)].
-        ome_period : tuple, optional
-            (min, max) tuple defining the periodicity of omega in radians.
-            If None, it is inferred from the image series. Default None.
-        dirname : str, optional
-            Directory path for saving output files. Default 'results'.
-        filename : str, optional
-            Base filename for output. If None, no files are written. Default None.
-        output_format : str, optional
-            Format for output files, either 'text' or 'hdf5'. Default 'text'.
-        return_spot_list : bool, optional
-            If True, the returned dictionary contains full patch data (images, coordinates)
-            rather than just summary statistics. Default False.
-        check_only : bool, optional
-            If True, performs a geometric check to see if spots fall on the detector
-            without performing full interpolation or integration. Default False.
-        interp : str, optional
-            Interpolation method for patch extraction. Options are 'bilinear' or 'nearest'.
-            Default 'nearest'.
-            With 'bilinear', interpolation stencils may still include buffered
-            neighbors. Use 'nearest' to exclude their intensities completely.
+        Return signal flags and per-detector records. Summary fields are
+        [peak_id, hkl_id, hkl, sum_intensity, max_intensity, predicted_angles,
+        measured_angles, measured_xy, predicted_xy]; full records follow the
+        HDF5 dump_patch order. Negative peak IDs indicate missing peaks.
+        check_only returns coarse (rows, cols, frame_indices) without writing.
 
-        Returns
-        -------
-        patch_has_signal : list[bool]
-            A list indicating whether signal was found for each predicted reflection.
-        output : dict[str, list]
-            A dictionary keyed by detector ID. The values are lists containing extracted
-            spot data. If `return_spot_list`, these lists contain full patch
-            arrays and coordinates; otherwise, they contain summary data.
+        npdiv controls subpixel sampling. Buffered pixels never count as signal;
+        bilinear stencils may include buffered neighbors, unlike nearest sampling.
+        filename enables text under dirname/panel or HDF5 under dirname.
         """
         if quiet is not None:
             logger.warning("'quiet' is deprecated and marked for removal.")
 
-        if check_only:
-            return self._pull_spots_check_only(
-                plane_data,
-                grain_params,
-                imgser_dict,
-                tth_tol=tth_tol,
-                eta_tol=eta_tol,
-                ome_tol=ome_tol,
-                threshold=threshold,
-                eta_ranges=eta_ranges,
-                ome_period=ome_period,
-            )
-
-        if filename is not None and not isinstance(filename, str):
-            raise TypeError("filename must be a string type")
-
-        if not isinstance(output_format, str):
-            raise TypeError("output_format must be a string type")
-
-        write_hdf5 = filename is not None and output_format == 'hdf5'
-        write_text = filename is not None and output_format == 'text'
+        if not check_only:
+            if filename is not None and not isinstance(filename, str):
+                raise TypeError("filename must be a string type")
+            if not isinstance(output_format, str):
+                raise TypeError("output_format must be a string type")
+        write_hdf5 = not check_only and filename is not None and output_format == 'hdf5'
+        write_text = not check_only and filename is not None and output_format == 'text'
 
         rMat_c = make_rmat_of_expmap(grain_params[:3])
         tVec_c = np.asarray(grain_params[3:6])
@@ -1891,22 +1721,20 @@ class HEDMInstrument(object):
             np.radians([i['ostart'], i['ostop']]) for i in oims0.omegawedges.wedges
         ]
         if ome_period is None:
-            ims = next(iter(imgser_dict.values()))
-            ome_period = np.radians(ims.omega[0, 0] + np.array([0.0, 360.0]))
+            ome_period = np.radians(oims0.omega[0, 0] + np.array([0.0, 360.0]))
 
-        # delta omega in DEGREES grabbed from first imageseries in the dict
+        bounds = np.asarray(ome_period, dtype=np.float64)
+        low, high = (bounds.min(), bounds.max()) if bounds.size else (0.0, 0.0)
+        standard_period = np.allclose(high - low, 2 * np.pi)
+
         delta_omega = oims0.omega[0, 1] - oims0.omega[0, 0]
 
-        # make omega grid for frame expansion around reference frame in DEGREES
         ndiv_ome, ome_grid = make_tolerance_grid(
             delta_omega, ome_tol, 1, adjust_window=True
         )
 
-        # generate structuring element for connected component labeling
-        if ndiv_ome == 1:
-            label_struct = ndimage.generate_binary_structure(2, 2)
-        else:
-            label_struct = ndimage.generate_binary_structure(3, 3)
+        label_ndim = 2 if ndiv_ome == 1 else 3
+        label_struct = ndimage.generate_binary_structure(label_ndim, label_ndim)
 
         sim_results = self.simulate_rotation_series(
             plane_data,
@@ -1923,18 +1751,15 @@ class HEDMInstrument(object):
                 grain_params,
             )
 
-        # =====================================================================
-        # LOOP OVER PANELS
-        # =====================================================================
         next_invalid_peak_id = -100
         patch_has_signal = []
-        output = defaultdict(list)
+        output: defaultdict[str, list[Any]] = defaultdict(list)
         for detector_id, panel in self.detectors.items():
             hkl_ids, hkls_p, ang_centers, xy_centers, ang_pixel_size = [
                 item[0] for item in sim_results[detector_id]
             ]
 
-            _, mask = self._get_panel_mask(
+            det_xy, mask = self._get_panel_mask(
                 tth_tol, eta_tol, ang_centers, panel, rMat_c, tVec_c
             )
 
@@ -1943,67 +1768,113 @@ class HEDMInstrument(object):
             hkl_ids = hkl_ids[mask]
             xy_centers = xy_centers[mask]
 
-            patches = self._get_panel_patches(
-                panel,
-                ang_centers,
-                ang_pixel_size[mask],
-                tth_tol,
-                eta_tol,
-                rMat_c,
-                tVec_c,
-                npdiv,
-            )
             omega_image_series = _parse_imgser_dict(
                 imgser_dict, detector_id, roi=panel.roi, group=panel.group
             )
             assert isinstance(omega_image_series, OmegaImageSeries)
+            nrows, ncols = panel.shape
+            panel_buffer = panel_buffer_as_2d_array(panel)
+            patches = (
+                det_xy.reshape(-1, 4, 2)[mask]
+                if check_only
+                else xrdutil.make_reflection_patches(
+                    panel.config_dict(
+                        self.chi,
+                        self.tvec,
+                        beam_energy=self.beam_energy,
+                        beam_vector=self.beam_vector,
+                        panel_buffer=[0.0, 0.0],
+                        style='hdf5',
+                    ),
+                    ang_centers[:, :2],
+                    ang_pixel_size[mask],
+                    omega=ang_centers[:, 2],
+                    tth_tol=tth_tol,
+                    eta_tol=eta_tol,
+                    rmat_c=rMat_c,
+                    tvec_c=tVec_c,
+                    npdiv=npdiv,
+                    full_output=False,
+                    executor=getattr(omega_image_series._adapter, 'executor', None),
+                )
+            )
+
+            bulk = getattr(omega_image_series._adapter, 'get_peaks', None)
+            peaks = None
+            if (
+                bulk
+                and tuple(omega_image_series.shape) == (nrows, ncols)
+                and label_ndim == 3
+                and not (check_only or return_spot_list or write_hdf5)
+                and interp == 'nearest'
+            ):
+                patches = list(patches)
+                if patches:
+                    evaluated = np.degrees(ang_centers[:, 2, None]) + ome_grid
+                    frames = np.full(evaluated.shape, -1, dtype=int)
+                    for wedge, first in zip(
+                        omega_image_series._wedge_om, omega_image_series._wedge_f
+                    ):
+                        mapped = wedge[0] + np.mod(evaluated - wedge[0], 360.0)
+                        use = (frames < 0) & (mapped < wedge[1])
+                        frames[use] = first[0] + np.floor(
+                            (mapped[use] - wedge[0]) / wedge[2]
+                        ).astype(int)
+                    if np.all(frames < len(omega_image_series)):
+                        peaks = bulk(patches, frames, panel_buffer, threshold)
 
             if write_text:
                 output_dir = Path(dirname) / detector_id
                 output_dir.mkdir(parents=True, exist_ok=True)
                 writer_text = PatchDataWriter(output_dir / str(filename))
 
-            nrows, ncols = panel.shape
-            panel_buffer = panel_buffer_as_2d_array(panel)
-            for patch_id, (vtx_angs, _, _, areas, xy_eval, ijs) in enumerate(patches):
-                prows, pcols = areas.shape
+            for patch_id, patch in enumerate(patches):
                 hkl_id, hkl = hkl_ids[patch_id], hkls_p[patch_id, :]
-
-                tth_edges = vtx_angs[0][0, :]
-                eta_edges = vtx_angs[1][:, 0]
-                delta_ttheta = tth_edges[1] - tth_edges[0]
-                delta_eta = eta_edges[1] - eta_edges[0]
-
                 omega_eval = np.degrees(ang_centers[patch_id, 2]) + ome_grid
 
-                frame_indices = [
-                    omega_image_series.omega_to_frame(omega)[0] for omega in omega_eval
-                ]
+                frame_indices = (
+                    frames[patch_id].tolist()
+                    if peaks is not None
+                    else [
+                        omega_image_series.omega_to_frame(omega)[0]
+                        for omega in omega_eval
+                    ]
+                )
                 if -1 in frame_indices:
                     logger.warning(f"window for {hkl} falls outside omega range")
                     continue
 
-                # Clip pixel indices to valid detector dimensions
-                ijs = (
-                    np.clip(ijs[0], 0, nrows - 1),
-                    np.clip(ijs[1], 0, ncols - 1),
-                )
+                if check_only:
+                    vertices = panel.cartToPixel(patch)
+                    ii, jj = polygon(vertices[:, 0], vertices[:, 1])
+                    ijs = ii, jj
+                else:
+                    vtx_angs, _, _, _, xy_eval, ijs = patch
+                    prows, pcols = ijs[0].shape
+                    tth_edges, eta_edges = vtx_angs[0][0, :], vtx_angs[1][:, 0]
+                    delta_ttheta = tth_edges[1] - tth_edges[0]
+                    delta_eta = eta_edges[1] - eta_edges[0]
+
+                fast = peaks[patch_id] if peaks is not None else None
+                patch_data_raw = None
+                if fast is None or fast[0] == 2:
+                    ijs = np.clip(ijs[0], 0, nrows - 1), np.clip(ijs[1], 0, ncols - 1)
+                    valid_pixels = panel_buffer[ijs]
+                    patch_data_raw = np.stack(
+                        [omega_image_series[i, ijs[0], ijs[1]] for i in frame_indices]
+                    )
+                    contains_signal = np.any(
+                        patch_data_raw[:, valid_pixels] > threshold
+                    )
+                    patch_data_raw[:, ~valid_pixels] = 0
+                else:
+                    contains_signal = np.bool_(fast[0])
+                patch_has_signal.append(contains_signal)
+                if check_only:
+                    output[detector_id].append((*ijs, frame_indices))
+                    continue
 
                 omega_edges = omega_image_series.omega[frame_indices[0]][0]
-                patch_data_raw = np.stack(
-                    [omega_image_series[i, ijs[0], ijs[1]] for i in frame_indices],
-                    axis=0,
-                )
-
-                # zero out pixels excluded by the panel buffer so they
-                # cannot register as signal or contribute to intensities
-                valid_pixels = panel_buffer[ijs[0], ijs[1]]
-                patch_data_raw[:, ~valid_pixels] = 0
-
-                contains_signal = np.any(patch_data_raw[:, valid_pixels] > threshold)
-                patch_has_signal.append(contains_signal)
-
-                # initialize spot data parameters
                 peak_id = next_invalid_peak_id
                 sum_intensities = np.nan
                 max_intensities = np.nan
@@ -2012,11 +1883,10 @@ class HEDMInstrument(object):
 
                 patch_data = patch_data_raw
 
-                # need to reshape eval pts for interpolation
-                xy_eval = np.vstack([xy_eval[0].flatten(), xy_eval[1].flatten()]).T
+                if interp == 'bilinear' or write_hdf5 or return_spot_list:
+                    xy_eval = np.column_stack((xy_eval[0].ravel(), xy_eval[1].ravel()))
 
                 if contains_signal:
-                    # overwrite patch data if using bilinear option
                     if interp == 'bilinear':
                         patch_data = np.stack(
                             [
@@ -2030,48 +1900,32 @@ class HEDMInstrument(object):
                             axis=0,
                         )
 
-                    # now we have interpolated patch data...
-                    labels, num_peaks = ndimage.label(
-                        (patch_data > threshold) & valid_pixels, label_struct
-                    )
-
-                    if num_peaks == 0:
-                        continue
-
-                    peak_id = patch_id
-                    coms = np.vstack(
-                        [x.centroid_weighted for x in regionprops(labels, patch_data)]
-                    )
-                    closest_peak_idx = np.argmin(
-                        np.sum(
-                            (coms - np.array(patch_data.shape) / 2) ** 2,
-                            axis=1,
+                    peak = (
+                        (fast[1:4], np.float64(fast[4]), np.float64(fast[5]))
+                        if fast is not None and fast[0] == 1
+                        else _spot_statistics(
+                            patch_data,
+                            patch_data_raw,
+                            valid_pixels,
+                            threshold,
+                            label_struct,
                         )
                     )
+                    if peak is None:
+                        continue
+                    centroid, sum_intensities, max_intensities = peak
+                    peak_id = patch_id
 
-                    mask = labels == (closest_peak_idx + 1)
-
-                    sum_intensities = patch_data[mask].sum()
-                    max_intensities = patch_data_raw[mask].max()
-
-                    meas_angs = np.hstack(
-                        [
-                            tth_edges[0]
-                            + (0.5 + coms[closest_peak_idx][2]) * delta_ttheta,
-                            eta_edges[0]
-                            + (0.5 + coms[closest_peak_idx][1]) * delta_eta,
-                            mapAngle(
-                                np.radians(
-                                    (
-                                        omega_edges
-                                        + (0.5 + coms[closest_peak_idx][0])
-                                        * delta_omega
-                                    )
-                                ),
-                                ome_period,
-                            ),
-                        ]
-                    )
+                    # Centroids use (omega, eta, two-theta) voxel coordinates.
+                    meas_angs = np.array([tth_edges[0], eta_edges[0], omega_edges]) + (
+                        0.5 + centroid[::-1]
+                    ) * np.array([delta_ttheta, delta_eta, delta_omega])
+                    angle = np.radians(meas_angs[2])
+                    if standard_period and np.isfinite(angle):
+                        mapped = np.mod(angle - low, high - low) + low
+                        meas_angs[2] = high if mapped == low and angle > low else mapped
+                    else:
+                        meas_angs[2] = mapAngle(angle, ome_period)[0]
 
                     meas_xy = self._get_meas_xy(
                         panel,
@@ -2081,23 +1935,24 @@ class HEDMInstrument(object):
                     )
 
                 if peak_id < 0:
-                    # The peak is invalid. Decrement next invalid peak ID.
                     next_invalid_peak_id -= 1
 
+                summary = [
+                    peak_id,
+                    hkl_id,
+                    hkl,
+                    sum_intensities,
+                    max_intensities,
+                    ang_centers[patch_id],
+                    meas_angs,
+                    meas_xy,
+                    xy_centers[patch_id],
+                ]
                 if write_text:
-                    writer_text.dump_patch(
-                        peak_id,
-                        hkl_id,
-                        hkl,
-                        sum_intensities,
-                        max_intensities,
-                        ang_centers[patch_id],
-                        meas_angs,
-                        xy_centers[patch_id],
-                        meas_xy,
-                    )
-                elif write_hdf5:
-                    writer_hdf5.dump_patch(
+                    writer_text.dump_patch(*(summary[:7] + [summary[8], summary[7]]))
+                record = summary
+                if write_hdf5 or return_spot_list:
+                    record = [
                         detector_id,
                         patch_id,
                         peak_id,
@@ -2114,45 +1969,10 @@ class HEDMInstrument(object):
                         xy_centers[patch_id],
                         meas_angs,
                         meas_xy,
-                    )
-
-                if return_spot_list:
-                    # Full output
-                    output[detector_id].append(
-                        [
-                            detector_id,
-                            patch_id,
-                            peak_id,
-                            hkl_id,
-                            hkl,
-                            tth_edges,
-                            eta_edges,
-                            np.radians(omega_eval),
-                            xy_eval.T.reshape(2, prows, pcols),
-                            ijs,
-                            frame_indices,
-                            patch_data,
-                            ang_centers[patch_id],
-                            xy_centers[patch_id],
-                            meas_angs,
-                            meas_xy,
-                        ]
-                    )
-                else:
-                    # Trimmed output
-                    output[detector_id].append(
-                        [
-                            peak_id,
-                            hkl_id,
-                            hkl,
-                            sum_intensities,
-                            max_intensities,
-                            ang_centers[patch_id],
-                            meas_angs,
-                            meas_xy,
-                            xy_centers[patch_id],
-                        ]
-                    )
+                    ]
+                    if write_hdf5:
+                        writer_hdf5.dump_patch(*record)
+                output[detector_id].append(record if return_spot_list else summary)
             if write_text:
                 writer_text.close()
         if write_hdf5:
@@ -2191,37 +2011,6 @@ class HEDMInstrument(object):
         _, on_panel = panel.clip_to_panel(det_xy, buffer_edges=True)
         mask = on_panel.reshape(-1, 4).all(axis=1)
         return det_xy, mask
-
-    def _get_panel_patches(
-        self,
-        panel: Detector,
-        ang_centers: NDArray[np.float64],
-        ang_pixel_size: NDArray[np.float64],
-        tth_tol: float,
-        eta_tol: float,
-        rMat_c: NDArray[np.float64],
-        tvec_c: NDArray[np.float64],
-        npdiv: int,
-    ):
-        instrument_config = panel.config_dict(
-            self.chi,
-            self.tvec,
-            beam_energy=self.beam_energy,
-            beam_vector=self.beam_vector,
-            style='hdf5',
-        )
-        patches = xrdutil.make_reflection_patches(
-            instrument_config,
-            ang_centers[:, :2],
-            ang_pixel_size,
-            omega=ang_centers[:, 2],
-            tth_tol=tth_tol,
-            eta_tol=eta_tol,
-            rmat_c=rMat_c,
-            tvec_c=tvec_c,
-            npdiv=npdiv,
-        )
-        return patches
 
     def _get_meas_xy(
         self,
@@ -2300,45 +2089,73 @@ class HEDMInstrument(object):
 # =============================================================================
 
 
-class PatchDataWriter(object):
-    """Class for dumping Bragg reflection data."""
+def _spot_statistics(
+    data: np.ndarray,
+    raw: np.ndarray,
+    valid: np.ndarray,
+    threshold: float,
+    structure: np.ndarray,
+) -> tuple | None:
+    from hexrd.hedm._fit_kernels import integer_spot
 
-    def __init__(self, filename):
-        self._delim = '  '
-        # fmt: off
-        header_items = (
-            '# ID', 'PID',
-            'H', 'K', 'L',
-            'sum(int)', 'max(int)',
-            'pred tth', 'pred eta', 'pred ome',
-            'meas tth', 'meas eta', 'meas ome',
-            'pred X', 'pred Y',
-            'meas X', 'meas Y'
-        )
-        self._header = self._delim.join([
-            self._delim.join(np.tile('{:<6}', 5)).format(*header_items[:5]),
-            self._delim.join(np.tile('{:<12}', 2)).format(*header_items[5:7]),
-            self._delim.join(np.tile('{:<23}', 10)).format(*header_items[7:17])
-        ])
-        # fmt: on
-        if isinstance(filename, IOBase):
-            self.fid = filename
-        else:
-            self.fid = open(filename, 'w')
-        self.fid.write(self._header + '\n')
+    if (
+        data is raw
+        and structure.ndim == 3
+        and (data.dtype == np.float64 or data.dtype.kind in 'iu')
+        and data.dtype.isnative
+    ):
+        peak = integer_spot(data, threshold)
+        if peak[1] == 0:
+            return None
+        if peak[1] > 0:
+            scalar = (
+                np.uint64
+                if data.dtype.kind == 'u'
+                else np.int64 if data.dtype.kind == 'i' else np.float64
+            )
+            return peak[0], scalar(peak[1]), raw.dtype.type(peak[2])
+    labels, count = ndimage.label((data > threshold) & valid, structure)
+    if not count:
+        return None
+    from skimage.measure import regionprops
 
-    def __del__(self):
+    centers = np.array([p.centroid_weighted for p in regionprops(labels, data)])
+    closest = np.argmin(np.sum((centers - np.array(data.shape) / 2) ** 2, axis=1))
+    mask = labels == closest + 1
+    return centers[closest], data[mask].sum(), raw[mask].max()
+
+
+class _TextDataWriter:
+    _HEADER: str
+    fid: Any = None
+
+    def __init__(self, filename: str | Path | IOBase) -> None:
+        self.fid = filename if isinstance(filename, IOBase) else open(filename, 'w')
+        self.fid.write(self._HEADER + '\n')
+
+    def __del__(self) -> None:
         self.close()
 
-    def close(self):
-        self.fid.close()
+    def close(self) -> None:
+        if self.fid is not None:
+            self.fid.close()
+
+
+class PatchDataWriter(_TextDataWriter):
+    """Class for dumping Bragg reflection data."""
+
+    # fmt: off
+    _HEADER = '  '.join(['{:<6}']*5 + ['{:<12}']*2 + ['{:<23}']*10).format(
+        '# ID', 'PID', 'H', 'K', 'L', 'sum(int)', 'max(int)',
+        'pred tth', 'pred eta', 'pred ome', 'meas tth', 'meas eta', 'meas ome',
+        'pred X', 'pred Y', 'meas X', 'meas Y')
+    _ROW_FORMAT = '  '.join(['{:<6d}']*5 + ['{:<12e}']*2 + ['{:<23.16e}']*10)
+    # fmt: on
 
     def dump_patch(
         self, peak_id, hkl_id, hkl, spot_int, max_int, pangs, mangs, pxy, mxy
     ):
-        """
-        !!! maybe need to check that last four inputs are arrays
-        """
+        """Write one reflection summary in the standard spot-table format."""
         if mangs is None:
             spot_int = np.nan
             max_int = np.nan
@@ -2355,34 +2172,34 @@ class PatchDataWriter(object):
             + mxy.tolist()
         )
 
-        output_str = self._delim.join(
-            [
-                self._delim.join(np.tile('{:<6d}', 5)).format(*res[:5]),
-                self._delim.join(np.tile('{:<12e}', 2)).format(*res[5:7]),
-                self._delim.join(np.tile('{:<23.16e}', 10)).format(*res[7:]),
-            ]
-        )
+        output_str = self._ROW_FORMAT.format(*res)
         self.fid.write(output_str + '\n')
         return output_str
 
 
-class GrainDataWriter(object):
+class GrainDataWriter(_TextDataWriter):
     """Class for dumping grain data."""
 
-    def __init__(self, filename=None, array=None):
-        """Writes to either file or np array
+    # fmt: off
+    _HEADER = '  '.join(['{:<12}']*3 + ['{:<23}']*18).format(
+        '# grain ID', 'completeness', 'chi^2',
+        'exp_map_c[0]', 'exp_map_c[1]', 'exp_map_c[2]',
+        't_vec_c[0]', 't_vec_c[1]', 't_vec_c[2]',
+        'inv(V_s)[0,0]', 'inv(V_s)[1,1]', 'inv(V_s)[2,2]',
+        'inv(V_s)[1,2]*sqrt(2)', 'inv(V_s)[0,2]*sqrt(2)', 'inv(V_s)[0,1]*sqrt(2)',
+        'ln(V_s)[0,0]', 'ln(V_s)[1,1]', 'ln(V_s)[2,2]',
+        'ln(V_s)[1,2]', 'ln(V_s)[0,2]', 'ln(V_s)[0,1]')
+    _ROW_FORMAT = '  '.join(['{:<12d}', '{:<12f}', '{:<12e}'] + ['{:<23.16e}']*18)
+    # fmt: on
 
-        Array must be initialized with number of rows to be written.
-        """
+    def __init__(self, filename=None, array=None):
+        """Write to a file or a preallocated array; array output takes precedence."""
         if filename is None and array is None:
             raise RuntimeError(
                 'GrainDataWriter must be specified with filename or array'
             )
 
         self.array = None
-        self.fid = None
-
-        # array supersedes filename
         if array is not None:
             assert (
                 array.shape[1] == 21
@@ -2391,54 +2208,23 @@ class GrainDataWriter(object):
             self._array_row = 0
             return
 
-        self._delim = '  '
-        # fmt: off
-        header_items = (
-            '# grain ID', 'completeness', 'chi^2',
-            'exp_map_c[0]', 'exp_map_c[1]', 'exp_map_c[2]',
-            't_vec_c[0]', 't_vec_c[1]', 't_vec_c[2]',
-            'inv(V_s)[0,0]', 'inv(V_s)[1,1]', 'inv(V_s)[2,2]',
-            'inv(V_s)[1,2]*sqrt(2)',
-            'inv(V_s)[0,2]*sqrt(2)',
-            'inv(V_s)[0,1]*sqrt(2)',
-            'ln(V_s)[0,0]', 'ln(V_s)[1,1]', 'ln(V_s)[2,2]',
-            'ln(V_s)[1,2]', 'ln(V_s)[0,2]', 'ln(V_s)[0,1]'
-        )
-        self._header = self._delim.join(
-            [self._delim.join(
-                np.tile('{:<12}', 3)
-                ).format(*header_items[:3]),
-             self._delim.join(
-                np.tile('{:<23}', len(header_items) - 3)
-                ).format(*header_items[3:])]
-        )
-        # fmt: on
-        if isinstance(filename, IOBase):
-            self.fid = filename
-        else:
-            self.fid = open(filename, 'w')
-        self.fid.write(self._header + '\n')
-
-    def __del__(self):
-        self.close()
-
-    def close(self):
-        if self.fid is not None:
-            self.fid.close()
+        super().__init__(filename)
 
     def dump_grain(self, grain_id, completeness, chisq, grain_params):
         assert len(grain_params) == 12, "len(grain_params) must be 12, not %d" % len(
             grain_params
         )
 
-        # extract strain
         emat = logm(np.linalg.inv(mutil.vecMVToSymm(grain_params[6:])))
         evec = mutil.symmToVecMV(emat, scale=False)
 
         res = (
             [int(grain_id), completeness, chisq] + grain_params.tolist() + evec.tolist()
         )
+        return self.dump_row(res)
 
+    def dump_row(self, res: Sequence[Any]) -> Sequence[Any] | str:
+        """Write an already computed grain row without recalculating strain."""
         if self.array is not None:
             row = self._array_row
             assert row < self.array.shape[0], f'invalid row {row} in array table'
@@ -2446,13 +2232,7 @@ class GrainDataWriter(object):
             self._array_row += 1
             return res
 
-        # (else) format and write to file
-        output_str = self._delim.join(
-            [
-                self._delim.join(['{:<12d}', '{:<12f}', '{:<12e}']).format(*res[:3]),
-                self._delim.join(np.tile('{:<23.16e}', len(res) - 3)).format(*res[3:]),
-            ]
-        )
+        output_str = self._ROW_FORMAT.format(*res)
         self.fid.write(output_str + '\n')
         return output_str
 
@@ -2463,155 +2243,89 @@ class GrainDataWriter_h5(object):
     TODO: add material spec
     """
 
-    def __init__(self, filename, instr_cfg, grain_params, use_attr=False):
-        if isinstance(filename, h5py.File):
-            self.fid = filename
-        else:
-            self.fid = h5py.File(filename + ".hdf5", "w")
-        icfg = dict(instr_cfg)
-
-        # add instrument groups and attributes
+    def __init__(
+        self,
+        filename: str | Path | h5py.File,
+        instr_cfg: Mapping[str, Any],
+        grain_params: tuple | np.ndarray,
+        use_attr: bool = False,
+    ) -> None:
+        self.fid = (
+            filename
+            if isinstance(filename, h5py.File)
+            else h5py.File(os.fspath(filename) + '.hdf5', 'w')
+        )
         self.instr_grp = self.fid.create_group('instrument')
-        unwrap_dict_to_h5(self.instr_grp, icfg, asattr=use_attr)
-
-        # add grain group
+        unwrap_dict_to_h5(self.instr_grp, dict(instr_cfg), asattr=use_attr)
         self.grain_grp = self.fid.create_group('grain')
-        rmat_c = make_rmat_of_expmap(grain_params[:3])
-        tvec_c = np.array(grain_params[3:6]).flatten()
         vinv_s = np.array(grain_params[6:]).flatten()
-        vmat_s = np.linalg.inv(mutil.vecMVToSymm(vinv_s))
+        unwrap_dict_to_h5(
+            self.grain_grp,
+            {
+                'rmat_c': make_rmat_of_expmap(grain_params[:3]),
+                'tvec_c': np.array(grain_params[3:6]).flatten(),
+                'inv(V)_s': vinv_s,
+                'vmat_s': np.linalg.inv(mutil.vecMVToSymm(vinv_s)),
+            },
+            asattr=use_attr,
+        )
+        self.data_grp = self.fid.create_group('reflection_data')
+        for name in self.instr_grp['detectors']:
+            self.data_grp.create_group(name)
 
-        if use_attr:  # attribute version
-            self.grain_grp.attrs.create('rmat_c', rmat_c)
-            self.grain_grp.attrs.create('tvec_c', tvec_c)
-            self.grain_grp.attrs.create('inv(V)_s', vinv_s)
-            self.grain_grp.attrs.create('vmat_s', vmat_s)
-        else:  # dataset version
-            self.grain_grp.create_dataset('rmat_c', data=rmat_c)
-            self.grain_grp.create_dataset('tvec_c', data=tvec_c)
-            self.grain_grp.create_dataset('inv(V)_s', data=vinv_s)
-            self.grain_grp.create_dataset('vmat_s', data=vmat_s)
-
-        data_key = 'reflection_data'
-        self.data_grp = self.fid.create_group(data_key)
-
-        for det_key in self.instr_grp['detectors'].keys():
-            self.data_grp.create_group(det_key)
-
-    # FIXME: throws exception when called after close method
-    # def __del__(self):
-    #    self.close()
-
-    def close(self):
+    def close(self) -> None:
         self.fid.close()
 
     def dump_patch(
         self,
-        panel_id,
-        i_refl,
-        peak_id,
-        hkl_id,
-        hkl,
-        tth_edges,
-        eta_edges,
-        ome_centers,
-        xy_centers,
-        ijs,
-        frame_indices,
-        spot_data,
-        pangs,
-        pxy,
-        mangs,
-        mxy,
-        gzip=1,
-    ):
-        """
-        to be called inside loop over patches
-
-        default GZIP level for data arrays is 1
-        """
-        fi = np.array(frame_indices, dtype=int)
-
-        panel_grp = self.data_grp[panel_id]
-        spot_grp = panel_grp.create_group("spot_%05d" % i_refl)
-        spot_grp.attrs.create('peak_id', int(peak_id))
-        spot_grp.attrs.create('hkl_id', int(hkl_id))
-        spot_grp.attrs.create('hkl', np.array(hkl, dtype=int))
-        spot_grp.attrs.create('predicted_angles', pangs)
-        spot_grp.attrs.create('predicted_xy', pxy)
-        if mangs is None:
-            mangs = np.nan * np.ones(3)
-        spot_grp.attrs.create('measured_angles', mangs)
-        if mxy is None:
-            mxy = np.nan * np.ones(3)
-        spot_grp.attrs.create('measured_xy', mxy)
-
-        # get centers crds from edge arrays
-        # FIXME: export full coordinate arrays, or just center vectors???
-        #
-        # ome_crd, eta_crd, tth_crd = np.meshgrid(
-        #     ome_centers,
-        #     centers_of_edge_vec(eta_edges),
-        #     centers_of_edge_vec(tth_edges),
-        #     indexing='ij')
-        #
-        # ome_dim, eta_dim, tth_dim = spot_data.shape
-
-        # !!! for now just exporting center vectors for spot_data
-        tth_crd = centers_of_edge_vec(tth_edges)
-        eta_crd = centers_of_edge_vec(eta_edges)
-
-        shuffle_data = True  # reduces size by 20%
-        spot_grp.create_dataset(
-            'tth_crd',
-            data=tth_crd,
-            compression="gzip",
-            compression_opts=gzip,
-            shuffle=shuffle_data,
+        panel_id: str,
+        i_refl: int,
+        peak_id: int,
+        hkl_id: int,
+        hkl: np.ndarray,
+        tth_edges: np.ndarray,
+        eta_edges: np.ndarray,
+        ome_centers: np.ndarray,
+        xy_centers: np.ndarray,
+        ijs: tuple[np.ndarray, np.ndarray],
+        frame_indices: Sequence[int] | np.ndarray,
+        spot_data: np.ndarray,
+        pangs: np.ndarray,
+        pxy: np.ndarray,
+        mangs: np.ndarray | None,
+        mxy: np.ndarray | None,
+        gzip: int = 1,
+    ) -> None:
+        """Write a patch's attributes and coordinate/intensity arrays losslessly."""
+        spot = self.data_grp[panel_id].create_group('spot_%05d' % i_refl)
+        unwrap_dict_to_h5(
+            spot,
+            {
+                'peak_id': int(peak_id),
+                'hkl_id': int(hkl_id),
+                'hkl': np.array(hkl, dtype=int),
+                'predicted_angles': pangs,
+                'predicted_xy': pxy,
+                'measured_angles': np.nan * np.ones(3) if mangs is None else mangs,
+                'measured_xy': np.nan * np.ones(3) if mxy is None else mxy,
+            },
+            asattr=True,
         )
-        spot_grp.create_dataset(
-            'eta_crd',
-            data=eta_crd,
-            compression="gzip",
+        unwrap_dict_to_h5(
+            spot,
+            {
+                'tth_crd': centers_of_edge_vec(tth_edges),
+                'eta_crd': centers_of_edge_vec(eta_edges),
+                'ome_crd': ome_centers,
+                'xy_centers': xy_centers,
+                'ij_centers': ijs,
+                'frame_indices': np.array(frame_indices, dtype=int),
+                'intensities': spot_data,
+            },
+            compression='gzip',
             compression_opts=gzip,
-            shuffle=shuffle_data,
+            shuffle=True,
         )
-        spot_grp.create_dataset(
-            'ome_crd',
-            data=ome_centers,
-            compression="gzip",
-            compression_opts=gzip,
-            shuffle=shuffle_data,
-        )
-        spot_grp.create_dataset(
-            'xy_centers',
-            data=xy_centers,
-            compression="gzip",
-            compression_opts=gzip,
-            shuffle=shuffle_data,
-        )
-        spot_grp.create_dataset(
-            'ij_centers',
-            data=ijs,
-            compression="gzip",
-            compression_opts=gzip,
-            shuffle=shuffle_data,
-        )
-        spot_grp.create_dataset(
-            'frame_indices',
-            data=fi,
-            compression="gzip",
-            compression_opts=gzip,
-            shuffle=shuffle_data,
-        )
-        spot_grp.create_dataset(
-            'intensities',
-            data=spot_data,
-            compression="gzip",
-            compression_opts=gzip,
-            shuffle=shuffle_data,
-        )
-        return
 
 
 def _generate_ring_params(

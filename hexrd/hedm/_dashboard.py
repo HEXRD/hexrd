@@ -1,6 +1,5 @@
 """Textual presentation, imported only for interactive find-orientations runs."""
 
-from contextvars import copy_context
 from dataclasses import replace
 import multiprocessing as mp
 import threading
@@ -125,7 +124,7 @@ class OrientationDashboard(App):
             yield Button('Cancel run', id='cancel', variant='error')
         yield Footer()
 
-    def on_mount(self) -> None:
+    def on_mount(self):
         self.query_one('#workflow').border_title = 'WORKFLOW'
         self.query_one('#inspection').border_title = 'LIVE PROGRESS'
         self.query_one('#events').border_title = 'EVENT LOG'
@@ -149,12 +148,7 @@ class OrientationDashboard(App):
             'Shared pages are apportioned where supported; otherwise RSS is summed.')
         self.refresh_memory()
         self.set_interval(2, self.refresh_memory)
-        # The workflow reports through shared dashboard state. Use its own
-        # thread so process startup cannot strand asyncio's executor shutdown.
-        self.workflow_thread = threading.Thread(
-            target=copy_context().run, args=(self.run_workflow,),
-            name='hexrd-orientations', daemon=True)
-        self.workflow_thread.start()
+        self.run_worker(self.run_workflow, thread=True, exit_on_error=False)
 
     def refresh_memory(self):
         used, total = _memory_usage()

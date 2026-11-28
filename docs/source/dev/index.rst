@@ -9,4 +9,3 @@ Contents:
 
    imageseries-overview
    cake-matrix
-   fit-grains

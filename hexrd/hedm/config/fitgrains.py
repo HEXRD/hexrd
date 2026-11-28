@@ -1,135 +1,103 @@
+"""Compatibility access to fit-grains settings in legacy RootConfig objects."""
+
 import logging
 import os
+from pathlib import Path
+from typing import Any, Callable
 
 from hexrd.core.config.config import Config
-from hexrd.core.config.utils import get_exclusion_parameters
-
+from hexrd.core.config.utils import get_exclusion_parameters, null
 
 logger = logging.getLogger('hexrd.config')
 
 
+def _setting(
+    name: str,
+    default: Any = null,
+    *,
+    pair: bool = False,
+    valid: Callable[[Any], bool] | None = None,
+    requirement: str = '',
+) -> property:
+    def read(config: Config) -> Any:
+        key = 'fit_grains:' + name
+        value = config._cfg.get(key, default)
+        if valid is not None and not valid(value):
+            raise RuntimeError(f'"{key}" {requirement}, got "{value}"')
+        return [value, value] if pair and isinstance(value, (int, float)) else value
+
+    return property(read)
+
+
 class ToleranceConfig(Config):
-
-    @property
-    def eta(self):
-        temp = self._cfg.get('fit_grains:tolerance:eta')
-        if isinstance(temp, (int, float)):
-            temp = [temp, temp]
-        return temp
-
-    @property
-    def omega(self):
-        temp = self._cfg.get('fit_grains:tolerance:omega')
-        if isinstance(temp, (int, float)):
-            temp = [temp, temp]
-        return temp
-
-    @property
-    def tth(self):
-        temp = self._cfg.get('fit_grains:tolerance:tth')
-        if isinstance(temp, (int, float)):
-            temp = [temp, temp]
-        return temp
+    eta = _setting('tolerance:eta', pair=True)
+    omega = _setting('tolerance:omega', pair=True)
+    tth = _setting('tolerance:tth', pair=True)
 
 
 class FitGrainsConfig(Config):
+    do_fit = _setting('do_fit', True)
+    npdiv = _setting('npdiv', 2)
+    threshold = _setting('threshold')
+    refit = _setting(
+        'refit',
+        None,
+        pair=True,
+        valid=lambda v: v is None or isinstance(v, (int, float, list)),
+        requirement='must be None, a scalar, or a list',
+    )
+    skip_on_estimate = _setting(
+        'skip_on_estimate',
+        False,
+        valid=lambda v: v in (True, False),
+        requirement='must be true or false',
+    )
+    fit_only = _setting(
+        'fit_only',
+        False,
+        valid=lambda v: v in (True, False),
+        requirement='must be true or false',
+    )
+    tth_max = _setting(
+        'tth_max',
+        True,
+        valid=lambda v: isinstance(v, bool) or (isinstance(v, (int, float)) and v > 0),
+        requirement='must be > 0, true, or false',
+    )
 
-    def _active_material_str(self):
-        return self.parent.material.active.strip().replace(' ', '-')
-
-    def __init__(self, cfg):
+    def __init__(self, cfg: Config) -> None:
         super().__init__(cfg)
-        re, ep = get_exclusion_parameters(self._cfg, 'fit_grains')
-        self._reset_exclusions, self._exclusion_parameters = re, ep
+        self._reset_exclusions, self._exclusion_parameters = get_exclusion_parameters(
+            cfg, 'fit_grains'
+        )
 
     @property
-    def logfile(self):
-        """Name of log file"""
-        return self.parent.analysis_dir / "fit-grains.log"
+    def logfile(self) -> Path:
+        return self.parent.analysis_dir / 'fit-grains.log'
 
     @property
-    def grains_file(self):
-        return self.parent.analysis_dir / "grains.out"
+    def grains_file(self) -> Path:
+        return self.parent.analysis_dir / 'grains.out'
 
     @property
-    def reset_exclusions(self):
-        """Flag to use hkls saved in the material"""
+    def reset_exclusions(self) -> bool:
         return self._reset_exclusions
 
     @property
-    def exclusion_parameters(self):
+    def exclusion_parameters(self) -> Any:
         return self._exclusion_parameters
 
     @property
-    def do_fit(self):
-        return self._cfg.get('fit_grains:do_fit', True)
+    def estimate(self) -> str | None:
+        path = self._cfg.get('fit_grains:estimate', None)
+        if path is not None:
+            if not os.path.isabs(path):
+                path = os.path.join(self.parent.working_dir, path)
+            if os.path.isfile(path):
+                return path
+            logger.warning('"fit_grains:estimate": "%s" does not exist', path)
+        return None
 
     @property
-    def estimate(self):
-        key = 'fit_grains:estimate'
-        temp = self._cfg.get(key, None)
-        if temp is None:
-            return temp
-        if not os.path.isabs(temp):
-            temp = os.path.join(self._cfg.working_dir, temp)
-        if os.path.isfile(temp):
-            return temp
-        logger.warning('"%s": "%s" does not exist', key, temp)
-
-    @property
-    def npdiv(self):
-        return self._cfg.get('fit_grains:npdiv', 2)
-
-    @property
-    def threshold(self):
-        return self._cfg.get('fit_grains:threshold')
-
-    @property
-    def tolerance(self):
+    def tolerance(self) -> ToleranceConfig:
         return ToleranceConfig(self._cfg)
-
-    @property
-    def refit(self):
-        key = 'fit_grains:refit'
-        temp = self._cfg.get(key, None)
-        if temp is None:
-            return temp
-        else:
-            if not isinstance(temp, (int, float, list)):
-                raise RuntimeError(
-                    '"%s" must be None, a scalar, or a list, got "%s"' % (key, temp)
-                )
-            if isinstance(temp, (int, float)):
-                temp = [temp, temp]
-            return temp
-
-    """
-    TODO: evaluate the need for this
-    """
-
-    @property
-    def skip_on_estimate(self):
-        key = 'fit_grains:skip_on_estimate'
-        temp = self._cfg.get(key, False)
-        if temp in (True, False):
-            return temp
-        raise RuntimeError('"%s" must be true or false, got "%s"' % (key, temp))
-
-    @property
-    def fit_only(self):
-        key = 'fit_grains:fit_only'
-        temp = self._cfg.get(key, False)
-        if temp in (True, False):
-            return temp
-        raise RuntimeError('"%s" must be true or false, got "%s"' % (key, temp))
-
-    @property
-    def tth_max(self):
-        key = 'fit_grains:tth_max'
-        temp = self._cfg.get(key, True)
-        if isinstance(temp, bool):
-            return temp
-        if isinstance(temp, (int, float)):
-            if temp > 0:
-                return temp
-        raise RuntimeError('"%s" must be > 0, true, or false, got "%s"' % (key, temp))

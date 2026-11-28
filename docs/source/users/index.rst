@@ -10,4 +10,3 @@ Contents:
    cake-data
    transforms
    GrainData
-   fit-grains

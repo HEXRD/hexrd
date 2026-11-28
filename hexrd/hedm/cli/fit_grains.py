@@ -28,7 +28,6 @@ def __getattr__(name: str) -> Any:
     raise AttributeError(name)
 
 
-# GrainData and write_results remain importable here for existing callers.
 __all__ = ['GrainData', 'write_results', 'configure_parser', 'execute']
 
 descr = 'Extracts G vectors, grain position and strain'
@@ -45,30 +44,13 @@ def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
         default=None,
         help="comma-separated list of IDs to refine, defaults to all",
     )
-    p.add_argument(
-        '-q',
-        '--quiet',
-        action='store_true',
-        help="don't report progress in terminal",
-    )
-    p.add_argument(
-        '-c',
-        '--clean',
-        action='store_true',
-        help='overwrites existing analysis, uses initial orientations',
-    )
-    p.add_argument(
-        '-f',
-        '--force',
-        action='store_true',
-        help='overwrites existing analysis',
-    )
-    p.add_argument(
-        '-p',
-        '--profile',
-        action='store_true',
-        help='runs the analysis with cProfile enabled',
-    )
+    for short, name, help_text in (
+        ('q', 'quiet', "don't report progress in terminal"),
+        ('c', 'clean', 'overwrites existing analysis, uses initial orientations'),
+        ('f', 'force', 'overwrites existing analysis'),
+        ('p', 'profile', 'runs the analysis with cProfile enabled'),
+    ):
+        p.add_argument(f'-{short}', f'--{name}', action='store_true', help=help_text)
     p.set_defaults(func=execute)
 
 
@@ -88,9 +70,11 @@ def _initial_grains(
             result = find_orientations(experiment)
             write_results(result, experiment)
             orientations = result.grain_orientations
-    from hexrd.hedm.grain_data import grains_from_orientations
+    from hexrd.hedm.grain_data import GrainData, grains_from_orientations
 
-    return grains_from_orientations(orientations), orientations
+    path = Path(experiment.analysis_dir) / 'grains.out'
+    GrainData.from_array(grains_from_orientations(orientations)).write_grains_out(path)
+    return np.loadtxt(path, ndmin=2).reshape(-1, 21), orientations
 
 
 def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) -> None:

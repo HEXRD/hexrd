@@ -451,8 +451,6 @@ class Experiment:
     selects one by index; the default runs the base document alone.
     """
 
-    _materials_file: str | None
-
     def __init__(self, filename: str, study: int | None = None):
         self.experiment_dir = os.path.dirname(filename)
         with open(filename) as f:

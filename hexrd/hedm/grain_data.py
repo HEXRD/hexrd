@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from dataclasses import fields
 from functools import cached_property
 from pathlib import Path
@@ -16,9 +17,10 @@ from hexrd.core.transforms import xfcapi
 from hexrd.hedm.experiment import HedmExperiment
 
 GrainFit = tuple[int, float, float, np.ndarray]
+_COLUMN_WIDTHS = (1, 1, 1, 3, 3, 6, 6)
 
 
-@dataclass(config={'arbitrary_types_allowed': True})
+@dataclass(frozen=True, config={'arbitrary_types_allowed': True})
 class GrainData:
     """Column arrays in the standard 21-column grain table.
 
@@ -37,18 +39,10 @@ class GrainData:
     def __post_init__(self) -> None:
         if self.id.ndim != 1:
             raise ValueError('Grain IDs must be a one-dimensional array')
-        n = len(self.id)
-        shapes = {
-            'completeness': (n,),
-            'chisq': (n,),
-            'expmap': (n, 3),
-            'centroid': (n, 3),
-            'inv_Vs': (n, 6),
-            'ln_Vs': (n, 6),
-        }
-        for name, shape in shapes.items():
-            if getattr(self, name).shape != shape:
-                raise ValueError(f'{name} must have shape {shape}')
+        for field, width in zip(fields(self), _COLUMN_WIDTHS, strict=True):
+            shape = (len(self.id),) if width == 1 else (len(self.id), width)
+            if getattr(self, field.name).shape != shape:
+                raise ValueError(f'{field.name} must have shape {shape}')
 
     def save(self, fname: str | Path) -> None:
         np.savez(fname, **{f.name: getattr(self, f.name) for f in fields(self)})
@@ -68,28 +62,20 @@ class GrainData:
         a = np.atleast_2d(a)
         if a.shape[1] != 21:
             raise ValueError('A grain output table must have 21 columns')
+        columns = np.hsplit(a, np.cumsum(_COLUMN_WIDTHS)[:-1])
+        columns[0] = columns[0].astype(int)
         return cls(
-            a[:, 0].astype(int),
-            a[:, 1],
-            a[:, 2],
-            a[:, 3:6],
-            a[:, 6:9],
-            a[:, 9:15],
-            a[:, 15:21],
+            *(
+                c.reshape(-1) if width == 1 else c
+                for c, width in zip(columns, _COLUMN_WIDTHS)
+            )
         )
 
     def write_grains_out(self, fname: str | Path) -> None:
-        writer = GrainDataWriter(filename=fname)
-        try:
-            for i in range(self.num_grains):
-                parameters = np.hstack(
-                    (self.expmap[i], self.centroid[i], self.inv_Vs[i])
-                )
-                writer.dump_grain(
-                    self.id[i], self.completeness[i], self.chisq[i], parameters
-                )
-        finally:
-            writer.close()
+        with closing(GrainDataWriter(filename=fname)) as writer:
+            parameters = np.hstack((self.expmap, self.centroid, self.inv_Vs))
+            for row in zip(self.id, self.completeness, self.chisq, parameters):
+                writer.dump_grain(*row)
 
     @property
     def num_grains(self) -> int:
@@ -134,24 +120,19 @@ def write_results(
     for name in experiment.instrument.detectors:
         (directory / name).mkdir(exist_ok=True)
     table = np.zeros((len(fit_results), 21))
-    writer = GrainDataWriter(directory / grains_filename)
-    array_writer = GrainDataWriter(array=table)
-    try:
-        for result in fit_results:
-            writer.dump_grain(*result)
-            array_writer.dump_grain(*result)
-    finally:
-        writer.close()
-        array_writer.close()
+    with closing(GrainDataWriter(directory / grains_filename)) as writer:
+        with closing(GrainDataWriter(array=table)) as array_writer:
+            for result in fit_results:
+                writer.dump_row(array_writer.dump_grain(*result))
     GrainData.from_array(table).save(directory / grains_npz)
 
 
 def grains_from_orientations(quaternions: np.ndarray) -> np.ndarray:
-    """Build initial grain rows from quaternion columns, with zero translation."""
+    """Build a standard (n, 21) grain table from quaternion columns (4, n)."""
     quaternions = np.asarray(quaternions)
     if quaternions.ndim != 2 or quaternions.shape[0] != 4:
         raise ValueError('Orientations must have shape (4, n)')
-    table = np.zeros((quaternions.shape[1], 15))
+    table = np.zeros((quaternions.shape[1], 21))
     table[:, 0] = np.arange(len(table))
     table[:, 1] = 1.0
     table[:, 9:12] = 1.0

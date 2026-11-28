@@ -1,0 +1,264 @@
+"""Fit-only image access; shared adapters retain master's behavior."""
+
+import contextlib
+from pathlib import Path
+import pickle
+from typing import Any, Callable
+
+import h5py
+import numpy as np
+import pytest
+from scipy.sparse import csr_array, csr_matrix
+from hexrd.hedm._fit_images import sample_pixels
+from hexrd.core import imageseries
+from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
+from hexrd.hedm import _fit_images as backend
+
+
+def reader(
+    filename: Any,
+    *,
+    cache_size_mb: float | None = None,
+    style: str = 'fch5',
+    **kwargs: Any
+) -> backend._FitImageSeries:
+    source = FrameCacheImageSeriesAdapter(filename, style=style, **kwargs)
+    return backend._FitImageSeries(source, cache_size_mb)
+
+
+@pytest.fixture
+def cache_file(tmp_path: Path) -> Callable[..., Path]:
+    def write(frames: np.ndarray, in_group: bool = False) -> Path:
+        source = imageseries.open(None, 'array', data=frames)
+        source.metadata['omega'] = np.column_stack(
+            (np.arange(len(frames)), np.arange(1, len(frames) + 1))
+        )
+        path = tmp_path / 'frames.h5'
+        if in_group:
+            with h5py.File(path, 'w') as file:
+                imageseries.write(
+                    source, file, 'frame-cache', style='fch5', threshold=0, path='det'
+                )
+        else:
+            imageseries.write(
+                source, str(path), 'frame-cache', style='fch5', threshold=0
+            )
+        return path
+
+    return write
+
+
+@pytest.mark.parametrize('borrowed', [False, True])
+@pytest.mark.parametrize('budget', [0.0, 95000 / 1024**2, 1.0])
+def test_cache_access_lifecycle(
+    cache_file, monkeypatch, borrowed: bool, budget: float
+) -> None:
+    frames = np.zeros((4, 300, 400), dtype=np.uint16)
+    frames[:, ::4, ::4] = np.arange(1, 5)[:, None, None]
+    path = cache_file(frames, borrowed)
+    with h5py.File(path) if borrowed else contextlib.nullcontext(str(path)) as source:
+        view = reader(source, path='det' if borrowed else None, cache_size_mb=budget)
+        rows = cols = np.array([[0, -1]], dtype=np.int8)
+        np.testing.assert_array_equal(view[0, rows, cols], frames[0, rows, cols])
+        for i in (0, 1, 0, 2, 3, -1):
+            np.testing.assert_array_equal(view[i].toarray(), frames[i])
+            np.testing.assert_array_equal(
+                view.get_region(i, ((1, 8), (2, 9))), frames[i, 1:8, 2:9]
+            )
+            assert view._bytes <= int(budget * 1024**2)
+        np.testing.assert_array_equal(
+            [frame.toarray() for frame in view[::-1]], frames[::-1]
+        )
+        for i in (0, 1, 0, 2):
+            view[i]
+        if 0 < budget < 1:
+            assert list(view._frames) == [0, 2]
+        assert not view[0].data.flags.writeable
+        for index in (0.5, '0', np.array([0])):
+            with pytest.raises(TypeError):
+                view[index]
+            with pytest.raises(TypeError):
+                view.get_region(index, ((0, 1), (0, 1)))
+        with pytest.raises(IndexError):
+            view[len(frames)]
+        if not borrowed:
+            restored = pickle.loads(pickle.dumps(view))
+            assert restored._bytes == 0
+            np.testing.assert_array_equal(restored[1].toarray(), frames[1])
+        datasets = view._source[2]
+        pid = backend.os.getpid()
+        with monkeypatch.context() as patch:
+            patch.setattr(backend.os, 'getpid', lambda: pid + 1)
+            view._frames.clear()
+            view._bytes = 0
+            np.testing.assert_array_equal(view[0].toarray(), frames[0])
+            assert bool(datasets['data'].id.valid) == borrowed
+        datasets = view._source[2]
+        view.close()
+        assert not view._frames and view._bytes == 0
+        assert bool(datasets['data'].id.valid) == borrowed
+        np.testing.assert_array_equal(view[1].toarray(), frames[1])
+        if borrowed:
+            assert source.id.valid
+
+
+@pytest.mark.parametrize('budget', [0.0, 1.0])
+def test_fch5_regions_match_eager_with_duplicates_and_unordered_indices(
+    tmp_path, budget
+) -> None:
+
+    path = tmp_path / 'regions.h5'
+    # Canonical, duplicate/column-unordered, then row-unordered frames.
+    indices = np.column_stack(
+        ([0, 0, 2, 3, 0, 0, 0, 0, 2, 3, 0, 2], [0, 3, 1, 4, 3, 1, 1, 1, 2, 4, 0, 2])
+    )
+    values = np.array(
+        [1.0, np.nan, 3.0, 4.0, 9.0, 1e16, -1e16, 1.0, 5.0, 6.0, 7.0, 8.0]
+    )
+    with h5py.File(path, 'w') as file:
+        file.attrs['HEXRD_FRAMECACHE_VERSION'] = 1
+        file['shape'], file['nframes'], file['dtype'] = [4, 5], 3, b'float64'
+        file.create_group('metadata')['omega'] = [[0.0, 1.0], [1.0, 2.0], [2.0, 3.0]]
+        file['frame_ids'] = [0, 4, 4, 9, 9, 12]
+        file['indices'], file['data'] = indices, values[:, None]
+    lazy = reader(str(path), style='fch5', cache_size_mb=budget)
+    eager = reader(str(path), style='fch5')
+    for i in range(3):
+        expected = eager[i].toarray()
+        for region in (
+            ((0, 4), (0, 5)),
+            ((0, 2), (1, 4)),
+            ((-3, -1), (0, 4)),
+            ((2, 1), (0, 3)),
+        ):
+            actual = lazy.get_region(i, region)
+            np.testing.assert_array_equal(
+                actual, expected[slice(*region[0]), slice(*region[1])]
+            )
+        rows, cols = np.array([[0, 2, -1]]), np.array([[3, 1, -1]])
+        np.testing.assert_array_equal(lazy[i, rows, cols], expected[rows, cols])
+        assert lazy._bytes <= int(budget * 1024**2)
+    sparse = eager._frame(0)
+    for shape in ((4,), (), (2, 2), (2, 1, 2), (0, 2)):
+        rows = np.resize([0, 2, -1, 0], shape)
+        cols = np.resize([3, 1, -1, 0], shape)
+        raw = sparse[rows.ravel(), cols.ravel()]
+        raw = raw.toarray() if hasattr(raw, 'toarray') else np.asarray(raw)
+        expected = raw.reshape(shape) + np.zeros((), dtype=lazy.dtype)
+        actual = lazy[0, rows, cols]
+        assert actual.shape == shape and actual.tobytes() == expected.tobytes()
+        assert eager[0, rows, cols].tobytes() == expected.tobytes()
+    with pytest.raises(IndexError):
+        lazy[len(lazy), np.empty((0, 1), dtype=int), np.empty((0, 1), dtype=int)]
+    assert not lazy._adapter._framelist_was_loaded
+    if budget:
+        assert isinstance(lazy._frames[0], csr_array)  # NaN uses exact CSR sampling.
+        assert isinstance(lazy._frames[1], csr_array)
+        assert isinstance(lazy._frames[2], csr_array)
+
+
+@pytest.mark.parametrize('matrix', [csr_array, csr_matrix])
+@pytest.mark.parametrize('shape', [(), (4,), (2, 2), (0, 2)])
+def test_paired_sampling_preserves_scipy(matrix: type, shape: tuple) -> None:
+    # Include signed zero, an unsorted row and cancellation-sensitive duplicates.
+    frame = matrix(
+        (
+            np.array([-0.0, 1e16, -1e16, 1.0, np.nan]),
+            np.array([1, 0, 0, 0, 2]),
+            np.array([0, 4, 5]),
+        ),
+        shape=(2, 3),
+    )
+    rows = np.resize([0, 0, 1, -1], np.prod(shape, dtype=int)).reshape(shape)
+    cols = np.resize([1, 0, 2, -1], rows.size).reshape(shape)
+    expected = frame[rows, cols]
+    expected = (
+        expected.toarray() if hasattr(expected, 'toarray') else np.asarray(expected)
+    )
+    actual = sample_pixels(frame, (rows, cols))
+    assert actual.tobytes() == expected.tobytes()
+    assert actual.shape == expected.shape
+
+
+def test_sparse_slicing_and_broadcasting() -> None:
+    frame = csr_array(np.arange(12).reshape(3, 4))
+    for key in (
+        (slice(None, 2), slice(None)),
+        (np.array([[0], [1]]), np.array([1, 2, 3])),
+        (np.array([], dtype=int), np.array([], dtype=int)),
+    ):
+        value = frame[key]
+        expected = value.toarray() if hasattr(value, 'toarray') else np.asarray(value)
+        np.testing.assert_array_equal(sample_pixels(frame, key), expected)
+
+
+def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
+    frames = np.full((4, 300, 400), 999.5, dtype=np.float64)
+    frames[:, ::20, ::20] = 1000.5
+    frames[:, 1, 2] = 999.5
+    raw = backend.OmegaImageSeries(reader(str(cache_file(frames)), cache_size_mb=1))
+    rows, cols = np.meshgrid(np.arange(50), np.arange(50), indexing='ij')
+    with backend.foreground_cache({'det': raw}, 1000, True) as series:
+        compact = series['det']._adapter
+        assert isinstance(compact, backend._Foreground)
+        from hexrd.hedm._fit_kernels import sample_patch
+
+        actual = sample_patch(*compact.arrays, np.array([0, 3]), rows, cols)
+        expected = np.where(
+            frames[[0, 3], :50, :50] > 1000, frames[[0, 3], :50, :50], 0
+        )
+        assert actual.tobytes() == expected.tobytes()
+        from hexrd.core.instrument.hedm_instrument import _spot_statistics
+
+        patches = [(None, None, None, None, None, (rows, cols))] * 3
+        selected = np.array([[0, 3], [3, 0], [-1, 3]])
+        valid = np.ones(frames.shape[1:], dtype=bool)
+        valid[0, 0] = False
+        peaks = compact.get_peaks(patches, selected, valid, 1000)
+        volume = frames[[0, 3], :50, :50].copy()
+        volume[:, ~valid[:50, :50]] = 0
+        center, mass, maximum = _spot_statistics(
+            volume, volume, valid[:50, :50], 1000, np.ones((3, 3, 3))
+        )
+        assert peaks[:, 0].tolist() == [1, 1, 0]
+        assert peaks[0, 1:].tobytes() == np.r_[center, mass, maximum].tobytes()
+        restored = pickle.loads(pickle.dumps(compact))
+        assert (
+            sample_patch(*restored.arrays, np.array([3, 0]), rows, cols).tobytes()
+            == expected[::-1].tobytes()
+        )
+        directory = Path(compact.path)
+        assert directory.exists()
+    assert not directory.exists()
+    with backend.foreground_cache({'det': raw}, 1000, False) as series:
+        assert series['det'] is raw
+    for answers in ([True], [False, True]):
+        with backend.foreground_cache(
+            {'det': raw}, 1000, True, iter(answers).__next__
+        ) as series:
+            assert series is None
+
+    def no_space(*args: Any, **kwargs: Any) -> None:
+        raise OSError('scratch volume is full')
+
+    monkeypatch.setattr(backend, 'TemporaryDirectory', no_space)
+    with backend.foreground_cache({'det': raw}, 1000, True) as series:
+        assert series['det'] is raw
+        np.testing.assert_array_equal(raw[0, rows, cols], frames[0, rows, cols])
+
+
+@pytest.mark.parametrize('codec', ['lz4', 'zstd', 'zlib'])
+def test_direct_chunk_columns(tmp_path, codec) -> None:
+    import hdf5plugin
+
+    values = np.arange(1000, dtype='>i2').reshape(500, 2)
+    with h5py.File(tmp_path / 'chunks.h5', 'w') as file:
+        for options in ({}, {'compression': 'gzip'}, hdf5plugin.Blosc(cname=codec)):
+            dataset = file.create_dataset(
+                str(len(file)), data=values, chunks=(123, 1), **options
+            )
+            for first, last in ((0, 500), (3, 124), (122, 123), (500, 500)):
+                for column in (0, 1):
+                    actual = backend._column_reader(dataset)(first, last, column)
+                    assert actual.dtype == values.dtype
+                    assert actual.tobytes() == values[first:last, column].tobytes()

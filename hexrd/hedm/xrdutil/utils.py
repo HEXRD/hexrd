@@ -27,7 +27,9 @@
 # ============================================================
 
 
-from typing import Callable, Literal, Optional, Union, Any, Sequence, overload
+from concurrent.futures import Executor
+from functools import lru_cache
+from typing import Callable, Iterator, Literal, Optional, Union, Any, Sequence, overload
 from hexrd.core.material.crystallography import PlaneData
 from hexrd.core.distortion.distortionabc import DistortionABC
 
@@ -429,6 +431,8 @@ def _fetch_hkls_from_planedata(pd: PlaneData):
 
 
 @overload
+
+
 def _filter_hkls_eta_ome(
     hkls: NDArray[np.float64],
     angles: NDArray[np.float64],
@@ -439,6 +443,8 @@ def _filter_hkls_eta_ome(
 
 
 @overload
+
+
 def _filter_hkls_eta_ome(
     hkls: NDArray[np.float64],
     angles: NDArray[np.float64],
@@ -517,6 +523,24 @@ def _dvec_to_angs(
     return tth, eta
 
 
+def rotation_series_angles(
+    hkls: np.ndarray,
+    bmat: np.ndarray,
+    rotation: np.ndarray,
+    stretch: np.ndarray,
+    wavelength: float,
+    chi: float,
+    beam: np.ndarray,
+    eta_ranges: Sequence[tuple],
+    omega_ranges: Sequence[tuple],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return allowed Bragg angles and corresponding HKLs for both omega solutions."""
+    solutions = xfcapi.oscill_angles_of_hkls(
+        hkls[:, 1:], chi, rotation, bmat, wavelength, v_inv=stretch, beam_vec=beam
+    )
+    return _filter_hkls_eta_ome(hkls, np.vstack(solutions), eta_ranges, omega_ranges)
+
+
 def simulateGVecs(
     pd: PlaneData,
     detector_params: np.ndarray,
@@ -530,43 +554,11 @@ def simulateGVecs(
     beam_vector: np.ndarray = constants.beam_vec,
     energy_correction: Optional[dict[str, float]] = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Simulate one grain on a rectangular panel with bounds in mm.
+
+    The detector vector holds tilt, translation, chi and stage translation.
+    Return IDs, HKLs, angles, XY positions and angular pixel sizes.
     """
-    returns valid_ids, valid_hkl, valid_ang, valid_xy, ang_ps
-
-    panel_dims are [(xmin, ymin), (xmax, ymax)] in mm
-
-    pixel_pitch is [row_size, column_size] in mm
-
-    simulate the monochormatic scattering for a specified
-
-        - space group
-        - wavelength
-        - orientation
-        - strain
-        - position
-        - detector parameters
-        - oscillation axis tilt (chi)
-
-    subject to
-
-        - omega (oscillation) ranges (list of (min, max) tuples)
-        - eta (azimuth) ranges
-
-    pd................a hexrd.crystallography.PlaneData instance
-    detector_params...a (10,) ndarray containing the tilt angles (3),
-                      translation (3), chi (1), and sample frame translation
-                      (3) parameters
-    grain_params......a (12,) ndarray containing the exponential map (3),
-                      translation (3), and inverse stretch tensor compnents
-                      in Mandel-Voigt notation (6).
-
-    * currently only one panel is supported, but this will likely change soon
-    """
-    bMat = pd.latVecOps['B']
-    wlen = pd.wavelength
-    full_hkls = _fetch_hkls_from_planedata(pd)
-
-    # extract variables for convenience
     rMat_d = xfcapi.make_detector_rmat(detector_params[:3])
     tVec_d = np.ascontiguousarray(detector_params[3:6])
     chi = detector_params[6]
@@ -576,81 +568,50 @@ def simulateGVecs(
     vInv_s = np.ascontiguousarray(grain_params[6:12])
     beam_vector = np.ascontiguousarray(beam_vector)
 
-    # Apply an energy correction according to grain position
-    corrected_wlen = apply_correction_to_wavelength(
-        wlen,
-        energy_correction,
+    wavelength = apply_correction_to_wavelength(
+        pd.wavelength, energy_correction, tVec_s, tVec_c
+    )
+    angles, hkls = rotation_series_angles(
+        _fetch_hkls_from_planedata(pd),
+        pd.latVecOps['B'],
+        rMat_c,
+        vInv_s,
+        wavelength,
+        chi,
+        beam_vector,
+        eta_range,
+        ome_range,
+    )
+    if not len(angles):
+        return np.empty(0), np.empty(0), np.empty(0), np.empty(0), np.empty(0)
+    xy, rotations, _ = _project_on_detector_plane(
+        angles,
+        rMat_d,
+        rMat_c,
+        chi,
+        tVec_d,
+        tVec_c,
+        tVec_s,
+        distortion,
+        beamVec=beam_vector,
+    )
+    indices = np.flatnonzero(
+        np.all((xy >= panel_dims[0]) & (xy <= panel_dims[1]), axis=1)
+    )
+    xy, angles, hkls = xy[indices], angles[indices], hkls[indices]
+    angles[:, 2] = rot.mapAngle(angles[:, 2], ome_period)
+    sizes = angularPixelSize(
+        xy,
+        pixel_pitch,
+        rMat_d,
+        rotations[0],
+        tVec_d,
         tVec_s,
         tVec_c,
+        distortion=distortion,
+        beamVec=beam_vector,
     )
-
-    # first find valid G-vectors
-    angList = np.vstack(
-        xfcapi.oscill_angles_of_hkls(
-            full_hkls[:, 1:],
-            chi,
-            rMat_c,
-            bMat,
-            corrected_wlen,
-            v_inv=vInv_s,
-            beam_vec=beam_vector,
-        )
-    )
-    allAngs, allHKLs = _filter_hkls_eta_ome(full_hkls, angList, eta_range, ome_range)
-
-    if len(allAngs) == 0:
-        valid_ids = np.array([])
-        valid_hkl = np.array([])
-        valid_ang = np.array([])
-        valid_xy = np.array([])
-        ang_ps = np.array([])
-    else:
-        # ??? preallocate for speed?
-        det_xy, rMat_ss, _ = _project_on_detector_plane(
-            allAngs,
-            rMat_d,
-            rMat_c,
-            chi,
-            tVec_d,
-            tVec_c,
-            tVec_s,
-            distortion,
-            beamVec=beam_vector,
-        )
-
-        on_panel = np.logical_and(
-            np.logical_and(
-                det_xy[:, 0] >= panel_dims[0][0],
-                det_xy[:, 0] <= panel_dims[1][0],
-            ),
-            np.logical_and(
-                det_xy[:, 1] >= panel_dims[0][1],
-                det_xy[:, 1] <= panel_dims[1][1],
-            ),
-        )
-
-        op_idx = np.where(on_panel)[0]
-
-        valid_ang = allAngs[op_idx, :]
-        valid_ang[:, 2] = rot.mapAngle(valid_ang[:, 2], ome_period)
-        valid_ids = allHKLs[op_idx, 0]
-        valid_hkl = allHKLs[op_idx, 1:]
-        valid_xy = det_xy[op_idx, :]
-        ang_ps = angularPixelSize(
-            valid_xy,
-            pixel_pitch,
-            rMat_d,
-            # Provide only the first sample rotation matrix to angularPixelSize
-            # Perhaps this is something that can be improved in the future?
-            rMat_ss[0],
-            tVec_d,
-            tVec_s,
-            tVec_c,
-            distortion=distortion,
-            beamVec=beam_vector,
-        )
-
-    return valid_ids, valid_hkl, valid_ang, valid_xy, ang_ps
+    return hkls[:, 0], hkls[:, 1:], angles, xy, sizes
 
 
 @numba.njit(nogil=True, cache=True)
@@ -749,6 +710,31 @@ def angularPixelSize(
     return _compute_max(gvec_space[0], gvec_space[1], result)
 
 
+Patch = tuple[
+    tuple[np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray],
+    np.ndarray,
+    np.ndarray,
+    tuple[np.ndarray, np.ndarray],
+    tuple[np.ndarray, np.ndarray],
+]
+
+
+@lru_cache(maxsize=128)
+def _reflection_grid(
+    ntth: int, neta: int, tth_tol: float, eta_tol: float
+) -> tuple[np.ndarray, np.ndarray]:
+    tth = np.arange(ntth + 1) * tth_tol / float(ntth) - 0.5 * tth_tol
+    eta = np.arange(neta + 1) * eta_tol / float(neta) - 0.5 * eta_tol
+    tth, eta = np.meshgrid(tth, eta)
+    offsets = np.radians(
+        np.column_stack((tth.ravel(), eta.ravel(), np.zeros(tth.size)))
+    )
+    connectivity = gutil.cellConnectivity(neta, ntth, origin='ll')
+    offsets.flags.writeable = connectivity.flags.writeable = False
+    return offsets, connectivity
+
+
 def make_reflection_patches(
     instr_cfg: dict[str, Any],
     tth_eta: NDArray[np.float64],
@@ -759,196 +745,121 @@ def make_reflection_patches(
     rmat_c: NDArray[np.float64] = np.eye(3),
     tvec_c: NDArray[np.float64] = np.zeros((3, 1)),
     npdiv: int = 1,
-    quiet: bool = False,  # TODO: Remove this parameter - it isn't used
+    quiet: bool = False,
     compute_areas_func: Callable = gutil.compute_areas,
-):
-    """Make angular patches on a detector.
+    *,
+    full_output: bool = True,
+    executor: Executor | None = None,
+) -> Iterator[Patch]:
+    """Yield angular vertices, vertex XY, connectivity, areas, sample XY and pixels.
 
-    panel_dims are [(xmin, ymin), (xmax, ymax)] in mm
-
-    pixel_pitch is [row_size, column_size] in mm
-
-    FIXME: DISTORTION HANDING IS STILL A KLUDGE!!!
-
-    patches are:
-
-                 delta tth
-    d  ------------- ... -------------
-    e  | x | x | x | ... | x | x | x |
-    l  ------------- ... -------------
-    t                 .
-    a                 .
-                     .
-    e  ------------- ... -------------
-    t  | x | x | x | ... | x | x | x |
-    a  ------------- ... -------------
-
-    outputs are:
-        (tth_vtx, eta_vtx),
-        (x_vtx, y_vtx),
-        connectivity,
-        subpixel_areas,
-        (x_center, y_center),
-        (i_row, j_col)
+    ``full_output=False`` skips vertex projection and areas, returning empty
+    coordinate/area arrays and shared connectivity. Sampling remains identical.
+    The legacy ``quiet`` argument is retained for callers.
     """
-
-    # detector quantities
-    rmat_d = xfcapi.make_rmat_of_expmap(
-        np.r_[instr_cfg['detector']['transform']['tilt']]
-    )
-    tvec_d = np.r_[instr_cfg['detector']['transform']['translation']]
-    pixel_size = instr_cfg['detector']['pixels']['size']
-
-    frame_nrows = instr_cfg['detector']['pixels']['rows']
-    frame_ncols = instr_cfg['detector']['pixels']['columns']
-
-    panel_dims = (
-        -0.5 * np.r_[frame_ncols * pixel_size[1], frame_nrows * pixel_size[0]],
-        0.5 * np.r_[frame_ncols * pixel_size[1], frame_nrows * pixel_size[0]],
-    )
-    row_edges = np.arange(frame_nrows + 1)[::-1] * pixel_size[1] + panel_dims[0][1]
-    col_edges = np.arange(frame_ncols + 1) * pixel_size[0] + panel_dims[0][0]
-
-    # handle distortion
+    detector = instr_cfg['detector']
+    rmat_d, tvec_d, chi, tvec_s = extract_detector_transformation(instr_cfg)
+    nrows, ncols = detector['pixels']['rows'], detector['pixels']['columns']
+    dy, dx = detector['pixels']['size']
+    # Retain the historical edge arithmetic for anisotropic pixels.
+    row_edges = np.arange(nrows + 1)[::-1] * dx - 0.5 * nrows * dy
+    col_edges = np.arange(ncols + 1) * dy - 0.5 * ncols * dx
+    distortion_cfg = detector.get(distortion_key)
     distortion = None
-    if distortion_key in instr_cfg['detector']:
-        distortion_cfg = instr_cfg['detector'][distortion_key]
-        if distortion_cfg is not None:
-            try:
-                func_name = distortion_cfg['function_name']
-                dparams = distortion_cfg['parameters']
-                distortion = distortion_pkg.get_mapping(func_name, dparams)
-            except KeyError:
-                raise RuntimeError("problem with distortion specification")
-
-    # sample frame
-    chi = instr_cfg['oscillation_stage']['chi']
-    tvec_s = np.r_[instr_cfg['oscillation_stage']['translation']]
-    bvec = np.r_[instr_cfg['beam']['vector']]
-
-    # data to loop
-    # ??? WOULD IT BE CHEAPER TO CARRY ZEROS OR USE CONDITIONAL?
-    if omega is None:
-        full_angs = np.hstack([tth_eta, np.zeros((len(tth_eta), 1))])
-    else:
-        full_angs = np.hstack([tth_eta, omega.reshape(len(tth_eta), 1)])
-
-    for angs, pix in zip(full_angs, ang_pixel_size):
-        # calculate bin edges for patch based on local angular pixel size
-        # tth
-        ntths, tth_edges = gutil.make_tolerance_grid(
-            bin_width=np.degrees(pix[0]),
-            window_width=tth_tol,
-            num_subdivisions=npdiv,
-        )
-
-        # eta
-        netas, eta_edges = gutil.make_tolerance_grid(
-            bin_width=np.degrees(pix[1]),
-            window_width=eta_tol,
-            num_subdivisions=npdiv,
-        )
-
-        # FOR ANGULAR MESH
-        conn = gutil.cellConnectivity(netas, ntths, origin='ll')
-
-        # meshgrid args are (cols, rows), a.k.a (fast, slow)
-        m_tth, m_eta = np.meshgrid(tth_edges, eta_edges)
-        npts_patch = m_tth.size
-
-        # calculate the patch XY coords from the (tth, eta) angles
-        # !!! will CHEAT and ignore the small perturbation the different
-        #     omega angle values causes and simply use the central value
-        gVec_angs_vtx = np.tile(angs, (npts_patch, 1)) + np.radians(
-            np.vstack([m_tth.flatten(), m_eta.flatten(), np.zeros(npts_patch)]).T
-        )
-
-        xy_eval_vtx, _, _ = _project_on_detector_plane(
-            gVec_angs_vtx,
-            rmat_d,
-            rmat_c,
-            chi,
-            tvec_d,
-            tvec_c,
-            tvec_s,
-            distortion,
-            beamVec=bvec,
-        )
-
-        areas = compute_areas_func(xy_eval_vtx, conn)
-
-        # EVALUATION POINTS
-        # !!! for lack of a better option will use centroids
-        tth_eta_cen = gutil.cellCentroids(np.atleast_2d(gVec_angs_vtx[:, :2]), conn)
-
-        gVec_angs = np.hstack([tth_eta_cen, np.tile(angs[2], (len(tth_eta_cen), 1))])
-
-        xy_eval, _, _ = _project_on_detector_plane(
-            gVec_angs,
-            rmat_d,
-            rmat_c,
-            chi,
-            tvec_d,
-            tvec_c,
-            tvec_s,
-            distortion,
-            beamVec=bvec,
-        )
-
-        row_indices = gutil.cellIndices(row_edges, xy_eval[:, 1])
-        col_indices = gutil.cellIndices(col_edges, xy_eval[:, 0])
-
-        yield (
-            (
-                (
-                    gVec_angs_vtx[:, 0].reshape(m_tth.shape),
-                    gVec_angs_vtx[:, 1].reshape(m_tth.shape),
-                ),
-                (
-                    xy_eval_vtx[:, 0].reshape(m_tth.shape),
-                    xy_eval_vtx[:, 1].reshape(m_tth.shape),
-                ),
-                conn,
-                areas.reshape(netas, ntths),
-                (
-                    xy_eval[:, 0].reshape(netas, ntths),
-                    xy_eval[:, 1].reshape(netas, ntths),
-                ),
-                (
-                    row_indices.reshape(netas, ntths),
-                    col_indices.reshape(netas, ntths),
-                ),
+    if distortion_cfg is not None:
+        try:
+            distortion = distortion_pkg.get_mapping(
+                distortion_cfg['function_name'], distortion_cfg['parameters']
             )
+        except KeyError:
+            raise RuntimeError('problem with distortion specification') from None
+    beam = np.r_[instr_cfg['beam']['vector']]
+
+    def project(angles: np.ndarray) -> np.ndarray:
+        return _project_on_detector_plane(
+            angles,
+            rmat_d,
+            rmat_c,
+            chi,
+            tvec_d,
+            tvec_c,
+            tvec_s,
+            distortion,
+            beamVec=beam,
+        )[0]
+
+    omega = np.zeros(len(tth_eta)) if omega is None else omega.ravel()
+    full_angs = np.column_stack((tth_eta, omega))
+
+    def grids() -> Iterator[tuple]:
+        for angles, pixel in zip(full_angs, ang_pixel_size):
+            ntth = int(
+                npdiv * np.ceil(tth_tol / float(min(np.degrees(pixel[0]), tth_tol)))
+            )
+            neta = int(
+                npdiv * np.ceil(eta_tol / float(min(np.degrees(pixel[1]), eta_tol)))
+            )
+            offsets, connectivity = _reflection_grid(ntth, neta, tth_tol, eta_tol)
+            vertices = angles + offsets
+            centers = gutil.cellCentroids(vertices[:, :2], connectivity)
+            yield vertices, connectivity, neta, ntth, np.column_stack(
+                (centers, np.full(len(centers), angles[2]))
+            )
+
+    def samples(xy: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return (
+            xy,
+            gutil.cellIndices(row_edges, xy[:, 1]),
+            gutil.cellIndices(col_edges, xy[:, 0]),
+        )
+
+    patches = grids() if full_output else list(grids())
+    projected = None
+    if isinstance(patches, list) and patches:
+        lengths = [len(patch[4]) for patch in patches]
+        # A SIMD tail uses scalar arithmetic. Keep those projections independent
+        # so neighboring patches cannot change the rounding of their final ray.
+        width = getattr(xfcapi.cpp_transforms, '_angle_batch_size', None)
+        if width and all(length % width == 0 for length in lengths):
+            centers = np.concatenate([patch[4] for patch in patches])
+            if executor is not None and len(centers) >= 16384:
+                step = (len(centers) // 4 // 64 + 1) * 64
+                chunks = (centers[i : i + step] for i in range(0, len(centers), step))
+                xy = np.vstack(list(executor.map(project, chunks)))
+            else:
+                xy = project(centers)
+            cuts = np.cumsum(lengths)[:-1]
+            projected = zip(*(np.split(arr, cuts) for arr in samples(xy)))
+    for vertices, cached_connectivity, neta, ntth, centers in patches:
+        shape = (neta + 1, ntth + 1)
+        vertex_xy = (np.empty(0), np.empty(0))
+        areas = np.empty(0)
+        connectivity = cached_connectivity
+        if full_output:
+            connectivity = cached_connectivity.copy()
+            xy = project(vertices)
+            areas = compute_areas_func(xy, connectivity).reshape(neta, ntth)
+            vertex_xy = xy[:, 0].reshape(shape), xy[:, 1].reshape(shape)
+        xy, rows, cols = (
+            samples(project(centers)) if projected is None else next(projected)
+        )
+        yield (
+            (vertices[:, 0].reshape(shape), vertices[:, 1].reshape(shape)),
+            vertex_xy,
+            connectivity,
+            areas,
+            (xy[:, 0].reshape(neta, ntth), xy[:, 1].reshape(neta, ntth)),
+            (rows.reshape(neta, ntth), cols.reshape(neta, ntth)),
         )
 
 
 def extract_detector_transformation(
     detector_params: Union[dict[str, Any], np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+    """Return detector rotation/translation and sample chi/translation.
+
+    Accept an instrument configuration or the legacy ten-parameter vector.
     """
-    Construct arrays from detector parameters.
-
-    goes from 10 vector of detector parames OR instrument config dictionary
-    (from YAML spec) to affine transformation arrays
-
-    Parameters
-    ----------
-    detector_params : TYPE
-        DESCRIPTION.
-
-    Returns
-    -------
-    rMat_d : TYPE
-        DESCRIPTION.
-    tVec_d : TYPE
-        DESCRIPTION.
-    chi : TYPE
-        DESCRIPTION.
-    tVec_s : TYPE
-        DESCRIPTION.
-
-    """
-    # extract variables for convenience
     if isinstance(detector_params, dict):
         rMat_d = xfcapi.make_rmat_of_expmap(
             np.array(detector_params['detector']['transform']['tilt'])
@@ -957,9 +868,7 @@ def extract_detector_transformation(
         chi = detector_params['oscillation_stage']['chi']
         tVec_s = np.r_[detector_params['oscillation_stage']['translation']]
     else:
-        assert len(
-            detector_params >= 10
-        ), "list of detector parameters must have length >= 10"
+        assert len(detector_params) >= 10, "detector parameters must have length >= 10"
         rMat_d = xfcapi.make_rmat_of_expmap(detector_params[:3])
         tVec_d = np.ascontiguousarray(detector_params[3:6])
         chi = detector_params[6]
@@ -973,47 +882,19 @@ def apply_correction_to_wavelength(
     tvec_s: Optional[NDArray[np.float64]] = None,
     tvec_c: Optional[NDArray[np.float64]] = None,
 ) -> float:
-    """Apply an energy correction to the wavelength according to grain position
+    """Adjust wavelength (angstroms) for a linear beam-energy gradient.
 
-    The energy correction dict appears as follows:
-
-        {
-            # The beam energy gradient center, in millimeters,
-            # along the specified axis
-            'intercept': 0.0,
-
-            # The slope of the beam energy gradient along the
-            # specified axis, in eV/mm.
-            'slope': 0.0,
-
-            # The specified axis for the beam energy gradient,
-            # either 'x' or 'y'.
-            'axis': 'y',
-        }
-
-    If the energy_correction dict is `None`, then no correction
-    is performed.
+    The correction specifies an x or y axis, the intercept position in mm, and
+    the energy slope in eV/mm. Sample and crystal translations accept flat or
+    column vectors. An empty correction returns the supplied wavelength.
     """
     if not energy_correction:
-        # No correction
         return wavelength
-
-    assert tvec_s is not None
-    assert tvec_c is not None
-    # 'c' here is the conversion factor between keV and angstrom
+    assert tvec_s is not None and tvec_c is not None
     c = constants.keVToAngstrom(1)
-
     ind = 1 if energy_correction['axis'] == 'y' else 0
-
-    # Correct wavelength according to grain position. Position is in mm.
-    # tvec_c/tvec_s may be shaped (3, 1) (e.g. objFuncFitGrain reshapes tVec_c
-    # to (3, 1)); ravel so `position` is a scalar. A stray (1,) here makes the
-    # corrected wavelength a length-1 array, which oscill_angles_of_hkls then
-    # treats as a per-reflection wavelength array (1 value vs N hkls) -> NaN ->
-    # "Infeasible parameters for hkls".
     position = (
-        np.ravel(tvec_c)[ind] + np.ravel(tvec_s)[ind]
-        - energy_correction['intercept']
+        np.ravel(tvec_c)[ind] + np.ravel(tvec_s)[ind] - energy_correction['intercept']
     )
 
     # The slope is in eV/mm. Convert to keV.

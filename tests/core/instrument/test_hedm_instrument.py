@@ -2,11 +2,13 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+import pytest
 
 from hexrd.core.instrument import HEDMInstrument, PlanarDetector
 from hexrd.core.instrument.hedm_instrument import (
     _generate_ring_params,
     _run_histograms,
+    _spot_statistics,
 )
 
 
@@ -38,7 +40,9 @@ def test_hdf5_instrument_round_trip(tmp_path: Path) -> None:
     instrument.beam_dict['secondary'] = dict(instrument.active_beam, energy=80)
     instrument.active_beam_name = 'secondary'
     path = tmp_path / 'instrument.h5'
-    instrument.write_config(str(path), style='hdf5', compression='gzip', fletcher32=True)
+    instrument.write_config(
+        str(path), style='hdf5', compression='gzip', fletcher32=True
+    )
     with h5py.File(path, 'r+') as stream:
         assert stream['instrument/detectors/panel/buffer'].compression == 'gzip'
         # Loading must only read the instrument, not unrelated archive contents.
@@ -48,7 +52,9 @@ def test_hdf5_instrument_round_trip(tmp_path: Path) -> None:
         assert restored.active_beam_name == 'secondary'
         np.testing.assert_array_equal(restored.detectors['panel'].panel_buffer, buffer)
         primary = next(iter(instrument.beam_dict))
-        assert HEDMInstrument(stream, active_beam_name=primary).active_beam_name == primary
+        assert (
+            HEDMInstrument(stream, active_beam_name=primary).active_beam_name == primary
+        )
 
     # A renamed single beam must not acquire an extra default beam on reload.
     del instrument.beam_dict[primary]
@@ -57,3 +63,139 @@ def test_hdf5_instrument_round_trip(tmp_path: Path) -> None:
         single = HEDMInstrument(stream)
     assert single.beam_names == ['secondary']
     assert single.beam_energy == 80
+
+
+@pytest.mark.parametrize('shape', [(7, 9), (4, 7, 9)])
+@pytest.mark.parametrize('dtype', ['uint16', 'int32', 'float32', 'float64'])
+def test_spot_statistics_match_regionprops(shape: tuple, dtype: str) -> None:
+    from scipy import ndimage
+    from skimage.measure import regionprops
+
+    random = np.random.default_rng(251)
+    for _ in range(12):
+        values = (random.random(shape) * 1000).astype(dtype)
+        valid = random.random(shape[-2:]) > 0.15
+        values[..., ~valid] = 0
+        structure = np.ones((3,) * len(shape), dtype=bool)
+        labels, _ = ndimage.label((values > 800) & valid, structure)
+        centers = np.array([p.centroid_weighted for p in regionprops(labels, values)])
+        center, mass, maximum = _spot_statistics(values, values, valid, 800, structure)
+        nearest = np.argmin(np.sum((centers - np.array(shape) / 2) ** 2, axis=1))
+        peak = values[labels == nearest + 1]
+        assert center.tobytes() == centers[nearest].tobytes()
+        assert (mass, maximum) == (peak.sum(), peak.max())
+
+
+@pytest.mark.parametrize('npdiv', [1, 3])
+@pytest.mark.parametrize('distorted', [False, True])
+def test_reduced_patches_preserve_sampling(npdiv: int, distorted: bool) -> None:
+    from hexrd.core import distortion
+    from hexrd.hedm.xrdutil import make_reflection_patches
+
+    panel = PlanarDetector(
+        rows=1024,
+        cols=1024,
+        pixel_size=(0.1, 0.2),
+        tilt=[0.02, -0.03, 0.01],
+        tvec=[0.0, 0.0, -100.0],
+        saturation_level=65535,
+    )
+    if distorted:
+        panel.distortion = distortion.get_mapping(
+            'GE_41RT', [0.0, 0.0, -0.001, 2, 2, 2]
+        )
+    cfg = panel.config_dict(chi=0.1, tvec=np.array([0.1, 0.2, 0.3]))
+    angles = np.radians([[5.0, 30.0], [7.0, -40.0]])
+    pixels = np.radians([[0.08, 0.25], [0.04, 0.5]])
+    full = list(make_reflection_patches(cfg, angles, pixels, npdiv=npdiv))
+    reduced = list(
+        make_reflection_patches(
+            cfg,
+            angles,
+            pixels,
+            npdiv=npdiv,
+            full_output=False,
+            compute_areas_func=lambda *args: pytest.fail('unrequested areas computed'),
+        )
+    )
+    for original, patch in zip(full, reduced):
+        assert all(value.size == 0 for value in (*patch[1], patch[3]))
+        np.testing.assert_array_equal(patch[2], original[2])
+        for i in (0, 4, 5):
+            for first, second in zip(original[i], patch[i]):
+                assert first.tobytes() == second.tobytes()
+        original[2][:] = 0
+    # Public connectivity can be modified without corrupting the cached grids.
+    again = list(make_reflection_patches(cfg, angles, pixels, npdiv=npdiv))
+    assert np.any(again[0][2])
+    np.testing.assert_array_equal(again[0][4], reduced[0][4])
+    # The public generator historically accepts omega rows and columns too.
+    omega = np.array([0.1, -0.2])
+    canonical = list(
+        make_reflection_patches(cfg, angles, pixels, omega=omega, npdiv=npdiv)
+    )
+    for shape in ((2, 1), (1, 2)):
+        patches = list(
+            make_reflection_patches(
+                cfg, angles, pixels, omega=omega.reshape(shape), npdiv=npdiv
+            )
+        )
+        for expected, actual in zip(canonical, patches):
+            for first, second in zip(expected, actual):
+                np.testing.assert_array_equal(first, second)
+
+
+@pytest.mark.parametrize('use_attr', [False, True])
+@pytest.mark.parametrize('destination', ['path', 'file'])
+def test_hdf5_grain_writer_preserves_patch_schema(
+    tmp_path: Path, use_attr: bool, destination: str
+) -> None:
+    from hexrd.core.instrument.hedm_instrument import GrainDataWriter_h5
+
+    instrument = HEDMInstrument()
+    panel = next(iter(instrument.detectors))
+    instrument.detectors[panel].saturation_level = 65535
+    path = tmp_path / 'patch.hdf5'
+    target = h5py.File(path, 'w') if destination == 'file' else tmp_path / 'patch'
+    writer = GrainDataWriter_h5(
+        target,
+        instrument.write_config(style='hdf5'),
+        np.r_[np.zeros(6), np.ones(3), np.zeros(3)],
+        use_attr=use_attr,
+    )
+    values = np.arange(12.0).reshape(2, 2, 3)
+    writer.dump_patch(
+        panel,
+        7,
+        0,
+        2,
+        np.array([1, 2, 3]),
+        np.arange(4.0) * 2,
+        np.arange(3.0),
+        np.array([0.1, 0.2]),
+        values,
+        (np.zeros((2, 3), dtype=int), np.ones((2, 3), dtype=int)),
+        [2, 3],
+        values,
+        np.zeros(3),
+        np.zeros(2),
+        None,
+        None,
+    )
+    writer.close()
+    with h5py.File(path) as stream:
+        grain = stream['grain'].attrs if use_attr else stream['grain']
+        np.testing.assert_array_equal(grain['rmat_c'], np.eye(3))
+        np.testing.assert_array_equal(grain['vmat_s'], np.eye(3))
+        spot = stream[f'reflection_data/{panel}/spot_00007']
+        np.testing.assert_array_equal(spot['intensities'][()], values)
+        np.testing.assert_array_equal(spot['tth_crd'][()], [1.0, 3.0, 5.0])
+        np.testing.assert_array_equal(spot['eta_crd'][()], [0.5, 1.5])
+        np.testing.assert_array_equal(spot['frame_indices'][()], [2, 3])
+        assert spot.attrs['peak_id'] == 0 and spot.attrs['hkl_id'] == 2
+        assert np.isnan(spot.attrs['measured_angles']).all()
+        # Preserve the legacy three-component representation of missing XY.
+        assert spot.attrs['measured_xy'].shape == (3,)
+        for dataset in spot.values():
+            assert dataset.compression == 'gzip'
+            assert dataset.compression_opts == 1 and dataset.shuffle

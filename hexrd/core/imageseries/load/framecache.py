@@ -1,6 +1,6 @@
-"""Adapter class for frame caches"""
+"""Adapter class for frame caches
+"""
 
-from collections import OrderedDict
 import contextlib
 import functools
 import os
@@ -8,8 +8,8 @@ from threading import Lock
 
 import h5py
 import numpy as np
-from numpy.typing import DTypeLike, NDArray
-from typing import Any, overload
+from numpy.typing import NDArray
+from typing import Any
 import yaml
 from scipy.sparse import csr_array
 
@@ -28,7 +28,7 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
 
     format = 'frame-cache'
 
-    def __init__(self, fname: Any, style: str = 'npz', **kwargs: Any) -> None:
+    def __init__(self, fname, style='npz', **kwargs):
         """Constructor for frame cache image series
 
         *fname* - filename of the yml file
@@ -37,20 +37,11 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
         self._fname = fname
         # Optional group path when reading 'fch5' from an already-open file.
         self._path = kwargs.get('path')
-        self._framelist: list[csr_array] = []
+        self._framelist = []
         self._framelist_was_loaded = False
         self._load_framelist_lock = Lock()
         # TODO extract style from filename ?
         self._style = style.lower()
-        # Opt-in bounded FCH5 decoding; legacy adapters remain eager by default.
-        cache_mb = kwargs.get('cache_size_mb')
-        if cache_mb is not None and (not np.isfinite(cache_mb) or cache_mb < 0):
-            raise ValueError('cache_size_mb must be finite and nonnegative')
-        self._cache_bytes: int | None = (
-            None if cache_mb is None else int(cache_mb * 1024**2)
-        )
-        self._frame_cache: OrderedDict[int, csr_array | np.ndarray] = OrderedDict()
-        self._frame_cache_bytes: int = 0
 
         ncpus = multiprocessing.cpu_count()
         self._max_workers = kwargs.get('max_workers', ncpus)
@@ -110,7 +101,7 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
                     "Framecache version is not " f"supported: {version}"
                 )
 
-            self._shape = tuple(int(x) for x in file["shape"][()])
+            self._shape = file["shape"][()]
             self._nframes = file["nframes"][()]
             self._dtype = np.dtype(h5py_read_string(file["dtype"]))
             self._meta = {}
@@ -156,7 +147,7 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
                 self._framelist = _read_framecache_fch5_group(
                     group,
                     int(self._nframes),
-                    (int(self._shape[0]), int(self._shape[1])),
+                    tuple(self._shape),
                     self._dtype,
                     int(self._max_workers),
                 )
@@ -198,6 +189,12 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
             size=size,
         )
 
+    def get_region(self, frame_idx: int, region: RegionType) -> np.ndarray:
+        self._load_framelist_if_needed()
+        csr_frame = self._framelist[frame_idx]
+        r = region
+        return csr_frame[r[0][0] : r[0][1], r[1][0] : r[1][1]].toarray()
+
     @property
     def metadata(self):
         """(read-only) Image sequence metadata"""
@@ -225,8 +222,8 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
         return self._dtype
 
     @dtype.setter
-    def dtype(self, value: DTypeLike) -> None:
-        self._dtype = np.dtype(value)
+    def dtype(self, value: np.dtype):
+        self._dtype = value
 
     @property
     def shape(self):
@@ -244,164 +241,24 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
                     self._load_framelist()
                     self._framelist_was_loaded = True
 
-    @staticmethod
-    def _entry_bytes(entry: csr_array | np.ndarray) -> int:
-        if isinstance(entry, np.ndarray):
-            return entry.nbytes
-        return entry.data.nbytes + entry.indices.nbytes + entry.indptr.nbytes
-
-    def _remember(self, index: int, entry: csr_array | np.ndarray) -> None:
-        # Called under the cache lock; row indices and full frames share one budget.
-        assert self._cache_bytes is not None
-        size = self._entry_bytes(entry)
-        if size > self._cache_bytes:
-            return
-        if index in self._frame_cache:
-            self._frame_cache_bytes -= self._entry_bytes(self._frame_cache.pop(index))
-        while self._frame_cache and self._frame_cache_bytes + size > self._cache_bytes:
-            self._frame_cache_bytes -= self._entry_bytes(
-                self._frame_cache.popitem(last=False)[1]
-            )
-        self._frame_cache[index] = entry
-        self._frame_cache_bytes += size
-
-    def _frame_index(self, index: int) -> int:
-        index = int(index)
-        if not -len(self) <= index < len(self):
-            raise IndexError('frame index out of range')
-        return index % len(self)
-
-    def _decode_frame(
-        self, index: int, indices: np.ndarray, data: np.ndarray
-    ) -> csr_array:
-        frame = csr_array(
-            (data, (indices[:, 0], indices[:, 1])),
-            shape=tuple(self.shape),
-            dtype=self.dtype,
-        )
-        frame.data.flags.writeable = False
-        self._remember(index, frame)
-        return frame
-
-    def get_sparse_frame(self, index: int) -> csr_array:
-        """Decode one frame, retaining sparse arrays within the configured budget."""
-        index = self._frame_index(index)
-        if self._style != 'fch5' or self._cache_bytes is None:
-            self._load_framelist_if_needed()
-            return self._framelist[index]
-        with self._load_framelist_lock:
-            cached = self._frame_cache.get(index)
-            if isinstance(cached, csr_array):
-                self._frame_cache.move_to_end(index)
-                return cached
-            with self._fch5_group_cm() as group:
-                start, stop = group['frame_ids'][2 * index : 2 * index + 2]
-                indices = group['indices'][int(start) : int(stop)]
-                data = group['data'][int(start) : int(stop), 0]
-            return self._decode_frame(index, indices, data)
-
-    def get_region(self, frame_idx: int, region: RegionType) -> np.ndarray:
-        """Read a patch without decoding the rest of a row-ordered FCH5 frame.
-
-        Cache only row offsets until a full frame is requested. Unordered or
-        duplicate indices use complete decoding to preserve summation order.
-        All HDF5 handles are scoped to the read, including after fork/spawn.
-        """
-        index = self._frame_index(frame_idx)
-        r0, r1, _ = slice(*region[0]).indices(self.shape[0])
-        c0, c1, _ = slice(*region[1]).indices(self.shape[1])
-        if self._style != 'fch5' or self._cache_bytes is None:
-            return self.get_sparse_frame(index)[r0:r1, c0:c1].toarray()
-        if r1 <= r0 or c1 <= c0:
-            return np.empty((max(0, r1 - r0), max(0, c1 - c0)), dtype=self.dtype)
-        with self._load_framelist_lock:
-            cached = self._frame_cache.get(index)
-            if cached is not None:
-                self._frame_cache.move_to_end(index)
-            if isinstance(cached, csr_array):
-                return cached[r0:r1, c0:c1].toarray()
-            with self._fch5_group_cm() as group:
-                if cached is None:
-                    start, stop = group['frame_ids'][2 * index : 2 * index + 2]
-                    indices = group['indices'][int(start) : int(stop)]
-                    rows = indices[:, 0]
-                    if (
-                        indices.dtype.kind not in 'iu'
-                        or np.any(rows[1:] < rows[:-1])
-                        or np.any(
-                            (rows[1:] == rows[:-1])
-                            & (indices[1:, 1] <= indices[:-1, 1])
-                        )
-                        or np.any(indices < 0)
-                        or np.any(indices >= self.shape)
-                    ):
-                        data = group['data'][int(start) : int(stop), 0]
-                        frame = self._decode_frame(index, indices, data)
-                        return frame[r0:r1, c0:c1].toarray()
-                    cached = int(start) + np.searchsorted(
-                        rows, np.arange(self.shape[0] + 1)
-                    )
-                    cached.flags.writeable = False
-                    self._remember(index, cached)
-                start, stop = int(cached[r0]), int(cached[r1])
-                indices = group['indices'][start:stop]
-                data = group['data'][start:stop, 0]
-            keep = (indices[:, 1] >= c0) & (indices[:, 1] < c1)
-            return csr_array(
-                (data[keep], (indices[keep, 0] - r0, indices[keep, 1] - c0)),
-                shape=(r1 - r0, c1 - c0),
-                dtype=self.dtype,
-            ).toarray()
-
-    @overload
-    def __getitem__(self, key: int | tuple) -> np.ndarray: ...
-
-    @overload
-    def __getitem__(self, key: slice) -> list[np.ndarray]: ...
-
-    def __getitem__(self, key: int | tuple | slice) -> np.ndarray | list[np.ndarray]:
-        if isinstance(key, slice):
-            return [self[i] for i in range(*key.indices(len(self)))]
-        if isinstance(key, tuple):
+    def __getitem__(self, key):
+        self._load_framelist_if_needed()
+        if not isinstance(key, int):
+            # Extract only what we need from the sparse array
+            # using fancy indexing before we convert it to a
+            # numpy array.
+            mat = self._framelist[key[0]]
             if len(key) == 3:
-                rows, cols = key[1:]
-                if isinstance(rows, np.ndarray) and isinstance(cols, np.ndarray):
-                    if (
-                        self._style == 'fch5'
-                        and self._cache_bytes is not None
-                        and rows.dtype.kind in 'iu'
-                        and cols.dtype.kind in 'iu'
-                    ):
-                        if not rows.size:
-                            return np.empty(rows.shape, dtype=self.dtype)
-                        if (
-                            np.any(rows < -self.shape[0])
-                            or np.any(rows >= self.shape[0])
-                            or np.any(cols < -self.shape[1])
-                            or np.any(cols >= self.shape[1])
-                        ):
-                            raise IndexError('pixel index out of range')
-                        rows, cols = np.where(
-                            rows < 0, rows + self.shape[0], rows
-                        ), np.where(cols < 0, cols + self.shape[1], cols)
-                        r0, r1, c0, c1 = (
-                            int(rows.min()),
-                            int(rows.max()) + 1,
-                            int(cols.min()),
-                            int(cols.max()) + 1,
-                        )
-                        # Scattered indices should not allocate a large dense box.
-                        if (r1 - r0) * (c1 - c0) <= 16 * rows.size:
-                            patch = self.get_region(key[0], ((r0, r1), (c0, c1)))
-                            return patch[rows.ravel() - r0, cols.ravel() - c0].reshape(
-                                rows.shape
-                            )
-                    return self.get_sparse_frame(key[0])[
-                        rows.ravel(), cols.ravel()
-                    ].reshape(rows.shape)
-                return self.get_sparse_frame(key[0])[rows, cols].toarray()
-            return self.get_sparse_frame(key[0])[key[1]].toarray()
-        return self.get_sparse_frame(key).toarray()
+                # This is definitely used frequently and needs to
+                # be performant.
+                ind1 = key[1]
+                ind2 = key[2]
+                return mat[ind1.ravel(), ind2.ravel()].reshape(ind1.shape)
+            elif len(key) == 2:
+                # Not sure if this will actually be used.
+                return mat[key[1]].toarray()
+
+        return self._framelist[key].toarray()
 
     def __iter__(self):
         return ImageSeriesIterator(self)
@@ -410,7 +267,7 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
     def __len__(self):
         return self._nframes
 
-    def __getstate__(self) -> dict[str, Any]:
+    def __getstate__(self):
         # Remove any non-pickleable attributes
         to_remove = [
             '_load_framelist_lock',
@@ -423,13 +280,9 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
         for attr in to_remove:
             state.pop(attr)
 
-        state['_framelist'] = []
-        state['_framelist_was_loaded'] = False
-        state['_frame_cache'] = OrderedDict()
-        state['_frame_cache_bytes'] = 0
         return state
 
-    def __setstate__(self, state: dict[str, Any]) -> None:
+    def __setstate__(self, state):
         self.__dict__.update(state)
         # initialize lock after un-pickling
         self._load_framelist_lock = Lock()
@@ -498,7 +351,9 @@ def _load_framecache_fch5(
     size: int = 0,
 ) -> list[csr_array]:
     with h5py.File(filepath, "r") as file:
-        return _read_framecache_fch5_group(file, num_frames, shape, dtype, max_workers)
+        return _read_framecache_fch5_group(
+            file, num_frames, shape, dtype, max_workers
+        )
 
 
 def _read_framecache_fch5_group(

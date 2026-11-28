@@ -55,10 +55,17 @@ static Eigen::MatrixX3d makeOscillRotMat(const double chi,
   double come_arr[batch_size], some_arr[batch_size];
 
   for (size_t i = 0; i < vec_size; i += batch_size) {
-    auto ome_v = xsimd::load_unaligned(&ome[i]);
+    // Pad the last SIMD load when fewer than a batch of angles remain.
+    double tail[batch_size] = {};
+    const double *input = &ome[i];
+    if (vec_size - i < batch_size) {
+      std::copy(input, input + (vec_size - i), tail);
+      input = tail;
+    }
+    auto ome_v = xsimd::load_unaligned(input);
     std::tie(some_v, come_v) = xsimd::sincos(ome_v);
-    come_v.store_aligned(come_arr);
-    some_v.store_aligned(some_arr);
+    come_v.store_unaligned(come_arr);
+    some_v.store_unaligned(some_arr);
 
     for (size_t j = 0; j < batch_size && (i + j) < vec_size; ++j) {
       rots.block<3, 3>(3 * (i + j), 0) << come_arr[j], 0, some_arr[j],
@@ -89,165 +96,36 @@ anglesToVec(const Eigen::MatrixXd &angs, const Eigen::Vector3d &bHat_l,
   Eigen::Matrix3d rotMat;
   rotMat << xHat, yHat, -bHat;
 
-  auto rotMat00 = rotMat(0, 0);
-  auto rotMat01 = rotMat(0, 1);
-  auto rotMat02 = rotMat(0, 2);
-  auto rotMat10 = rotMat(1, 0);
-  auto rotMat11 = rotMat(1, 1);
-  auto rotMat12 = rotMat(1, 2);
-  auto rotMat20 = rotMat(2, 0);
-  auto rotMat21 = rotMat(2, 1);
-  auto rotMat22 = rotMat(2, 2);
-
-  auto mat00 = rMat_c(0, 0);
-  auto mat01 = rMat_c(0, 1);
-  auto mat02 = rMat_c(0, 2);
-  auto mat10 = rMat_c(1, 0);
-  auto mat11 = rMat_c(1, 1);
-  auto mat12 = rMat_c(1, 2);
-  auto mat20 = rMat_c(2, 0);
-  auto mat21 = rMat_c(2, 1);
-  auto mat22 = rMat_c(2, 2);
-
-  // SIMD loop for full batches
-  for (size_t i = 0; i < num_full_batches * batch_size; i += batch_size) {
-    auto angs1_v = xsimd::load_unaligned(angs.data() + vec_size + i);
-    auto angs2_v = xsimd::load_unaligned(angs.data() + 2 * vec_size + i);
-
-    auto cosAngs2 = xsimd::cos(angs2_v);
-    auto sinAngs2 = xsimd::sin(angs2_v);
-    xsimd::batch<double> gVec_row_0, gVec_row_1, gVec_row_2;
-
-    if (toGVec) {
-      auto half_angs_v = xsimd::load_unaligned(angs.data() + i) * 0.5;
-      auto cosHalfAngs = xsimd::cos(half_angs_v);
-
-      auto preMult_gVec_row_0 = cosHalfAngs * xsimd::cos(angs1_v);
-      auto preMult_gVec_row_1 = cosHalfAngs * xsimd::sin(angs1_v);
-      auto preMult_gVec_row_2 = xsimd::sin(half_angs_v);
-
-      gVec_row_0 = preMult_gVec_row_0 * rotMat00 +
-                   preMult_gVec_row_1 * rotMat01 +
-                   preMult_gVec_row_2 * rotMat02;
-      gVec_row_1 = preMult_gVec_row_0 * rotMat10 +
-                   preMult_gVec_row_1 * rotMat11 +
-                   preMult_gVec_row_2 * rotMat12;
-      gVec_row_2 = preMult_gVec_row_0 * rotMat20 +
-                   preMult_gVec_row_1 * rotMat21 +
-                   preMult_gVec_row_2 * rotMat22;
-    } else {
-      auto angs_v = xsimd::load_unaligned(angs.data() + i);
-      xsimd::batch<double> sinAngs, cosAngs, sinAngs1, cosAngs1;
-      std::tie(sinAngs, cosAngs) = xsimd::sincos(angs_v);
-      std::tie(sinAngs1, cosAngs1) = xsimd::sincos(angs1_v);
-
-      auto preMult_gVec_row_0 = sinAngs * cosAngs1;
-      auto preMult_gVec_row_1 = sinAngs * sinAngs1;
-      auto preMult_gVec_row_2 = -cosAngs;
-
-      gVec_row_0 = preMult_gVec_row_0 * rotMat00 +
-                   preMult_gVec_row_1 * rotMat01 +
-                   preMult_gVec_row_2 * rotMat02;
-      gVec_row_1 = preMult_gVec_row_0 * rotMat10 +
-                   preMult_gVec_row_1 * rotMat11 +
-                   preMult_gVec_row_2 * rotMat12;
-      gVec_row_2 = preMult_gVec_row_0 * rotMat20 +
-                   preMult_gVec_row_1 * rotMat21 +
-                   preMult_gVec_row_2 * rotMat22;
+  // Use the same rotation expressions for vector batches and the scalar tail.
+  auto rotate = [&](auto tth, auto eta, auto omega, auto store) {
+    using std::cos;
+    using std::sin;
+    using T = decltype(tth);
+    const T polar = toGVec ? tth * 0.5 : tth;
+    const T radial = toGVec ? cos(polar) : sin(polar);
+    const T x = radial * cos(eta), y = radial * sin(eta);
+    const T z = toGVec ? sin(polar) : -cos(polar);
+    T g[3];
+    for (int j = 0; j < 3; ++j)
+      g[j] = x * rotMat(j, 0) + y * rotMat(j, 1) + z * rotMat(j, 2);
+    const T c = cos(omega), s = sin(omega);
+    for (int j = 0; j < 3; ++j) {
+      const double a = rMat_c(0, j), b = rMat_c(1, j), d = rMat_c(2, j);
+      store(j, (a*c + d*s) * g[0] +
+               (a*schi*s + b*cchi - d*schi*c) * g[1] +
+               (-a*cchi*s + b*schi + d*cchi*c) * g[2]);
     }
-
-    auto dot0 =
-        (mat00 * cosAngs2 + mat20 * sinAngs2) * gVec_row_0 +
-        (mat00 * schi * sinAngs2 + mat10 * cchi - mat20 * schi * cosAngs2) *
-            gVec_row_1 +
-        (-mat00 * cchi * sinAngs2 + mat10 * schi + mat20 * cchi * cosAngs2) *
-            gVec_row_2;
-    auto dot1 =
-        (mat01 * cosAngs2 + mat21 * sinAngs2) * gVec_row_0 +
-        (mat01 * schi * sinAngs2 + mat11 * cchi - mat21 * schi * cosAngs2) *
-            gVec_row_1 +
-        (-mat01 * cchi * sinAngs2 + mat11 * schi + mat21 * cchi * cosAngs2) *
-            gVec_row_2;
-    auto dot2 =
-        (mat02 * cosAngs2 + mat22 * sinAngs2) * gVec_row_0 +
-        (mat02 * schi * sinAngs2 + mat12 * cchi - mat22 * schi * cosAngs2) *
-            gVec_row_1 +
-        (-mat02 * cchi * sinAngs2 + mat12 * schi + mat22 * cchi * cosAngs2) *
-            gVec_row_2;
-
-    xsimd::store_unaligned(gVec_c.data() + i, dot0);
-    xsimd::store_unaligned(gVec_c.data() + vec_size + i, dot1);
-    xsimd::store_unaligned(gVec_c.data() + 2 * vec_size + i, dot2);
+  };
+  size_t i = 0;
+  for (; i < num_full_batches * batch_size; i += batch_size) {
+    auto load = [&](int col) { return xsimd::load_unaligned(angs.col(col).data() + i); };
+    rotate(load(0), load(1), load(2), [&](int col, xsimd::batch<double> value) {
+      value.store_unaligned(gVec_c.col(col).data() + i);
+    });
   }
-
-  // Loop for remaining elements, if any
-  for (size_t i = num_full_batches * batch_size; i < vec_size; ++i) {
-    auto angs1_v = *(angs.data() + vec_size + i);
-    auto angs2_v = *(angs.data() + 2 * vec_size + i);
-
-    auto cosAngs2 = std::cos(angs2_v);
-    auto sinAngs2 = std::sin(angs2_v);
-    double gVec_row_0, gVec_row_1, gVec_row_2;
-
-    if (toGVec) {
-      auto half_angs_v = *(angs.data() + i) * 0.5;
-      auto cosHalfAngs = std::cos(half_angs_v);
-
-      auto preMult_gVec_row_0 = cosHalfAngs * std::cos(angs1_v);
-      auto preMult_gVec_row_1 = cosHalfAngs * std::sin(angs1_v);
-      auto preMult_gVec_row_2 = std::sin(half_angs_v);
-
-      gVec_row_0 = preMult_gVec_row_0 * rotMat00 +
-                   preMult_gVec_row_1 * rotMat01 +
-                   preMult_gVec_row_2 * rotMat02;
-      gVec_row_1 = preMult_gVec_row_0 * rotMat10 +
-                   preMult_gVec_row_1 * rotMat11 +
-                   preMult_gVec_row_2 * rotMat12;
-      gVec_row_2 = preMult_gVec_row_0 * rotMat20 +
-                   preMult_gVec_row_1 * rotMat21 +
-                   preMult_gVec_row_2 * rotMat22;
-    } else {
-      auto angs_v = *(angs.data() + i);
-      double sinAngs = std::sin(angs_v);
-
-      auto preMult_gVec_row_0 = sinAngs * std::cos(angs1_v);
-      auto preMult_gVec_row_1 = sinAngs * std::sin(angs1_v);
-      auto preMult_gVec_row_2 = -std::cos(angs_v);
-
-      gVec_row_0 = preMult_gVec_row_0 * rotMat00 +
-                   preMult_gVec_row_1 * rotMat01 +
-                   preMult_gVec_row_2 * rotMat02;
-      gVec_row_1 = preMult_gVec_row_0 * rotMat10 +
-                   preMult_gVec_row_1 * rotMat11 +
-                   preMult_gVec_row_2 * rotMat12;
-      gVec_row_2 = preMult_gVec_row_0 * rotMat20 +
-                   preMult_gVec_row_1 * rotMat21 +
-                   preMult_gVec_row_2 * rotMat22;
-    }
-
-    auto dot0 =
-        (mat00 * cosAngs2 + mat20 * sinAngs2) * gVec_row_0 +
-        (mat00 * schi * sinAngs2 + mat10 * cchi - mat20 * schi * cosAngs2) *
-            gVec_row_1 +
-        (-mat00 * cchi * sinAngs2 + mat10 * schi + mat20 * cchi * cosAngs2) *
-            gVec_row_2;
-    auto dot1 =
-        (mat01 * cosAngs2 + mat21 * sinAngs2) * gVec_row_0 +
-        (mat01 * schi * sinAngs2 + mat11 * cchi - mat21 * schi * cosAngs2) *
-            gVec_row_1 +
-        (-mat01 * cchi * sinAngs2 + mat11 * schi + mat21 * cchi * cosAngs2) *
-            gVec_row_2;
-    auto dot2 =
-        (mat02 * cosAngs2 + mat22 * sinAngs2) * gVec_row_0 +
-        (mat02 * schi * sinAngs2 + mat12 * cchi - mat22 * schi * cosAngs2) *
-            gVec_row_1 +
-        (-mat02 * cchi * sinAngs2 + mat12 * schi + mat22 * cchi * cosAngs2) *
-            gVec_row_2;
-
-    *(gVec_c.data() + i) = dot0;
-    *(gVec_c.data() + vec_size + i) = dot1;
-    *(gVec_c.data() + 2 * vec_size + i) = dot2;
-  }
+  for (; i < vec_size; ++i)
+    rotate(angs(i, 0), angs(i, 1), angs(i, 2),
+           [&](int col, double value) { gVec_c(i, col) = value; });
 
   return gVec_c;
 }
@@ -1583,6 +1461,7 @@ static double quatDistance(CArray<double> q1, CArray<double> q2, CArray<double> 
 }
 
 PYBIND11_MODULE(transforms, m) {
+  m.attr("_angle_batch_size") = xsimd::simd_traits<double>::size;
   if (_import_array() < 0) throw py::error_already_set();
   m.def("_reduceFiber", &reduceFiber);
   m.doc() = "HEXRD transforms plugin";
@@ -1622,11 +1501,11 @@ PYBIND11_MODULE(transforms, m) {
         "Function that computes a rotation matrix from an exponential map");
   m.def("makeOscillRotMat", &makeOscillRotMat,
         "Function that generates a collection of rotation matrices from two "
-        "angles (chi, ome)");
+        "angles (chi, ome)", py::call_guard<py::gil_scoped_release>());
   m.def("anglesToDetectorXY", &anglesToDetectorXY,
         "Converts angles to detector xy coordinates.");
   m.def("anglesToGVec", &anglesToGVec,
-        "Function that converts angles to g-vectors");
+        "Function that converts angles to g-vectors", py::call_guard<py::gil_scoped_release>());
   m.def("anglesToDVec", &anglesToDVec,
         "Function that converts angles to d-vectors");
   m.def("gvecToDetectorXY", &gvecToDetectorXY,

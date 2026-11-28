@@ -546,7 +546,7 @@ def test_simulate_rotation_series(base_detector):
     with patch('hexrd.core.instrument.detector.xrdutil') as m_xrd:
         m_xrd._fetch_hkls_from_planedata.return_value = np.zeros((1, 4))
         m_xrd.apply_correction_to_wavelength.return_value = 0.5
-        m_xrd._filter_hkls_eta_ome.return_value = (
+        m_xrd.rotation_series_angles.return_value = (
             np.zeros((1, 3)),
             np.zeros((1, 4)),
         )

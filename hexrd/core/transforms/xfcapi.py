@@ -1,29 +1,7 @@
 # -*- coding: utf-8 -*-
-"""
-Transforms module implementation using a support C extension module.
+"""NumPy interfaces to the native diffraction geometry transforms."""
 
-Currently, this implementation contains code for the following functions:
-
- - angles_to_gvec
- - angles_to_dvec
- - gvec_to_xy
- - xy_to_gvec (partial)
-
- - unit_vector
- - make_rmat_of_exp_map
- - make_binary_rmat
- - make_beam_rmat
- - validate_angle_ranges
- - rotate_vecs_about_axis
- - quat_distance
-
-There are also some functions that maybe would be needed in the transforms
-module:
- - makeGVector
- - makeRotMatOfQuat
- - homochoricOfQuat
-"""
-from typing import Optional, Tuple, Sequence
+from typing import Any, Callable, NoReturn, Optional, Tuple, Sequence
 import numpy as np
 from numpy.typing import NDArray
 
@@ -33,6 +11,12 @@ from hexrd.core.distortion.distortionabc import DistortionABC
 from hexrd.core import constants as cnst
 
 
+def _angle_rows(angs: NDArray[np.float64]) -> NDArray[np.float64]:
+    if angs.shape[-1] == 2:
+        angs = np.hstack((angs, np.zeros(angs.shape[:-1] + (1,))))
+    return np.ascontiguousarray(np.atleast_2d(angs))
+
+
 def angles_to_gvec(
     angs: NDArray[np.float64],
     beam_vec: NDArray[np.float64] = cnst.beam_vec,
@@ -40,54 +24,16 @@ def angles_to_gvec(
     chi: float = 0.0,
     rmat_c: NDArray[np.float64] = cnst.identity_3x3,
 ) -> NDArray[np.float64]:
+    """Convert beam-frame (two-theta, eta[, omega]) in radians to unit G vectors.
+
+    The beam and eta directions define the lab frame, chi tilts the sample
+    about lab X, and rmat_c rotates crystal to sample. A missing omega is zero.
+    A single input returns one vector. Rows of angles return rows of vectors.
     """
-
-    Takes triplets of angles in the beam frame (2*theta, eta[, omega])
-    to components of unit G-vectors in the LAB frame.  If the omega
-    values are not trivial (i.e. angs[:, 2] = 0.), then the components
-    are in the SAMPLE frame.  If the crystal rmat is specified and
-    is not the identity, then the components are in the CRYSTAL frame.
-
-    G vectors here referes to the reciprocal lattice vectors.
-
-    Parameters
-    ----------
-    angs : ndarray
-        The euler angles of diffraction. The last dimension must be 2 or 3. In
-        (2*theta, eta[, omega]) format.
-    beam_vec : ndarray, optional
-        Unit vector pointing towards the X-ray source in the lab frame.
-        Defaults to [0,0,-1]
-    eta_vec : ndarray, optional
-        Vector defining eta=0 in the lab frame.  Defaults to [1,0,0]
-    chi : float, optional
-        The inclination angle of the sample frame about the lab frame X.
-    rmat_c : ndarray, optional
-        The change of basis matrix from the reciprocal frame to the crystal
-        frame.  Defaults to the identity.
-
-    Returns
-    -------
-    ndarray
-        (3,n) array of unit reciprocal lattice vectors, frame depends on the
-        input parameters
-    """
-
-    orig_ndim = angs.ndim
-
-    # if only a pair is provided... convert to a triplet with omegas == 0
-    # so that behavior is preserved.
-    if angs.shape[-1] == 2:
-        angs = np.hstack((angs, np.zeros(angs.shape[:-1] + (1,))))
-
-    angs = np.ascontiguousarray(np.atleast_2d(angs))
-    beam_vec = np.ascontiguousarray(beam_vec.flatten())
-    eta_vec = np.ascontiguousarray(eta_vec.flatten())
-    rmat_c = np.ascontiguousarray(rmat_c)
-
-    result = cpp_transforms.anglesToGVec(angs, beam_vec, eta_vec, chi, rmat_c)
-
-    return result[0] if orig_ndim == 1 else result
+    result = cpp_transforms.anglesToGVec(
+        _angle_rows(angs), beam_vec.ravel(), eta_vec.ravel(), chi, rmat_c
+    )
+    return result[0] if angs.ndim == 1 else result
 
 
 def angles_to_dvec(
@@ -97,76 +43,16 @@ def angles_to_dvec(
     chi: float = 0.0,
     rmat_c: NDArray[np.float64] = cnst.identity_3x3,
 ) -> NDArray[np.float64]:
-    """Calculate diffraction vectors from beam frame angles.
-
-    Takes triplets of angles in the beam frame (2*theta, eta[, omega])
-    to components of unit diffraction vectors in the LAB frame.  If the omega
-    values are not trivial (i.e. angs[:, 2] = 0.), then the components
-    are in the SAMPLE frame.  If the crystal rmat is specified and
-    is not the identity, then the components are in the CRYSTAL frame.
-
-
-    Parameters
-    ----------
-    angs : ndarray
-        The euler angles of diffraction. The last dimension must be 2 or 3. In
-        (2*theta, eta[, omega]) format.
-    beam_vec : ndarray, optional
-        Unit vector pointing towards the X-ray source in the lab frame.
-        Defaults to [0,0,-1]
-    eta_vec : ndarray, optional
-        Vector defining eta=0 in the lab frame.  Defaults to [1,0,0]
-    chi : float, optional
-        The inclination angle of the sample frame about the lab frame X.
-    rmat_c : ndarray, optional
-        The change of basis matrix from the reciprocal frame to the crystal
-        frame.  Defaults to the identity.
-
-    Returns
-    -------
-    ndarray
-        (3,n) array of unit diffraction vectors, frame depends on the input
-        parameters
-    """
-    # TODO: Improve capi to avoid multiplications when rmat_c is None
-
-    # if only a pair is provided... convert to a triplet with omegas == 0
-    # so that behavior is preserved.
-    if angs.shape[-1] == 2:
-        angs = np.hstack((angs, np.zeros(angs.shape[:-1] + (1,))))
-
-    angs = np.ascontiguousarray(np.atleast_2d(angs))
-    beam_vec = np.ascontiguousarray(beam_vec.flatten())
-    eta_vec = np.ascontiguousarray(eta_vec.flatten())
-    rmat_c = np.ascontiguousarray(rmat_c)
-
-    return cpp_transforms.anglesToDVec(angs, beam_vec, eta_vec, chi, rmat_c)
+    """Return rows of unit diffraction vectors in the same frames as angles_to_gvec."""
+    return cpp_transforms.anglesToDVec(
+        _angle_rows(angs), beam_vec.ravel(), eta_vec.ravel(), chi, rmat_c
+    )
 
 
 def makeGVector(
     hkl: NDArray[np.float64], bMat: NDArray[np.float64]
 ) -> NDArray[np.float64]:
-    """
-    Take a crystal relative b matrix onto a list of hkls to output unit
-    reciprocal latice vectors (a.k.a. lattice plane normals)
-
-
-    Parameters
-    ----------
-    hkl : ndarray
-        (3,n) ndarray of n hstacked reciprocal lattice vector component
-        triplets
-    bMat : ndarray
-        (3,3) ndarray of the change of basis matrix from the reciprocal
-        lattice to the crystal reference frame
-
-    Returns
-    -------
-    ndarray
-        (3,n) ndarray of n unit reciprocal lattice vectors (a.k.a. lattice
-        plane normals)
-
-    """
+    """Map (3, n) HKL columns through the reciprocal-to-crystal basis and normalize."""
     if hkl.shape[0] != 3:
         raise ValueError('hkl input must be (3, n)')
     return unit_vector(np.dot(bMat, hkl))
@@ -184,90 +70,33 @@ def gvec_to_xy(
     vmat_inv: Optional[NDArray[np.float64]] = None,
     bmat: Optional[NDArray[np.float64]] = None,
 ) -> NDArray[np.float64]:
+    """Project crystal-frame G vectors onto the detector and return their (x, y) pairs.
+
+    Each row of gvec_c is a three-vector. A single vector returns one pair.
+    rmat_d and rmat_s rotate detector and sample coordinates into lab coordinates.
+    Supply one sample rotation for all vectors or one per row. rmat_c rotates
+    crystal to sample. tvec_d and tvec_s locate the detector and sample origins in
+    lab coordinates, and tvec_c locates the crystal origin in sample coordinates.
+    beam_vec is the lab-frame incident direction, defaulting to (0, 0, -1).
+    A failed Bragg condition or plane intersection returns a pair of NaNs.
+    vmat_inv and bmat are accepted for compatibility and have no effect.
     """
-    Takes a concatenated list of reciprocal lattice vectors components in the
-    CRYSTAL FRAME to the specified detector-relative frame, subject to the
-    following:
-
-        1) it must be able to satisfy a bragg condition
-        2) the associated diffracted beam must intersect the detector plane
-
-    Parameters
-    ----------
-    gvec_c : array_like
-        ([N,] 3) G-vector components in the CRYSTAL FRAME.
-    rmat_d : array_like
-        The (3, 3) COB matrix taking components in the
-        DETECTOR FRAME to the LAB FRAME
-    rmat_s : array_like
-        The ([N,] 3, 3) COB matrix taking components in the SAMPLE FRAME to the
-        LAB FRAME. It may be a single (3, 3) rotation matrix to use for all
-        gvec_c, or just one rotation matrix per gvec.
-    rmat_c : array_like
-        The (3, 3) COB matrix taking components in the
-        CRYSTAL FRAME to the SAMPLE FRAME
-    tvec_d : array_like
-        The (3, ) translation vector connecting LAB FRAME to DETECTOR FRAME
-    tvec_s : array_like
-        The (3, ) translation vector connecting LAB FRAME to SAMPLE FRAME
-    tvec_c : array_like
-        The ([M,] 3, ) translation vector(s) connecting SAMPLE FRAME to
-        CRYSTAL FRAME
-    beam_vec : array_like, optional
-        The (3, ) incident beam propagation vector components in the LAB FRAME;
-        the default is [0, 0, -1], which is the standard setting.
-    vmat_inv : array_like, optional
-        The (3, 3) matrix of inverse stretch tensor components in the
-        SAMPLE FRAME.  The default is None, which implies a strain-free state
-        (i.e. V = I).
-    bmat : array_like, optional
-        The (3, 3) COB matrix taking components in the
-        RECIPROCAL LATTICE FRAME to the CRYSTAL FRAME; if supplied, it is
-        assumed that the input `gvecs` are G-vector components in the
-        RECIPROCL LATTICE FRAME (the default is None, which implies components
-        in the CRYSTAL FRAME)
-
-    Returns
-    -------
-    array_like
-        The ([M, ][N, ] 2) array of [x, y] diffracted beam intersections for
-        each of the N input G-vectors in the DETECTOR FRAME (all Z_d
-        coordinates are 0 and excluded) and for each of the M candidate
-        positions. For each input G-vector that cannot satisfy a Bragg
-        condition or intersect the detector plane, [NaN, Nan] is returned.
-
-    Notes
-    -----
-        Previously only a single candidate position was allowed. This is in
-        fact a vectored version of the previous API function. It is backwards
-        compatible, as passing single tvec_c is supported and has the same
-        result.
-
-    """
-    beam_vec = beam_vec if beam_vec is not None else cnst.beam_vec
-
-    orig_ndim = gvec_c.ndim
-    gvec_c = np.ascontiguousarray(np.atleast_2d(gvec_c))
-    rmat_d = np.ascontiguousarray(rmat_d)
-    rmat_s = np.ascontiguousarray(rmat_s)
-    rmat_c = np.ascontiguousarray(rmat_c)
-    tvec_d = np.ascontiguousarray(tvec_d.flatten())
-    tvec_s = np.ascontiguousarray(tvec_s.flatten())
-    tvec_c = np.ascontiguousarray(tvec_c.flatten())
-    beam_vec = np.ascontiguousarray(beam_vec.flatten())
-
-    # depending on the number of dimensions of rmat_s use either the array
-    # version or the "scalar" (over rmat_s) version. Note that rmat_s is either
-    # a 3x3 matrix (ndim 2) or an nx3x4 array of matrices (ndim 3)
-    if rmat_s.ndim > 2:
-        result = transforms_c_api.gvecToDetectorXYArray(
-            gvec_c, rmat_d, rmat_s, rmat_c, tvec_d, tvec_s, tvec_c, beam_vec
-        )
-    else:
-        result = transforms_c_api.gvecToDetectorXY(
-            gvec_c, rmat_d, rmat_s, rmat_c, tvec_d, tvec_s, tvec_c, beam_vec
-        )
-    return result[0] if orig_ndim == 1 else result
+    project = (
+        transforms_c_api.gvecToDetectorXYArray
+        if np.ndim(rmat_s) > 2
+        else transforms_c_api.gvecToDetectorXY
+    )
+    result = project(
+        np.ascontiguousarray(np.atleast_2d(gvec_c)),
+        np.ascontiguousarray(rmat_d),
+        np.ascontiguousarray(rmat_s),
+        np.ascontiguousarray(rmat_c),
+        tvec_d.ravel(),
+        tvec_s.ravel(),
+        tvec_c.ravel(),
+        (cnst.beam_vec if beam_vec is None else beam_vec).ravel(),
+    )
+    return result[0] if gvec_c.ndim == 1 else result
 
 
 def xy_to_gvec(
@@ -508,37 +337,10 @@ def make_oscill_rmat_array(chi, omeArray):
 def make_sample_rmat(
     chi: float, ome: float | NDArray[np.float64]
 ) -> NDArray[np.float64]:
-    # TODO: Check this docstring
-    """
-    Make a rotation matrix representing the COB from sample frame to the lab
-    frame.
-
-    Parameters
-    ----------
-    chi : float
-        The inclination angle of the sample frame about the lab frame Y.
-    ome : float or ndarray
-        The oscillation angle(s) about the sample frame Y.
-
-    Returns
-    -------
-    ndarray
-        A 3x3 rotation matrix representing the input oscillation angles.
-
-    """
-    ome_array = np.atleast_1d(ome)
-    if ome is ome_array:
-        ome_array = np.ascontiguousarray(ome_array)
-        result = cpp_transforms.makeOscillRotMat(chi, ome_array).reshape(
-            len(ome_array), 3, 3
-        )
-    else:
-        # converted to 1d array of 1 element, no need
-        # to call ascontiguousarray, but need to remove
-        # the outer dimension from the result
-        result = cpp_transforms.makeOscillRotMat(chi, ome_array)
-
-    return result
+    """Return the sample-to-lab matrix at omega, or one matrix per omega value."""
+    values = np.atleast_1d(ome)
+    rotations = cpp_transforms.makeOscillRotMat(chi, np.ascontiguousarray(values))
+    return rotations.reshape(len(values), 3, 3) if values is ome else rotations
 
 
 def make_rmat_of_expmap(
@@ -690,113 +492,34 @@ def quat_distance(
     qsym = np.ascontiguousarray(qsym.T)
     return transforms_c_api.quat_distance(q1, q2, qsym)
 
-####################
-# Sunset functions #
-####################
+
+def _retired_transform(name: str, replacement: str) -> Callable[..., NoReturn]:
+    guide = 'https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide'
+
+    def retired(*args: Any, **kwargs: Any) -> NoReturn:
+        raise RuntimeError(
+            f"{name} is deprecated, refer to the transition instructions here: {guide}#{name.lower()}"
+        )
+
+    retired.__name__ = retired.__qualname__ = name
+    retired.__doc__ = f"Deprecated alias for {replacement}."
+    return retired
 
 
-def anglesToGVec(*args, **kwargs):
-    """Deprecated alias for angles_to_gvec."""
-    raise RuntimeError(
-        "anglesToGVec is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#anglestogvec"
-    )
-
-
-def anglesToDVec(*args, **kwargs):
-    """Deprecated alias for angles_to_dvec."""
-    raise RuntimeError(
-        "anglesToDVec is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#anglestodvec"
-    )
-
-
-def detectorXYToGvec(*args, **kwargs):
-    """Deprecated alias for xy_to_gvec."""
-    raise RuntimeError(
-        "detectorXYToGvec is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#detectorxytogvec"
-    )
-
-
-def gvecToDetectorXY(*args, **kwargs):
-    """Deprecated alias for gvec_to_xy."""
-    raise RuntimeError(
-        "gvecToDetectorXY is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#gvectodetectorxy"
-    )
-
-
-def gvecToDetectorXYArray(*args, **kwargs):
-    """Deprecated alias for gvec_to_xy."""
-    raise RuntimeError(
-        "gvecToDetectorXYArray is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#gvectodetectorxyarray"
-    )
-
-
-def oscillAnglesOfHKLs(*args, **kwargs):
-    """Deprecated alias for oscill_angles_of_hkls."""
-    raise RuntimeError(
-        "oscillAnglesOfHKLs is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#oscillanglesofhkls"
-    )
-
-
-def angularDifference(*args, **kwargs):
-    """Deprecated alias for angular_difference."""
-    raise RuntimeError(
-        "angularDifference is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#angulardifference"
-    )
-
-
-def makeEtaFrameRotMat(*args, **kwargs):
-    """Deprecated alias for make_beam_rmat."""
-    raise RuntimeError(
-        "makeEtaFrameRotMat is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#makeetaframerotmat"
-    )
-
-
-def makeOscillRotMat(*args, **kwargs):
-    """Deprecated alias for make_oscill_rmat."""
-    raise RuntimeError(
-        "makeOscillRotMat is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#makeoscillrotmat"
-    )
-
-
-def makeOscillRotMatArray(*args, **kwargs):
-    """Deprecated alias for make_oscill_rmat_array."""
-    raise RuntimeError(
-        "makeOscillRotMatArray is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#makeoscillrotmatarray"
-    )
-
-
-def makeRotMatOfExpMap(*args, **kwargs):
-    """Deprecated alias for make_rmat_of_expmap."""
-    raise RuntimeError(
-        "makeRotMatOfExpMap is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#makerotmatofexpmap"
-    )
-
-
-def makeRotMatOfQuat(*args, **kwargs):
-    """Deprecated alias for make_rot_mat_of_quat."""
-    raise RuntimeError(
-        "makeRotMatOfQuat is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#makerotmatofquat"
-    )
-
-
-def mapAngle(*args, **kwargs):
-    """Deprecated alias for map_angle."""
-    raise RuntimeError(
-        "mapAngle is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#mapangle"
-    )
-
-
-def rowNorm(*args, **kwargs):
-    """Deprecated alias for row_norm."""
-    raise RuntimeError(
-        "rowNorm is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#rownorm"
-    )
-
-
-def unitRowVector(*args, **kwargs):
-    """Deprecated alias for unit_vector."""
-    raise RuntimeError(
-        "unitRowVector is deprecated, refer to the transition instructions here: https://github.com/HEXRD/hexrd/wiki/old_xfcapi-Conversion-Guide#unitrowvector"
-    )
-
-
+anglesToGVec = _retired_transform('anglesToGVec', 'angles_to_gvec')
+anglesToDVec = _retired_transform('anglesToDVec', 'angles_to_dvec')
+detectorXYToGvec = _retired_transform('detectorXYToGvec', 'xy_to_gvec')
+gvecToDetectorXY = _retired_transform('gvecToDetectorXY', 'gvec_to_xy')
+gvecToDetectorXYArray = _retired_transform('gvecToDetectorXYArray', 'gvec_to_xy')
+oscillAnglesOfHKLs = _retired_transform('oscillAnglesOfHKLs', 'oscill_angles_of_hkls')
+angularDifference = _retired_transform('angularDifference', 'angular_difference')
+makeEtaFrameRotMat = _retired_transform('makeEtaFrameRotMat', 'make_beam_rmat')
+makeOscillRotMat = _retired_transform('makeOscillRotMat', 'make_oscill_rmat')
+makeOscillRotMatArray = _retired_transform(
+    'makeOscillRotMatArray', 'make_oscill_rmat_array'
+)
+makeRotMatOfExpMap = _retired_transform('makeRotMatOfExpMap', 'make_rmat_of_expmap')
+makeRotMatOfQuat = _retired_transform('makeRotMatOfQuat', 'make_rot_mat_of_quat')
+mapAngle = _retired_transform('mapAngle', 'map_angle')
+rowNorm = _retired_transform('rowNorm', 'row_norm')
+unitRowVector = _retired_transform('unitRowVector', 'unit_vector')

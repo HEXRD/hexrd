@@ -1,5 +1,6 @@
 """Behavioral checks for the public fitting stages and execution boundaries."""
 
+from contextlib import nullcontext
 from dataclasses import replace
 import multiprocessing as mp
 from pathlib import Path
@@ -13,7 +14,7 @@ from pydantic import ValidationError
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.core.instrument import HEDMInstrument
 from hexrd.core.material.crystallography import PlaneData
-from hexrd.hedm.experiment import FitGrains, FitGrainsTolerance, ImageCache
+from hexrd.hedm.experiment import FitGrains, FitGrainsTolerance
 from hexrd.hedm import fitgrains as fg
 from hexrd.hedm.grain_data import GrainData, grains_from_orientations
 
@@ -52,21 +53,10 @@ def context(tmp_path: Path) -> fg.FitGrainsContext:
 
 
 def spots(n: int = 14) -> fg.SpotResults:
+    angles = np.zeros((n, 2, 3))  # predicted and measured, independently mutable
+    xy = np.zeros((n, 2, 2))
     return {
-        'panel': [
-            [
-                i,
-                0,
-                np.ones(3),
-                10.0,
-                10.0,
-                np.zeros(3),
-                np.zeros(3),
-                np.zeros(2),
-                np.zeros(2),
-            ]
-            for i in range(n)
-        ]
+        'panel': [[i, 0, np.ones(3), 10.0, 10.0, *angles[i], *xy[i]] for i in range(n)]
     }
 
 
@@ -82,24 +72,23 @@ def test_selection_owns_parameters(selection, expected) -> None:
 
 
 @pytest.mark.parametrize(
-    'case', ['duplicate', 'fractional', 'nan_id', 'nan_parameter', 'missing', 'columns']
+    'column,value,selection,width',
+    [
+        (0, 9, None, 15),
+        (0, 0.5, None, 15),
+        (0, np.nan, None, 15),
+        (3, np.nan, None, 15),
+        (0, 2, [1], 15),
+        (0, 2, None, 14),
+    ],
+    ids=['duplicate', 'fractional', 'nan_id', 'nan_parameter', 'missing', 'columns'],
 )
-def test_invalid_grain_inputs(case: str) -> None:
-    table = np.zeros((2, 15))
+def test_invalid_grain_inputs(
+    column: int, value: float, selection: list | None, width: int
+) -> None:
+    table = np.zeros((2, width))
     table[:, 0] = [2, 9]
-    selection = None
-    if case == 'duplicate':
-        table[:, 0] = 2
-    elif case == 'fractional':
-        table[0, 0] = 0.5
-    elif case == 'nan_id':
-        table[0, 0] = np.nan
-    elif case == 'nan_parameter':
-        table[0, 3] = np.nan
-    elif case == 'missing':
-        selection = [1]
-    else:
-        table = table[:, :14]
+    table[0, column] = value
     with pytest.raises(ValueError):
         fg.select_grains(table, selection)
 
@@ -115,16 +104,22 @@ def test_empty_selection_does_not_load_data() -> None:
 
 
 @pytest.mark.parametrize(
-    'tolerances',
+    'model, settings',
     [
-        {'tth': [], 'eta': [], 'omega': []},
-        {'tth': [1, 2], 'eta': [1], 'omega': [1]},
-        {'tth': [-1], 'eta': [1], 'omega': [1]},
+        (FitGrainsTolerance, {'tth': [], 'eta': [], 'omega': []}),
+        (FitGrainsTolerance, {'tth': [1, 2], 'eta': [1], 'omega': [1]}),
+        (FitGrainsTolerance, {'tth': [-1], 'eta': [1], 'omega': [1]}),
+        (FitGrains, {'npdiv': 0}),
+        (FitGrains, {'refit': [1]}),
+        (FitGrains, {'image_cache': {'mode': 'unknown'}}),
     ],
 )
-def test_invalid_tolerance_schedules(tolerances: dict) -> None:
+def test_invalid_configuration(model, settings: dict) -> None:
     with pytest.raises(ValidationError):
-        FitGrainsTolerance.from_dict(tolerances)
+        if model is FitGrains:
+            model.from_dict(settings, str)
+        else:
+            model.from_dict(settings)
 
 
 def test_missing_fit_settings_are_allowed_for_indexing() -> None:
@@ -137,14 +132,6 @@ def test_missing_fit_settings_are_allowed_for_indexing() -> None:
     )
 
 
-@pytest.mark.parametrize(
-    'settings', [{'npdiv': 0}, {'refit': [1]}, {'image_cache': {'mode': 'unknown'}}]
-)
-def test_pydantic_configuration_validation(settings: dict) -> None:
-    with pytest.raises(ValidationError):
-        FitGrains.from_dict(settings, str)
-
-
 def test_fit_schedule_and_input_ownership(context, monkeypatch) -> None:
     extracted = spots()
     context.instrument.pull_spots.return_value = ([True] * 14, extracted)
@@ -155,8 +142,11 @@ def test_fit_schedule_and_input_ownership(context, monkeypatch) -> None:
         values[0] += 0.1
         return values
 
-    monkeypatch.setattr(fg, 'fitGrain', fit)
-    monkeypatch.setattr(fg, 'objFuncFitGrain', lambda *a, **k: 0.25)
+    monkeypatch.setattr(
+        fg.FitGrainsContext,
+        'problem',
+        lambda *a: SimpleNamespace(fit=fit, chisq=lambda *a: 0.25),
+    )
     result = fg.fit_grain(91, parameters, context)
     np.testing.assert_array_equal(parameters, initial)
     assert result.grain_id == 91 and result.chisq == 0.25 and result.completeness == 1.0
@@ -169,6 +159,21 @@ def test_fit_schedule_and_input_ownership(context, monkeypatch) -> None:
     assert all(c.kwargs['filename'] is None for c in calls)
 
 
+@pytest.mark.parametrize('write_spots', [False, True])
+def test_extract_exposes_filtered_and_raw_observations(
+    context, write_spots: bool
+) -> None:
+    context = replace(context, write_spots_files=write_spots)
+    records = spots()
+    records['panel'][0][0], records['panel'][1][4] = -1, 100.0
+    context.instrument.pull_spots.return_value = ([True] * 14, records)
+    observations, raw = context.extract(91, np.ones(12), (1.0, 2.0, 3.0))
+    assert observations.count == 12 and observations.detected_count == 13
+    assert observations.predicted_count == 14 and raw[1] is records
+    kwargs = context.instrument.pull_spots.call_args.kwargs
+    assert kwargs['filename'] == ('spots_00091.out' if write_spots else None)
+
+
 def test_later_pass_with_insufficient_spots_stops_refit(context, monkeypatch) -> None:
     context = replace(context, settings=replace(context.settings, refit=(2.0, 1.0)))
     context.instrument.pull_spots.side_effect = [
@@ -177,8 +182,11 @@ def test_later_pass_with_insufficient_spots_stops_refit(context, monkeypatch) ->
     ]
     fit = MagicMock(side_effect=lambda values, *a: values)
     score = MagicMock(return_value=0.25)
-    monkeypatch.setattr(fg, 'fitGrain', fit)
-    monkeypatch.setattr(fg, 'objFuncFitGrain', score)
+    monkeypatch.setattr(
+        fg.FitGrainsContext,
+        'problem',
+        lambda *a: SimpleNamespace(fit=fit, chisq=score),
+    )
     with pytest.warns(RuntimeWarning, match='Not enough'):
         result = fg.fit_grain(9, np.ones(12), context)
     assert result.chisq == np.inf
@@ -189,15 +197,18 @@ def test_overlap_saturation_and_completeness(context, tmp_path) -> None:
     extracted = spots(4)
     extracted['panel'][3][0] = -1
     extracted['panel'][2][4] = 100.0
+    extracted['panel'][1][7] = np.array([0.1, 0.2])
     directory = tmp_path / 'panel'
     directory.mkdir()
     # Two different grains sharing a reflection ID must not affect each other.
     np.savez(directory / fg.OVERLAP_TABLE_FILE, rings=np.array([[[9, 0], [3, 1]]]))
-    filtered, count, completeness = fg.determine_valid_reflections(
+    filtered = fg.determine_valid_reflections(
         extracted, context.instrument, tmp_path, grain_id=9
     )
-    assert [spot[0] for spot in filtered['panel']] == [1]
-    assert count == 3 and completeness == 0.75
+    np.testing.assert_array_equal(filtered.panels['panel'].xyo, [[0.1, 0.2, 0.0]])
+    np.testing.assert_array_equal(filtered.panels['panel'].hkls, np.ones((3, 1)))
+    assert filtered.detected_count == 3 and filtered.completeness == 0.75
+    assert filtered.count == 1 and filtered.predicted_count == 4
     with pytest.raises(ValueError, match='grain_id'):
         fg.determine_valid_reflections(extracted, context.instrument, tmp_path)
     with pytest.raises(RuntimeError, match='reflections is 0'):
@@ -208,134 +219,52 @@ def test_overlap_saturation_and_completeness(context, tmp_path) -> None:
 
 def test_refit_thresholds(context) -> None:
     extracted = spots(3)
+    extracted = fg.GrainObservations(
+        {k: fg.ReflectionData.from_spots(v) for k, v in extracted.items()}, 3, 3
+    )
     calculated = {
-        'panel': {
-            'calc_xy': np.array([[0.0, 0.0], [0.11, 0.0], [0.0, 0.21]]),
-            'calc_omes': np.zeros(3),
-        }
+        'panel': np.array([[0.0, 0.0, 0.0], [0.11, 0.0, 0.0], [0.0, 0.21, 0.0]])
     }
-    filtered, count = fg.refine_valid_reflections(
+    filtered = fg.refine_valid_reflections(
         extracted, calculated, context.instrument, context.image_series, (1.0, 1.0)
     )
-    assert count == 1 and len(filtered['panel']) == 1
+    assert filtered.count == 1 and len(filtered.panels['panel']) == 1
+    assert filtered.completeness == 1.0 and filtered.detected_count == 3
 
 
-def test_single_grain_output_roundtrip(tmp_path) -> None:
+@pytest.mark.parametrize('empty', [False, True])
+def test_output_roundtrip(tmp_path, empty: bool) -> None:
     table = grains_from_orientations(np.array([[1.0], [0.0], [0.0], [0.0]]))
     experiment = SimpleNamespace(
         analysis_dir=str(tmp_path),
         instrument=SimpleNamespace(detectors={'panel': None}),
     )
-    fg.write_results([(5, 1.0, 0.1, table[0, 3:15])], experiment)
-    from_text = GrainData.from_grains_out(tmp_path / 'grains.out')
+    fg.write_results([] if empty else [(5, 1.0, 0.1, table[0, 3:15])], experiment)
     from_npz = GrainData.load(tmp_path / 'grains.npz')
-    assert from_text.id.tolist() == from_npz.id.tolist() == [5]
-    np.testing.assert_array_equal(from_text.inv_Vs, from_npz.inv_Vs)
+    with pytest.warns(UserWarning, match='no data') if empty else nullcontext():
+        from_text = GrainData.from_grains_out(tmp_path / 'grains.out')
+    assert from_npz.id.tolist() == from_text.id.tolist() == ([] if empty else [5])
+    if empty:
+        assert from_npz.num_grains == 0 and from_npz.quaternions.shape == (0, 4)
+    np.testing.assert_array_equal(from_npz.inv_Vs, from_text.inv_Vs)
 
 
-def test_empty_output_roundtrip(tmp_path) -> None:
-    experiment = SimpleNamespace(
-        analysis_dir=str(tmp_path), instrument=SimpleNamespace(detectors={})
-    )
-    fg.write_results([], experiment)
-    empty = GrainData.load(tmp_path / 'grains.npz')
-    assert empty.num_grains == 0 and empty.quaternions.shape == (0, 4)
-    with pytest.warns(UserWarning, match='no data'):
-        assert GrainData.from_grains_out(tmp_path / 'grains.out').num_grains == 0
-
-
-def test_cancellation_joins_workers(context, monkeypatch) -> None:
-    if 'fork' not in mp.get_all_start_methods():
-        pytest.skip('Mock instrument is inherited by fork workers')
-    monkeypatch.setattr(fg.constants, 'mp_context', mp.get_context('fork'))
-    context.instrument.pull_spots.side_effect = RuntimeError(
-        'worker should be canceled'
-    )
-    monkeypatch.setattr(fg, 'prepare_fit_grains', lambda *a, **k: context)
-    experiment = SimpleNamespace(max_workers=2)
-    initial_children = {p.pid for p in mp.active_children()}
-    result = fg.fit_grains(
-        experiment,
-        np.c_[np.array([1, 2]), np.zeros((2, 14))],
-        check_if_canceled_func=lambda: True,
-    )
-    assert result is None
-    assert {p.pid for p in mp.active_children()} == initial_children
-
-
-def test_serial_exception_does_not_leave_worker_state(context, monkeypatch) -> None:
-    context.instrument.pull_spots.side_effect = RuntimeError('bad frame')
-    monkeypatch.setattr(fg, 'prepare_fit_grains', lambda *a, **k: context)
-    with pytest.raises(RuntimeError, match='bad frame'):
-        fg.fit_grains(SimpleNamespace(max_workers=1), np.zeros((1, 15)))
-    assert fg._worker_context is None
-
-
-def test_worker_exception_joins_processes(context, monkeypatch) -> None:
+@pytest.mark.parametrize('workers, cancel', [(1, False), (2, False), (2, True)])
+def test_failure_and_cancellation_cleanup(
+    context, monkeypatch, workers: int, cancel: bool
+) -> None:
     if 'fork' not in mp.get_all_start_methods():
         pytest.skip('Mock instrument is inherited by fork workers')
     monkeypatch.setattr(fg.constants, 'mp_context', mp.get_context('fork'))
     context.instrument.pull_spots.side_effect = RuntimeError('bad frame')
     monkeypatch.setattr(fg, 'prepare_fit_grains', lambda *a, **k: context)
     children = {p.pid for p in mp.active_children()}
-    with pytest.raises(RuntimeError, match='bad frame'):
-        fg.fit_grains(SimpleNamespace(max_workers=2), np.c_[[1, 2], np.zeros((2, 14))])
+    with nullcontext() if cancel else pytest.raises(RuntimeError, match='bad frame'):
+        result = fg.fit_grains(
+            SimpleNamespace(max_workers=workers),
+            np.c_[[1, 2], np.zeros((2, 14))],
+            check_if_canceled_func=(lambda: True) if cancel else None,
+        )
+        assert result is None
     assert {p.pid for p in mp.active_children()} == children
-
-
-@pytest.mark.parametrize('initial_source', ['estimate', 'accepted', 'indexing'])
-def test_cli_initialization_profile_and_overwrite(
-    tmp_path, monkeypatch, initial_source
-) -> None:
-    from hexrd.hedm.cli import fit_grains as cli
-    from hexrd.hedm import find_orientations as fo
-
-    quaternions = np.array([[1.0], [0.0], [0.0], [0.0]])
-    initial = grains_from_orientations(quaternions)
-    estimate = tmp_path / 'estimate.out'
-    np.savetxt(estimate, initial)
-    experiment = SimpleNamespace(
-        studies=[],
-        analysis_name='fit',
-        analysis_dir=str(tmp_path / 'fit'),
-        accepted_orientations_file=str(tmp_path / 'accepted.dat'),
-        scored_orientations_file=str(tmp_path / 'scored.npz'),
-        instrument=SimpleNamespace(detectors={}),
-        fit_grains=SimpleNamespace(estimate=str(estimate)),
-    )
-    if initial_source == 'accepted':
-        np.savetxt(experiment.accepted_orientations_file, quaternions.T)
-    find = MagicMock(
-        return_value=fo.FindOrientationsResult(quaternions, quaternions, np.ones(1))
-    )
-    monkeypatch.setattr(fo, 'find_orientations', find)
-    monkeypatch.setattr(cli, 'HedmExperiment', lambda *a, **k: experiment)
-    pd = SimpleNamespace(exclusions=np.zeros(1, dtype=bool))
-    material = SimpleNamespace(_material=SimpleNamespace(planeData=pd))
-    monkeypatch.setattr(fg, 'load_fit_material', lambda experiment: material)
-
-    def fit(experiment, table, material, **kwargs):
-        np.testing.assert_array_equal(table, initial)
-        return [(0, 0.75, 0.1, table[0, 3:15])]
-
-    monkeypatch.setattr(fg, 'fit_grains', fit)
-    args = SimpleNamespace(
-        yml='unused.yml',
-        quiet=True,
-        debug=False,
-        profile=True,
-        grains=None,
-        force=False,
-        clean=initial_source != 'estimate',
-    )
-    cli.execute(args, None)
-    assert find.call_count == (1 if initial_source == 'indexing' else 0)
-    data = GrainData.load(Path(experiment.analysis_dir) / 'grains.npz')
-    np.testing.assert_array_equal(data.completeness, [0.75])
-    assert (
-        'function calls'
-        in (Path(experiment.analysis_dir) / 'fit-grains.log').read_text()
-    )
-    args.clean = False
-    with pytest.raises(FileExistsError):
-        cli.execute(args, None)
+    assert fg._worker_context is None

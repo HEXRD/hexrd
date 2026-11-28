@@ -6,6 +6,7 @@ import pytest
 import numpy as np
 
 from hexrd.hedm.cli.fit_grains import GrainData
+from hexrd.hedm.grain_data import grains_from_orientations
 
 
 @pytest.fixture
@@ -46,6 +47,17 @@ def graindata_0(exp90):
 
 class TestLoadSave:
 
+    @pytest.mark.parametrize('count', [0, 1, 3])
+    def test_orientation_initialization_is_a_complete_grain_table(self, count):
+        quaternions = np.tile([[1.0], [0.0], [0.0], [0.0]], (1, count))
+        table = grains_from_orientations(quaternions)
+        data = GrainData.from_array(table)
+        assert table.shape == (count, 21) and data.num_grains == count
+        np.testing.assert_array_equal(data.id, np.arange(count))
+        np.testing.assert_array_equal(
+            data.inv_Vs, np.tile([1, 1, 1, 0, 0, 0], (count, 1))
+        )
+
     def test_load_save(self, tmp_path, graindata_0):
 
         gdata = graindata_0
@@ -74,6 +86,14 @@ class TestLoadSave:
 
 
 class TestRotations:
+
+    def test_fields_preserve_readonly_namedtuple_contract(
+        self, graindata_0: GrainData
+    ) -> None:
+        rotations = graindata_0.rotation_matrices
+        with pytest.raises(AttributeError):
+            graindata_0.expmap = np.zeros((3, 3))
+        assert graindata_0.rotation_matrices is rotations
 
     def test_rotation_matrices(self, graindata_0, rmats90):
         assert np.allclose(graindata_0.rotation_matrices, rmats90)
