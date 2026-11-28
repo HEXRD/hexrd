@@ -67,8 +67,6 @@ class FitGrainsContext:
         Spot files follow this context's write_spots_files setting.
         """
         settings = self.settings
-        if settings.threshold is None:
-            raise ValueError('fit_grains.threshold is required')
         tth, eta, omega = tolerance
         complvec, spots = self.instrument.pull_spots(
             self.plane_data,
@@ -78,14 +76,11 @@ class FitGrainsContext:
             eta_tol=eta,
             ome_tol=omega,
             npdiv=settings.npdiv,
-            threshold=settings.threshold,
+            threshold=settings.require_threshold(),
             eta_ranges=self.eta_ranges,
             ome_period=self.omega_period,
             dirname=self.analysis_dir,
             filename=SPOTS_OUT_FILE % grain_id if self.write_spots_files else None,
-            return_spot_list=False,
-            check_only=False,
-            interp='nearest',
         )
         observations = determine_valid_reflections(
             spots, self.instrument, self.analysis_dir, grain_id=grain_id
@@ -146,8 +141,7 @@ def prepare_fit_grains(
     """Resolve inputs preserving exclusions; CLI selection uses load_fit_material."""
     settings = experiment.fit_grains
     settings.tolerance.iterations()  # Validate required settings before loading data.
-    if settings.threshold is None:
-        raise ValueError('fit_grains.threshold is required')
+    settings.require_threshold()
     series = fit_image_series(experiment)
     if not series:
         raise ValueError('fit-grains requires at least one image series')
@@ -193,15 +187,16 @@ def select_grains(
     ids = table[:, 0]
     if not np.all(np.isfinite(ids) & (ids == np.floor(ids))):
         raise ValueError('Grain IDs must be finite integers')
-    if len(set(ids)) != len(table):
+    grain_ids = set(ids)
+    if len(grain_ids) != len(table):
         raise ValueError('Grain IDs in grains_table must be unique')
     if not np.all(np.isfinite(table[:, 3:15])):
         raise ValueError('Grain parameters must be finite')
     if ids_to_refine is not None:
-        missing = set(ids_to_refine) - set(ids)
+        missing = set(ids_to_refine) - grain_ids
         if missing:
             raise ValueError(f'Requested grain IDs not found: {sorted(missing)}')
-        table = table[np.isin(ids, ids_to_refine)]
+        return table[np.isin(ids, ids_to_refine)]
     return table.copy()
 
 
@@ -216,7 +211,6 @@ def fit_grain(
     if parameters.shape != (12,) or not np.all(np.isfinite(parameters)):
         raise ValueError('Grain parameters must be 12 finite values')
     settings = context.settings
-    chisq = np.inf
     for tolerance in settings.tolerance.iterations():
         observations, extracted = context.extract(grain_id, parameters, tolerance)
         if observations.detected_count <= 12:
@@ -306,27 +300,20 @@ def refine_valid_reflections(
     """Retain centroids within pixel and omega-step tolerances of the fit."""
     refined: dict[str, ReflectionData] = {}
     ims = next(iter(imgser_dict.values()))
-    omega_step = sum(np.array([-1, 1]) * ims.metadata['omega'][0, :])
+    start, stop = ims.metadata['omega'][0]
+    omega_step = stop - start
     for name, spots in observations.panels.items():
         if not len(spots):
             continue
         panel = instrument.detectors[name]
         calculated = xyo_det_fit_dict[name]
         measured = spots.xyo
-        xdiff = abs(measured[:, 0] - calculated[:, 0])
-        ydiff = abs(measured[:, 1] - calculated[:, 1])
-        odiff = np.degrees(
-            rotations.angularDifference(measured[:, 2], calculated[:, 2])
-        )
-        keep = (
-            (xdiff <= refit[0] * panel.pixel_size_col)
-            & (ydiff <= refit[0] * panel.pixel_size_row)
-            & (odiff <= refit[1] * omega_step)
-        )
+        xy_tolerance = np.array([panel.pixel_size_col, panel.pixel_size_row]) * refit[0]
+        xy_ok = np.all(abs(measured[:, :2] - calculated[:, :2]) <= xy_tolerance, axis=1)
+        omega_error = np.degrees(rotations.angularDifference(measured[:, 2], calculated[:, 2]))
+        keep = xy_ok & (omega_error <= refit[1] * omega_step)
         refined[name] = spots.select(keep)
-    return GrainObservations(
-        refined, observations.detected_count, observations.predicted_count
-    )
+    return replace(observations, panels=refined)
 
 
 _worker_context: FitGrainsContext | None = None
@@ -367,12 +354,11 @@ def fit_grains(
         write_spots_files=write_spots_files,
         return_pull_spots_data=return_pull_spots_data,
     )
-    assert context.settings.threshold is not None
     started = perf_counter()
     workers = min(experiment.max_workers, len(table))
     with foreground_cache(
         context.image_series,
-        context.settings.threshold,
+        context.settings.require_threshold(),
         len(table) >= 16,
         check_if_canceled_func,
     ) as images:
@@ -380,21 +366,14 @@ def fit_grains(
             logger.info('Fit grains canceled.')
             return None
         context = replace(context, image_series=images)
-        with tqdm(
-            total=len(table), unit='grain', disable=not show_progress
-        ) as progress:
+        with tqdm(table, unit='grain', disable=not show_progress) as progress:
             if workers == 1 and check_if_canceled_func is None:
-                results = []
-                for row in table:
-                    results.append(fit_grain(int(row[0]), row[3:15], context))
-                    progress.update()
+                results = [fit_grain(int(row[0]), row[3:15], context) for row in progress]
             else:
                 if constants.mp_context.get_start_method() == 'fork':
                     for series in context.image_series.values():
-                        if (
-                            getattr(getattr(series, '_adapter', None), '_budget', 0)
-                            is None
-                        ):
+                        adapter = getattr(series, '_adapter', None)
+                        if getattr(adapter, '_budget', 0) is None:
                             series[0]  # Share eager frames through copy-on-write.
                 with constants.mp_context.Pool(
                     workers, _initialize_worker, (context,)

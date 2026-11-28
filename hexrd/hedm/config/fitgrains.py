@@ -29,6 +29,10 @@ def _setting(
     return property(read)
 
 
+def _flag(name: str) -> property:
+    return _setting(name, False, valid=lambda v: v in (True, False), requirement='must be true or false')
+
+
 class ToleranceConfig(Config):
     eta = _setting('tolerance:eta', pair=True)
     omega = _setting('tolerance:omega', pair=True)
@@ -46,18 +50,8 @@ class FitGrainsConfig(Config):
         valid=lambda v: v is None or isinstance(v, (int, float, list)),
         requirement='must be None, a scalar, or a list',
     )
-    skip_on_estimate = _setting(
-        'skip_on_estimate',
-        False,
-        valid=lambda v: v in (True, False),
-        requirement='must be true or false',
-    )
-    fit_only = _setting(
-        'fit_only',
-        False,
-        valid=lambda v: v in (True, False),
-        requirement='must be true or false',
-    )
+    skip_on_estimate = _flag('skip_on_estimate')
+    fit_only = _flag('fit_only')
     tth_max = _setting(
         'tth_max',
         True,

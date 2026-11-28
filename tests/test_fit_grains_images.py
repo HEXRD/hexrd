@@ -218,7 +218,7 @@ def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
         volume = frames[[0, 3], :50, :50].copy()
         volume[:, ~valid[:50, :50]] = 0
         center, mass, maximum = _spot_statistics(
-            volume, volume, valid[:50, :50], 1000, np.ones((3, 3, 3))
+            volume, volume, valid[:50, :50], 1000
         )
         assert peaks[:, 0].tolist() == [1, 1, 0]
         assert peaks[0, 1:].tobytes() == np.r_[center, mass, maximum].tobytes()
@@ -296,3 +296,17 @@ def test_direct_chunk_columns(tmp_path, codec) -> None:
                     actual = backend._column_reader(dataset)(first, last, column)
                     assert actual.dtype == values.dtype
                     assert actual.tobytes() == values[first:last, column].tobytes()
+
+
+def test_patch_frame_lookup_respects_wedges_and_overrides(monkeypatch) -> None:
+    from hexrd.core.instrument.hedm_instrument import _spot_frames
+
+    omega = np.array([[-2., -1.], [-1., 0.], [2., 4.], [4., 6.]])
+    series = backend.OmegaImageSeries(imageseries.open(
+        None, 'array', data=np.zeros((4, 1, 1)), meta={'omega': omega},
+    ))
+    angles = np.array([[-2., -1., 0., 360.], [2., 4., 6., 358.]])
+    expected = np.array([[series.omega_to_frame(v)[0] for v in row] for row in angles])
+    np.testing.assert_array_equal(_spot_frames(series, angles), expected)
+    monkeypatch.setattr(series, 'omega_to_frame', lambda _: (3, 1))
+    np.testing.assert_array_equal(_spot_frames(series, angles), np.full(angles.shape, 3))

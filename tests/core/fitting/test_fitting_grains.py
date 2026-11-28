@@ -204,8 +204,7 @@ def test_infeasible_projection_on_any_panel(
 
 @pytest.mark.parametrize("case", ["success", "period", "error"])
 @patch('hexrd.hedm.fitting.grains.xfcapi.oscill_angles_of_hkls')
-@patch('hexrd.hedm.fitting.grains.rotations.mapAngle', return_value=np.array([0]))
-def test_matchOmegas(mock_map, mock_os, case, env):
+def test_matchOmegas(mock_os, case, env):
     xyo = np.array([[0, 0, 0]])
 
     if case == "error":
@@ -217,17 +216,15 @@ def test_matchOmegas(mock_map, mock_os, case, env):
             matchOmegas(xyo, np.ones((3, 1)), 0.0, np.eye(3), env['bmat'], 0.5)
         return
 
-    mock_os.return_value = (np.array([[0, 0, 0.1]]), np.array([[0, 0, 1.0]]))
-    ome_p = [0, 360] if case == "period" else None
+    mock_os.return_value = (np.array([[0, 0, -0.1]]), np.array([[0, 0, 1.0]]))
+    ome_p = [0, 2 * np.pi] if case == "period" else None
 
-    _, res = matchOmegas(
+    selected, res = matchOmegas(
         xyo, np.ones((3, 1)), 0.0, np.eye(3), env['bmat'], 0.5, omePeriod=ome_p
     )
 
-    if case == "period":
-        assert mock_map.call_count >= 3
-    else:
-        assert np.isclose(res[0], 0.1)
+    np.testing.assert_array_equal(selected, [[True], [False]])
+    np.testing.assert_array_equal(res, [2 * np.pi - 0.1 if ome_p else -0.1])
 
 
 @pytest.mark.parametrize('case', ['unknown_panel', 'empty'])

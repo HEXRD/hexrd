@@ -8,7 +8,6 @@ from shutil import disk_usage
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
-import operator
 import os
 from threading import Lock
 from typing import Any, Callable, Iterator, overload
@@ -40,23 +39,22 @@ class _FitImageSeries(ImageSeries):
         self._bytes = 0
         self._lock = Lock()
 
-    def __getstate__(self) -> dict[str, Any]:
-        state = self.__dict__.copy()
-        state.pop('_lock')
-        state.pop('_source', None)
-        state.update(_frames=OrderedDict(), _bytes=0)
-        return state
+    def __reduce__(self) -> tuple:
+        # Each spawned worker starts with an empty cache and its own HDF5 handle.
+        megabytes = None if self._budget is None else self._budget / 1024**2
+        return type(self), (self._adapter, megabytes)
 
     def __setstate__(self, state: dict[str, Any]) -> None:
+        # Older pickled fit contexts stored the source and budget as a dict.
         self.__dict__.update(state)
         self._lock = Lock()
 
-    def _datasets(self, adapter: FrameCacheImageSeriesAdapter) -> dict[str, Any]:
+    def _datasets(self) -> dict[str, Any]:
         source = getattr(self, '_source', None)
         if source is None or source[0] != os.getpid():
             if source is not None:
                 source[1].__exit__(None, None, None)
-            manager = adapter._fch5_group_cm()
+            manager = self.frame_cache._fch5_group_cm()
             group = manager.__enter__()
             self._source = (
                 os.getpid(),
@@ -95,10 +93,7 @@ class _FitImageSeries(ImageSeries):
             self._bytes += size
 
     def _frame(self, index: int, rows: np.ndarray | None = None) -> csr_array:
-        index = operator.index(index)
-        if not -len(self) <= index < len(self):
-            raise IndexError('frame index out of range')
-        index %= len(self)
+        index = range(len(self))[index]
         source = self.frame_cache
         if not isinstance(source, FrameCacheImageSeriesAdapter):
             return csr_array(self._adapter[index])
@@ -113,26 +108,21 @@ class _FitImageSeries(ImageSeries):
             if rows is not None and not rows.size:
                 return csr_array(tuple(self.shape), dtype=self.dtype)
             full_frame = True
-            group = self._datasets(source)
+            group = self._datasets()
             start, stop = map(int, group['frame_ids'][2 * index : 2 * index + 2])
-            if rows is not None and rows.size:
+            if rows is not None:
                 key = (index, 'rows')
                 offsets = self._frames.get(key)
                 if offsets is None:
                     source_rows = group['indices'][start:stop, 0]
-                    if np.all(source_rows[:-1] <= source_rows[1:]) and np.all(
-                        (source_rows >= 0) & (source_rows < self.shape[0])
-                    ):
-                        dtype = source_rows.dtype
-                        if (
-                            dtype.kind not in 'iu'
-                            or self.shape[0] > np.iinfo(dtype).max
-                        ):
-                            dtype = np.dtype('int64')
-                        offsets = start + np.searchsorted(
-                            source_rows,
-                            np.arange(self.shape[0] + 1, dtype=dtype.newbyteorder('=')),
-                        )
+                    if (np.all(source_rows[:-1] <= source_rows[1:])
+                            and np.all((source_rows >= 0) & (source_rows < self.shape[0]))):
+                        height = self.shape[0]
+                        row_type = source_rows.dtype
+                        if row_type.kind not in 'iu' or height > np.iinfo(row_type).max:
+                            row_type = np.dtype('int64')
+                        bins = np.arange(height + 1, dtype=row_type.newbyteorder('='))
+                        offsets = start + np.searchsorted(source_rows, bins)
                         self._remember(key, offsets)
                 else:
                     self._frames.move_to_end(key)
@@ -211,26 +201,21 @@ def fit_image_series(experiment: HedmExperiment) -> dict[str, OmegaImageSeries]:
 
 def sample_pixels(frame: csr_array, key: tuple, *, flatten: bool = False) -> np.ndarray:
     """Read pixels; ``flatten`` retains FrameCache's flat-index convention."""
+    shape = None
     if len(key) == 2 and all(isinstance(k, np.ndarray) for k in key):
-        key = tuple(
+        rows, cols = key = tuple(
             k.astype(np.int64, copy=False) if k.dtype.kind == 'i' else k for k in key
         )
-        rows, cols = key
-        if flatten or (
-            rows.shape == cols.shape
-            and rows.ndim == 2
-            and rows.size
-            and all(k.dtype.kind in 'iu' for k in key)
-        ):
-            result = frame[rows.ravel(), cols.ravel()]
-            result = (
-                result.toarray() if hasattr(result, 'toarray') else np.asarray(result)
-            )
-            if not flatten:
-                result += np.zeros((), dtype=result.dtype)
-            return result.reshape(rows.shape)
+        if flatten or (rows.shape == cols.shape and rows.ndim == 2 and rows.size
+                       and all(k.dtype.kind in 'iu' for k in key)):
+            key, shape = (rows.ravel(), cols.ravel()), rows.shape
     result = frame[key]
-    return result.toarray() if hasattr(result, 'toarray') else np.asarray(result)
+    dense = result.toarray() if hasattr(result, 'toarray') else np.asarray(result)
+    if shape is None:
+        return dense
+    if not flatten:
+        dense += np.zeros((), dtype=dense.dtype)
+    return dense.reshape(shape)
 
 
 class _Foreground(ImageSeries):
@@ -240,10 +225,8 @@ class _Foreground(ImageSeries):
         super().__init__(source)
         self.path, self.offsets = path, offsets
 
-    def __getstate__(self) -> dict[str, Any]:
-        return {
-            k: v for k, v in self.__dict__.items() if k not in ('_arrays', 'executor')
-        }
+    def __reduce__(self) -> tuple:
+        return type(self), (self._adapter, self.path, self.offsets)
 
     @cached_property
     def executor(self) -> ThreadPoolExecutor:
@@ -253,22 +236,20 @@ class _Foreground(ImageSeries):
         pool = self.__dict__.pop('executor', None)
         if pool is not None:
             pool.shutdown()
-        for array in self.__dict__.pop('_arrays', ()):
-            array._mmap.close()
+        arrays = self.__dict__.pop('arrays', None)
+        if arrays is not None:
+            for array in arrays[:3]:
+                array._mmap.close()
 
-    @property
+    @cached_property
     def arrays(self) -> tuple[np.ndarray, ...]:
-        if not hasattr(self, '_arrays'):
-            self._arrays = tuple(
-                np.memmap(Path(self.path) / name, dtype=dtype, mode='r')
-                for name, dtype in (
-                    ('values', np.float64),
-                    ('columns', np.int32),
-                    ('pointers', np.int32),
-                )
-            )
-        values, columns, pointers = self._arrays
-        return values, columns, pointers.reshape(len(self), -1), self.offsets
+        directory = Path(self.path)
+        return (
+            np.memmap(directory / 'values', np.float64, mode='r'),
+            np.memmap(directory / 'columns', np.int32, mode='r'),
+            np.memmap(directory / 'pointers', np.int32, mode='r', shape=(len(self), self.shape[0] + 1)),
+            self.offsets,
+        )
 
     def get_peaks(
         self, patches: list, frames: np.ndarray, valid: np.ndarray, threshold: float
@@ -304,7 +285,7 @@ def _build_foreground(
     threshold: float,
     canceled: Callable[[], bool | None] | None,
 ) -> _Foreground | None:
-    group = view._datasets(view.frame_cache)
+    group = view._datasets()
     indices, data, frames = (group[k] for k in ('indices', 'data', 'frame_ids'))
     int_limit = np.iinfo(np.int32).max
     if (
@@ -407,7 +388,7 @@ def indexed_frames(experiment: HedmExperiment, series: _AdapterImageSeries, rows
                 # External/virtual datasets can change independently of the source inode.
                 local = all(not d.is_virtual and not d.external and
                             os.path.samefile(d.file.filename, adapter._fname)
-                            for d in view._datasets(adapter).values())
+                            for d in view._datasets().values())
                 compact = _build_foreground(view, path, cut, check_cancelled) if local else None
             except OSError:
                 compact = None
@@ -465,8 +446,7 @@ def foreground_cache(
     """Share temporary nearest-neighbor summaries for finite canonical FCH5 frames."""
     with ExitStack() as stack:
         result = series.copy()
-        directory = None
-        for ordinal, (name, omega) in enumerate(series.items()):
+        for name, omega in series.items():
             view = getattr(omega, '_adapter', None)
             if not (
                 enabled
@@ -483,9 +463,8 @@ def foreground_cache(
                     raise _FitCanceled
                 cached = _claim_index(omega, view.frame_cache, threshold, stack)
                 if cached is None:
-                    if directory is None:
-                        directory = Path(stack.enter_context(TemporaryDirectory(prefix='hexrd-fit-')))
-                    cached = _build_foreground(view, directory / str(ordinal), threshold, canceled)
+                    scratch = Path(stack.enter_context(TemporaryDirectory(prefix='hexrd-fit-')))
+                    cached = _build_foreground(view, scratch / 'pixels', threshold, canceled)
             except _FitCanceled:
                 yield None
                 return

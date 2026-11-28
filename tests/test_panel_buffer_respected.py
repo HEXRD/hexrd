@@ -132,13 +132,13 @@ def test_pull_spots_respects_panel_buffer() -> None:
     buffer = np.ones(panel.shape, dtype=bool)
     buffer[i + 2, j + 1] = False
 
-    def pull(threshold: float, check_only: bool = False) -> tuple[list[bool], dict]:
+    def pull(threshold: float, check_only: bool = False, ome_tol: float = 8) -> tuple[list[bool], dict]:
         return instr.pull_spots(
             plane_data,
             grain,
             {det_key: make_omega_imageseries(frames, omega_start, 4)},
             threshold=threshold,
-            ome_tol=8,
+            ome_tol=ome_tol,
             check_only=check_only,
             ome_period=np.radians([omega_start, omega_start + 360]),
         )
@@ -152,6 +152,10 @@ def test_pull_spots_respects_panel_buffer() -> None:
         if not check_only:
             assert {row[4] for row in output[det_key] if row[0] >= 0} == {SIGNAL_VALUE}
         assert not any(pull(2 * SIGNAL_VALUE, check_only)[0])
+
+    # A one-bin angular window still samples a volume at both endpoints.
+    flags, records = pull(10, ome_tol=2)
+    assert any(flags) and all(np.isfinite(row[6]).all() for row in records[det_key] if row[0] >= 0)
 
     # Zeroing a gap must not turn it into signal above a negative threshold.
     frames = np.full(frames.shape, -10, dtype=np.int16)

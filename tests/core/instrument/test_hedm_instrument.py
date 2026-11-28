@@ -79,7 +79,7 @@ def test_spot_statistics_match_regionprops(shape: tuple, dtype: str) -> None:
         structure = np.ones((3,) * len(shape), dtype=bool)
         labels, _ = ndimage.label((values > 800) & valid, structure)
         centers = np.array([p.centroid_weighted for p in regionprops(labels, values)])
-        center, mass, maximum = _spot_statistics(values, values, valid, 800, structure)
+        center, mass, maximum = _spot_statistics(values, values, valid, 800)
         nearest = np.argmin(np.sum((centers - np.array(shape) / 2) ** 2, axis=1))
         peak = values[labels == nearest + 1]
         assert center.tobytes() == centers[nearest].tobytes()

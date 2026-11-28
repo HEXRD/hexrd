@@ -15,7 +15,6 @@ from hexrd.core.transforms import xfcapi
 from hexrd.hedm.xrdutil import apply_correction_to_wavelength
 
 SpotResults = dict[str, list[list[Any]]]
-Transform = tuple[np.ndarray, np.ndarray, float, np.ndarray]
 
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
@@ -64,7 +63,10 @@ class _PanelData(NamedTuple):
     hkls: np.ndarray
     measured: np.ndarray
     reciprocal: np.ndarray
-    transform: Transform
+    detector_rotation: np.ndarray
+    detector_translation: np.ndarray
+    chi: float
+    stage_translation: np.ndarray
 
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
@@ -88,19 +90,10 @@ class GrainFitProblem:
                 continue
             measured = data.xyo
             if panel.distortion is not None:
-                measured = np.vstack(
-                    [panel.distortion.apply(measured[:, :2]).T, measured[:, 2]]
-                ).T
+                measured = np.vstack((panel.distortion.apply(measured[:, :2]).T, measured[:, 2])).T
             self._panels[name] = _PanelData(
-                data.hkls,
-                measured,
-                np.dot(self.bmat, data.hkls),
-                (
-                    panel.rmat,
-                    panel.tvec.copy(),
-                    self.instrument.chi,
-                    self.instrument.tvec.copy(),
-                ),
+                data.hkls, measured, np.dot(self.bmat, data.hkls), panel.rmat,
+                panel.tvec.copy(), self.instrument.chi, self.instrument.tvec.copy(),
             )
         if not self._panels:
             raise ValueError('At least one measured reflection is required')
@@ -126,29 +119,16 @@ class GrainFitProblem:
         )
         calculated = {}
         for name, data in self._panels.items():
-            rd, td, chi, ts = data.transform
             sample = np.dot(stretch, np.dot(rotation, data.reciprocal))
             crystal = mutil.unitVector(np.dot(rotation.T, sample))
             _, omega = matchOmegas(
-                data.measured,
-                data.hkls,
-                chi,
-                rotation,
-                self.bmat,
-                wavelength,
-                vInv=parameters[6:],
-                beamVec=instrument.beam_vector,
-                etaVec=instrument.eta_vector,
-                omePeriod=omega_period,
+                data.measured, data.hkls, data.chi, rotation, self.bmat, wavelength,
+                vInv=parameters[6:], beamVec=instrument.beam_vector,
+                etaVec=instrument.eta_vector, omePeriod=omega_period,
             )
             xy = xfcapi.gvec_to_xy(
-                crystal.T,
-                rd,
-                xfcapi.make_sample_rmat(chi, omega),
-                rotation,
-                td,
-                ts,
-                centroid,
+                crystal.T, data.detector_rotation, xfcapi.make_sample_rmat(data.chi, omega),
+                rotation, data.detector_translation, data.stage_translation, centroid,
                 beam_vec=instrument.beam_vector,
             )
             if np.any(np.isnan(xy)):
@@ -246,11 +226,11 @@ def matchOmegas(
             + families
             + 'you may need to deselect this hkl family.'
         )
-    first, second = (a[:, 2] for a in angles)
+    candidates = np.stack([a[:, 2] for a in angles])
     if omePeriod is not None:
         measured = rotations.mapAngle(measured, omePeriod)
-        first, second = rotations.mapAngle(first, omePeriod), rotations.mapAngle(second, omePeriod)
-    distances = rotations.angularDifference(measured, np.stack((first, second)))
+        candidates = rotations.mapAngle(candidates, omePeriod)
+    first, second = rotations.angularDifference(measured, candidates)
     # A stable two-way sort keeps solution zero on ties and sorts NaNs last.
-    choose_second = (distances[1] < distances[0]) | (np.isnan(distances[0]) & ~np.isnan(distances[1]))
-    return np.stack((~choose_second, choose_second)), np.where(choose_second, second, first)
+    choose_second = (second < first) | (np.isnan(first) & ~np.isnan(second))
+    return np.stack((~choose_second, choose_second)), np.where(choose_second, candidates[1], candidates[0])

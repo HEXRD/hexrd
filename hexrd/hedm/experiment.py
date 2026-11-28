@@ -7,10 +7,13 @@ with the settings for find-orientations and fit-grains.
 import enum
 import os
 import threading
-from typing import Any, Callable, Iterator, Literal, Optional
+from typing import Annotated, Any, Callable, Iterator, Literal, Optional
 
 import numpy as np
-from pydantic import Field, PositiveFloat, PositiveInt, NonNegativeFloat, TypeAdapter, field_validator
+from pydantic import (
+    BeforeValidator, Field, NonNegativeFloat, PositiveFloat, PositiveInt, TypeAdapter,
+    field_validator,
+)
 from pydantic.dataclasses import dataclass
 
 from hexrd.core.experiment import Beam, Experiment, ImageSeries, _pixel_chunks
@@ -364,20 +367,22 @@ class FindOrientations:
                    None if direct is None else DirectSearch.from_dict(direct))
 
 
-def _pair(value: float | list[float] | None) -> list[float] | None:
+def _pair(value: Any) -> Any:
     return [value, value] if isinstance(value, (int, float)) else value
 
 
-@dataclass(frozen=True, config={'arbitrary_types_allowed': True, 'allow_inf_nan': False})
+TolerancePasses = Annotated[list[PositiveFloat] | None, BeforeValidator(_pair)]
+
+
+@dataclass(frozen=True, config={'allow_inf_nan': False})
 class FitGrainsTolerance:
-    eta: list[PositiveFloat] | None
-    omega: list[PositiveFloat] | None
-    tth: list[PositiveFloat] | None
+    eta: TolerancePasses = None
+    omega: TolerancePasses = None
+    tth: TolerancePasses = None
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> 'FitGrainsTolerance':
-        return cls(_pair(d.get('eta')), _pair(d.get('omega')),
-                   _pair(d.get('tth')))
+        return cls(**d)
 
     def __post_init__(self) -> None:
         supplied = [v for v in (self.tth, self.eta, self.omega) if v is not None]
@@ -398,17 +403,17 @@ class ImageCache:
     max_size_mb: NonNegativeFloat = 1024.
 
 
-@dataclass(frozen=True, config={'arbitrary_types_allowed': True, 'allow_inf_nan': False})
+@dataclass(frozen=True, config={'allow_inf_nan': False})
 class FitGrains:
-    do_fit: bool
-    estimate: str | None
-    npdiv: PositiveInt
-    threshold: float | None
-    tolerance: FitGrainsTolerance
-    refit: tuple[NonNegativeFloat, NonNegativeFloat] | None
-    tth_max: bool | float
-    reset_exclusions: bool
-    exclusion_parameters: dict[str, float | None]
+    do_fit: bool = True
+    estimate: str | None = None
+    npdiv: PositiveInt = 2
+    threshold: float | None = None
+    tolerance: FitGrainsTolerance = Field(default_factory=FitGrainsTolerance)
+    refit: Annotated[tuple[NonNegativeFloat, NonNegativeFloat] | None, BeforeValidator(_pair)] = None
+    tth_max: bool | float = True
+    reset_exclusions: bool = True
+    exclusion_parameters: dict[str, float | None] = Field(default_factory=dict)
     image_cache: ImageCache = Field(default_factory=ImageCache)
 
     @field_validator('tth_max')
@@ -418,26 +423,22 @@ class FitGrains:
             raise ValueError('tth_max must be positive, true, or false')
         return value
 
-    @field_validator('refit', mode='before')
-    @classmethod
-    def normalize_refit(cls, value: Any) -> Any:
-        return _pair(value)
+    def require_threshold(self) -> float:
+        if self.threshold is None:
+            raise ValueError('fit_grains.threshold is required')
+        return self.threshold
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], path: Callable[[str], str]) -> 'FitGrains':
-        estimate = d.get('estimate')
+        options = dict(d)
+        estimate = options.get('estimate')
         if estimate is not None and not os.path.isabs(estimate):
-            estimate = path(estimate)
-        names = ('dmin', 'dmax', 'tthmin', 'tthmax', 'sfacmin', 'sfacmax',
-                 'pintmin', 'pintmax')
-        exclusions = {name: d.get(name) for name in names}
+            options['estimate'] = path(estimate)
+        names = ('dmin', 'dmax', 'tthmin', 'tthmax', 'sfacmin', 'sfacmax', 'pintmin', 'pintmax')
+        exclusions = {key: d.get(key) for key in names}
         exclusions['sfacmin'] = d.get('sfacmin', d.get('min_sfac_ratio'))
-        return cls(d.get('do_fit', True), estimate, d.get('npdiv', 2),
-                   d.get('threshold'),
-                   FitGrainsTolerance.from_dict(d.get('tolerance', {})),
-                   d.get('refit'), d.get('tth_max', True),
-                   d.get('reset_exclusions', True), exclusions,
-                   ImageCache(**(d.get('image_cache') or {})))
+        options.update(exclusion_parameters=exclusions, image_cache=d.get('image_cache') or {})
+        return cls(**options)
 
 
 class HedmExperiment(Experiment):

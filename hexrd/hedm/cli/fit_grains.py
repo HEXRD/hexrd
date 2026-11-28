@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import argparse
 import cProfile
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 import logging
 import os
 from pathlib import Path
 import pstats
-from typing import Any, TYPE_CHECKING
+from typing import Any, Iterator, TYPE_CHECKING
 
 import numpy as np
 
@@ -37,13 +37,7 @@ example = "hexrd fit-grains configuration.yml"
 def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
     p = sub_parsers.add_parser('fit-grains', description=descr, help=descr)
     p.add_argument('yml', type=str, help='YAML configuration file')
-    p.add_argument(
-        '-g',
-        '--grains',
-        type=str,
-        default=None,
-        help="comma-separated list of IDs to refine, defaults to all",
-    )
+    p.add_argument('-g', '--grains', help='comma-separated list of IDs to refine, defaults to all')
     for short, name, help_text in (
         ('q', 'quiet', "don't report progress in terminal"),
         ('c', 'clean', 'overwrites existing analysis, uses initial orientations'),
@@ -60,21 +54,33 @@ def _initial_grains(
     estimate = experiment.fit_grains.estimate
     if estimate is not None and not clean:
         return np.loadtxt(estimate, ndmin=2), orientations
-    if orientations is None:
-        path = Path(experiment.accepted_orientations_file)
-        if path.exists():
-            orientations = np.loadtxt(path, ndmin=2).T
-        else:
-            from hexrd.hedm.find_orientations import find_orientations, write_results
-
-            result = find_orientations(experiment)
-            write_results(result, experiment)
-            orientations = result.grain_orientations
-    from hexrd.hedm.grain_data import GrainData, grains_from_orientations
+    from hexrd.hedm.find_orientations import _write_grains_out, find_orientations, write_results
 
     path = Path(experiment.analysis_dir) / 'grains.out'
-    GrainData.from_array(grains_from_orientations(orientations)).write_grains_out(path)
+    accepted = Path(experiment.accepted_orientations_file)
+    if orientations is None and not accepted.exists():
+        result = find_orientations(experiment)
+        write_results(result, experiment)
+        orientations = result.grain_orientations
+    else:
+        if orientations is None:
+            orientations = np.loadtxt(accepted, ndmin=2).T
+        _write_grains_out(str(path), orientations)
     return np.loadtxt(path, ndmin=2).reshape(-1, 21), orientations
+
+
+@contextmanager
+def _log_to(
+    logger: logging.Logger, handler: logging.Handler, level: int, fmt: str, datefmt: str,
+) -> Iterator[None]:
+    handler.setLevel(level)
+    handler.setFormatter(logging.Formatter(fmt, datefmt))
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
 
 
 def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) -> None:
@@ -86,19 +92,17 @@ def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) ->
         for i in range(len(base.studies))
     ]
     logger = logging.getLogger('hexrd')
-    previous_level = logger.level
     level = (
         logging.ERROR if args.quiet else (logging.DEBUG if args.debug else logging.INFO)
     )
-    logger.setLevel(level)
-    console = logging.StreamHandler()
-    console.setLevel(logging.CRITICAL if args.quiet else level)
-    console.setFormatter(
-        logging.Formatter('%(asctime)s - %(message)s', '%y-%m-%d %H:%M:%S')
-    )
-    logger.addHandler(console)
     orientations = None
-    try:
+    with ExitStack() as stack:
+        stack.callback(logger.setLevel, logger.level)
+        logger.setLevel(level)
+        stack.enter_context(_log_to(
+            logger, logging.StreamHandler(), logging.CRITICAL if args.quiet else level,
+            '%(asctime)s - %(message)s', '%y-%m-%d %H:%M:%S',
+        ))
         for experiment in experiments:
             directory = Path(experiment.analysis_dir)
             if (directory / 'grains.out').exists() and not (args.force or args.clean):
@@ -107,20 +111,11 @@ def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) ->
                     'specify --force or --clean to overwrite it'
                 )
             directory.mkdir(parents=True, exist_ok=True)
-            for name in experiment.instrument.detectors:
-                (directory / name).mkdir(exist_ok=True)
             logfile = logging.FileHandler(directory / 'fit-grains.log', mode='w')
-            logfile.setLevel(level)
-            logfile.setFormatter(
-                logging.Formatter(
-                    '%(asctime)s - %(name)s - %(message)s', '%m-%d %H:%M:%S'
-                )
-            )
-            logger.addHandler(logfile)
-            try:
+            with _log_to(logger, logfile, level, '%(asctime)s - %(name)s - %(message)s',
+                         '%m-%d %H:%M:%S'):
                 logger.info('*** begin analysis "%s" ***', experiment.analysis_name)
-                profiler = cProfile.Profile() if args.profile else None
-                with profiler if profiler is not None else nullcontext():
+                with cProfile.Profile() if args.profile else nullcontext() as profiler:
                     table, orientations = _initial_grains(
                         experiment, args.clean, orientations
                     )
@@ -129,11 +124,7 @@ def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) ->
                         'using %d HKLs',
                         np.count_nonzero(~material._material.planeData.exclusions),
                     )
-                    ids = (
-                        None
-                        if args.grains is None
-                        else [int(i) for i in args.grains.split(',')]
-                    )
+                    ids = None if args.grains is None else list(map(int, args.grains.split(',')))
                     fits = fit_grains(
                         experiment,
                         table,
@@ -141,18 +132,10 @@ def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) ->
                         show_progress=not args.quiet,
                         ids_to_refine=ids,
                     )
-                    if fits is not None:
-                        assert isinstance(fits, list)
-                        write_results(fits, experiment)
+                    assert isinstance(fits, list)
+                    write_results(fits, experiment)
                 if profiler is not None:
                     pstats.Stats(profiler, stream=logfile.stream).sort_stats(
                         'cumulative'
                     ).print_stats(50)
                 logger.info('*** end analysis "%s" ***', experiment.analysis_name)
-            finally:
-                logger.removeHandler(logfile)
-                logfile.close()
-    finally:
-        logger.removeHandler(console)
-        console.close()
-        logger.setLevel(previous_level)

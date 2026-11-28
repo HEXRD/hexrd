@@ -63,13 +63,8 @@ class GrainData:
         if a.shape[1] != 21:
             raise ValueError('A grain output table must have 21 columns')
         columns = np.hsplit(a, np.cumsum(_COLUMN_WIDTHS)[:-1])
-        columns[0] = columns[0].astype(int)
-        return cls(
-            *(
-                c.reshape(-1) if width == 1 else c
-                for c, width in zip(columns, _COLUMN_WIDTHS)
-            )
-        )
+        ids, completeness, chisq, *tensors = columns
+        return cls(ids.ravel().astype(int), completeness.ravel(), chisq.ravel(), *tensors)
 
     def write_grains_out(self, fname: str | Path) -> None:
         with closing(GrainDataWriter(filename=fname)) as writer:
@@ -121,9 +116,10 @@ def write_results(
         (directory / name).mkdir(exist_ok=True)
     table = np.zeros((len(fit_results), 21))
     with closing(GrainDataWriter(directory / grains_filename)) as writer:
-        with closing(GrainDataWriter(array=table)) as array_writer:
-            for result in fit_results:
-                writer.dump_row(array_writer.dump_grain(*result))
+        for i, result in enumerate(fit_results):
+            row = writer.grain_row(*result)
+            writer.dump_row(row)
+            table[i] = row
     GrainData.from_array(table).save(directory / grains_npz)
 
 
