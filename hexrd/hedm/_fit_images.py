@@ -3,11 +3,11 @@
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
-import ctypes
-from functools import cached_property, lru_cache
+from functools import cached_property
 from shutil import disk_usage
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import BadZipFile
 import operator
 import os
 from threading import Lock
@@ -19,6 +19,7 @@ from scipy.sparse import csr_array
 from hexrd.core.imageseries.baseclass import ImageSeries
 from hexrd.core.imageseries.imageseriesabc import RegionType
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
+from hexrd.core.imageseries.load._fch5 import _column_reader, compact_frame
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm.experiment import HedmExperiment, _AdapterImageSeries
 
@@ -232,98 +233,6 @@ def sample_pixels(frame: csr_array, key: tuple, *, flatten: bool = False) -> np.
     return result.toarray() if hasattr(result, 'toarray') else np.asarray(result)
 
 
-@lru_cache(maxsize=1)
-def _blosc() -> Any:
-    """Use the installed HDF5 codec outside HDF5's global interpreter lock."""
-    import hdf5plugin
-
-    for path in Path(hdf5plugin.PLUGINS_PATH).glob('*blosc.*'):
-        try:
-            library = ctypes.CDLL(str(path))
-            library.blosc_cbuffer_validate.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_size_t,
-                ctypes.POINTER(ctypes.c_size_t),
-            ]
-            library.blosc_getitem.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_void_p,
-            ]
-            return library
-        except (OSError, AttributeError):
-            pass
-    return None
-
-
-def _column_reader(dataset: Any) -> Callable[[int, int, int], np.ndarray]:
-    """Read independent compressed chunks concurrently when HDF5 exposes file offsets."""
-
-    def ordinary(first: int, last: int, column: int) -> np.ndarray:
-        return dataset[first:last, column]
-
-    codec, filters = _blosc(), dataset.id.get_create_plist()
-    if (
-        codec is None
-        or not dataset.chunks
-        or dataset.chunks[1] != 1
-        or filters.get_nfilters() != 1
-        or filters.get_filter(0)[0] != 32001
-    ):
-        return ordinary
-    size, dtype = dataset.chunks[0], dataset.dtype
-    nbytes = size * dtype.itemsize
-    if nbytes > 8 * 1024**2:
-        return ordinary
-    chunks: dict[tuple[int, int], tuple[int, int]] = {}
-    if (
-        hasattr(os, 'pread')
-        and dataset.file.driver == 'sec2'
-        and hasattr(dataset.id, 'chunk_iter')
-        and not dataset.file.userblock_size
-    ):
-        fd = dataset.file.id.get_vfd_handle()
-
-        def record(chunk: Any) -> None:
-            if not chunk.filter_mask:
-                chunks[chunk.chunk_offset] = chunk.byte_offset, chunk.size
-
-        dataset.id.chunk_iter(record)
-
-    def read(first: int, last: int, column: int) -> np.ndarray:
-        output = np.empty(last - first, dtype=dtype)
-        for start in range(first // size * size, last, size):
-            key = (start, column)
-            if key in chunks:
-                offset, length = chunks[key]
-                blob = os.pread(fd, length, offset)
-            else:
-                try:
-                    mask, blob = dataset.id.read_direct_chunk(key)
-                except (RuntimeError, OSError, MemoryError):
-                    return ordinary(first, last, column)
-                if mask:
-                    return ordinary(first, last, column)
-            decoded = ctypes.c_size_t()
-            if (
-                codec.blosc_cbuffer_validate(blob, len(blob), ctypes.byref(decoded))
-                or decoded.value != nbytes
-                or blob[3] != dtype.itemsize
-            ):
-                return ordinary(first, last, column)
-            lo, hi = max(first, start), min(last, start + size)
-            destination = output[lo - first : hi - first]
-            if (
-                codec.blosc_getitem(blob, lo - start, hi - lo, destination.ctypes.data)
-                != destination.nbytes
-            ):
-                raise OSError('Unable to decode FCH5 chunk')
-        return output
-
-    return read
-
-
 class _Foreground(ImageSeries):
     """Temporary shared, canonical CSR data for nearest-neighbor spot summaries."""
 
@@ -366,14 +275,12 @@ class _Foreground(ImageSeries):
     ) -> np.ndarray:
         from hexrd.hedm._fit_kernels import batch_spots
 
-        rows = [np.clip(p[-1][0], 0, self.shape[0] - 1) for p in patches]
-        cols = [np.clip(p[-1][1], 0, self.shape[1] - 1) for p in patches]
+        rows, cols = zip(*(p[-1] for p in patches))
         starts = np.r_[0, np.cumsum([r.size for r in rows])]
         args = (
-            *self.arrays,
-            frames,
-            np.concatenate([r.ravel() for r in rows]),
-            np.concatenate([c.ravel() for c in cols]),
+            *self.arrays, frames,
+            np.concatenate([r.ravel() for r in rows]).clip(0, self.shape[0] - 1),
+            np.concatenate([c.ravel() for c in cols]).clip(0, self.shape[1] - 1),
             np.asarray([r.shape for r in rows]),
             starts,
             valid,
@@ -392,14 +299,11 @@ class _FitCanceled(Exception):
 
 
 def _build_foreground(
-    omega: OmegaImageSeries,
     view: _FitImageSeries,
     directory: Path,
     threshold: float,
-    canceled: Callable[[], bool] | None,
+    canceled: Callable[[], bool | None] | None,
 ) -> _Foreground | None:
-    from hexrd.hedm._fit_kernels import compact_frame
-
     group = view._datasets(view.frame_cache)
     indices, data, frames = (group[k] for k in ('indices', 'data', 'frame_ids'))
     int_limit = np.iinfo(np.int32).max
@@ -465,7 +369,90 @@ def _build_foreground(
                 offsets.append(offsets[-1] + len(frame[0]))
     if not offsets[-1]:
         return None
-    return _Foreground(omega, str(directory), np.asarray(offsets))
+    return _Foreground(view, str(directory), np.asarray(offsets))
+
+
+def _exchange(adapter: FrameCacheImageSeriesAdapter, threshold: float) -> tuple[Path, str]:
+    """One pending index per source file. Only unchanged sources may reuse it."""
+    from appdirs import user_cache_dir
+    from hashlib import sha256
+
+    path = Path(adapter._fname).resolve()
+    stat = path.stat()
+    slot = Path(user_cache_dir('hexrd')) / 'fit-grains' / sha256(os.fsencode(path)).hexdigest()
+    return slot, repr((1, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
+                       stat.st_ctime_ns, threshold))
+
+
+def indexed_frames(experiment: HedmExperiment, series: _AdapterImageSeries, rows: np.ndarray,
+                   threshold: float, chunk_size: int) -> Iterator[tuple[np.ndarray, ...]]:
+    """Yield map pixels and publish a single-use index for the following fit."""
+    from hexrd.hedm._progress import check_cancelled
+
+    settings = experiment.fit_grains
+    adapter = getattr(series._series, '_adapter', None)
+    cut = settings.threshold
+    if (isinstance(adapter, FrameCacheImageSeriesAdapter) and adapter._style == 'fch5'
+            and isinstance(adapter._fname, (str, os.PathLike)) and series.dtype == np.float64
+            and cut is not None and 0 <= cut < threshold and settings.do_fit
+            and settings.image_cache.mode == 'lazy' and settings.image_cache.max_size_mb):
+        view = _FitImageSeries(series._series, settings.image_cache.max_size_mb)
+        with ExitStack() as stack:
+            stack.callback(view.close)
+            try:
+                slot, token = _exchange(adapter, cut)
+                slot.parent.mkdir(parents=True, exist_ok=True)
+                work = Path(stack.enter_context(TemporaryDirectory(dir=slot.parent)))
+                path = work / 'pixels'
+                # External/virtual datasets can change independently of the source inode.
+                local = all(not d.is_virtual and not d.external and
+                            os.path.samefile(d.file.filename, adapter._fname)
+                            for d in view._datasets(adapter).values())
+                compact = _build_foreground(view, path, cut, check_cancelled) if local else None
+            except OSError:
+                compact = None
+            if compact is not None:
+                stack.callback(compact.close)
+                values, columns, pointers, offsets = compact.arrays
+                for i, (lo, hi) in enumerate(zip(offsets, offsets[1:])):
+                    check_cancelled()
+                    keep = np.flatnonzero(values[lo:hi] >= threshold)
+                    row = np.searchsorted(pointers[i, 1:], keep, side='right')
+                    yield (row * view.shape[1] + columns[lo:hi][keep], values[lo:hi][keep],
+                           np.array([0, len(keep)]), rows[i:i+1])
+                compact.close()
+                try:
+                    if _exchange(adapter, cut)[1] == token:
+                        np.savez(path / 'index.npz', token=token, offsets=offsets)
+                        if slot.exists():
+                            slot.rename(work / 'previous')
+                        path.rename(slot)
+                except OSError:
+                    pass  # Publishing this optional handoff never changes the maps.
+                return
+    yield from series.pixel_chunks(rows, max_pixels=chunk_size, threshold=threshold)
+
+
+def _claim_index(omega: OmegaImageSeries, adapter: FrameCacheImageSeriesAdapter,
+                 threshold: float, stack: ExitStack) -> _Foreground | None:
+    if not isinstance(adapter._fname, (str, os.PathLike)):
+        return None
+    try:
+        slot, token = _exchange(adapter, threshold)
+        if slot.is_dir():
+            path = Path(stack.enter_context(TemporaryDirectory(dir=slot.parent))) / 'pixels'
+            slot.rename(path)  # Each fit owns its snapshot until all workers finish.
+            with np.load(path / 'index.npz') as stored:
+                offsets = stored['offsets']
+                if (str(stored['token']) == token and offsets.dtype == np.int64 and offsets.shape == (len(omega) + 1,)
+                        and offsets[0] == 0 and np.all(offsets[1:] >= offsets[:-1])
+                        and (path / 'values').stat().st_size == 8 * int(offsets[-1])
+                        and (path / 'columns').stat().st_size == 4 * int(offsets[-1])
+                        and (path / 'pointers').stat().st_size == 4 * len(omega) * (omega.shape[0] + 1)):
+                    return _Foreground(omega, str(path), offsets)
+    except (OSError, ValueError, KeyError, BadZipFile):
+        pass
+    return None
 
 
 @contextmanager
@@ -494,13 +481,11 @@ def foreground_cache(
             try:
                 if canceled and canceled():
                     raise _FitCanceled
-                if directory is None:
-                    directory = Path(
-                        stack.enter_context(TemporaryDirectory(prefix='hexrd-fit-'))
-                    )
-                cached = _build_foreground(
-                    omega, view, directory / str(ordinal), threshold, canceled
-                )
+                cached = _claim_index(omega, view.frame_cache, threshold, stack)
+                if cached is None:
+                    if directory is None:
+                        directory = Path(stack.enter_context(TemporaryDirectory(prefix='hexrd-fit-')))
+                    cached = _build_foreground(view, directory / str(ordinal), threshold, canceled)
             except _FitCanceled:
                 yield None
                 return

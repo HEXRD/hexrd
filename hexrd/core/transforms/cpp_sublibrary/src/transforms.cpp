@@ -1057,6 +1057,7 @@ struct VectorScorer {
   const double *reciprocal, *lengths, *visibility;
   const Index *rings, *opposites, *mates;
   const int8_t *lookup;
+  const uint8_t *paired;
   Index neta, nome, nhkl, nvalidEta, nvalidOme;
   double etaScale, omeScale, offset, wavelength;
   const OscillationGeometry *geometry;
@@ -1180,7 +1181,30 @@ struct VectorScorer {
       auto omega0 = atan2(p, u), omega1 = atan2(v, w);
       for (int solution = 0; solution < 2; ++solution) {
         B e = solution ? eta1 : eta0, o = solution ? omega1 : omega0;
-        if (halfPeriod && mates[h] >= 0) {
+        if (paired && mates[h] >= 0) {
+          // An opposite has reflected eta and omega shifted by half a turn.
+          // Both bins are determined by one lookup away from angular edges.
+          auto es = (e+B(pi))*B(etaScale), os = (o-B(offset))*B(omeScale);
+          os = offset == 0. ? select(os < B(0.), os+B(double(nome)), os) :
+               os-floor(os/B(double(nome)))*B(double(nome));
+          auto ed = abs(es-floor(es+B(.5))), od = abs(os-floor(os+B(.5)));
+          auto inside = present & (ed > B(2e-7*etaScale)) & (od > B(2e-7*omeScale));
+          auto ei = _mm256_cvttpd_epi32(select(inside, es, B(0.)).value);
+          auto oi = _mm256_cvttpd_epi32(select(inside, os, B(0.)).value);
+          auto row = _mm_add_epi32(oi, _mm_set1_epi32(rings[h]*nome));
+          auto index = _mm_add_epi32(_mm_mullo_epi32(row, _mm_set1_epi32(neta)), ei);
+          auto code = _mm_and_si128(_mm_i32gather_epi32(reinterpret_cast<const int *>(paired), index, 1),
+                                    _mm_set1_epi32(255));
+          auto usable = _mm_and_si128(mask128(inside), _mm_cmpgt_epi32(_mm_set1_epi32(32), code));
+          code = _mm_and_si128(code, usable);
+          hits = _mm_add_epi32(hits, _mm_and_si128(code, _mm_set1_epi32(3)));
+          total = _mm_add_epi32(total, _mm_srli_epi32(code, 2));
+          auto boundary = present & ~B(_mm256_castsi256_pd(_mm256_cvtepi32_epi64(usable)));
+          if (any(boundary)) {
+            exact(boundary, h, solution, B(0.));
+            exact(boundary, h, solution, boundary);
+          }
+        } else if (halfPeriod && mates[h] >= 0) {
           // Only one opposite reflection lies inside both periods.
           active = active & ~(present & (abs(o) <= B(2e-7)));
           auto negative = o < B(0.);
@@ -1208,7 +1232,7 @@ static py::array_t<double> scoreOrientations(
     CArray<double> bmat, double wavelength, CArray<double> beam,
     CArray<double> etaEdges, CArray<double> omeEdges, CArray<double> validEta,
     CArray<double> validOme, double offset, StridedArray<double> maps, CArray<Index> rings,
-    Index de, Index dome, double threshold, py::object statusObject, py::object binsObject) {
+    Index de, Index dome, double threshold, py::object statusObject, py::object binsObject, py::object pairObject) {
   bool quaternions = rmats.ndim() == 2;
   if (quaternions) checkShape(rmats, {4, -1});
   else { checkShape(rmats, {-1, 3, 3}); rmats = CArray<double>::ensure(rmats); }
@@ -1306,6 +1330,13 @@ static py::array_t<double> scoreOrientations(
     cells = bins.mutable_data();
     std::fill(cells, cells+bins.size(), -1);
   }
+  CArray<uint8_t> pairs;
+  if (!pairObject.is_none()) {
+    pairs = CArray<uint8_t>::ensure(pairObject);
+    if (!pairs || !pairedBins || !packed || maps.size() >= INT32_MAX-3)
+      throw py::value_error("invalid paired reflection map");
+    checkShape(pairs, {maps.size()+3});
+  }
   py::gil_scoped_release release;
   auto statusAt = [&](Index ring, Index o, Index e) {
     if (!packed) return int(lookup[(ring*nome+o)*neta+e]);
@@ -1343,7 +1374,7 @@ static py::array_t<double> scoreOrientations(
 #ifdef HEXRD_AVX2
   VectorScorer vectorScorer{etaEdges.data(), omeEdges.data(), validEta.data(), validOme.data(),
       etaValid.data(), omeValid.data(), reciprocal.data(), lengths.data(), visibility.data(),
-      rings.data(), opposites.data(), mates.data(), lookup, neta, nome, nhkl, nvalidEta, nvalidOme,
+      rings.data(), opposites.data(), mates.data(), lookup, pairObject.is_none() ? nullptr : pairs.data(), neta, nome, nhkl, nvalidEta, nvalidOme,
       etaScale, omeScale, offset, wavelength, &geometry};
   Index vectorEnd = 0; unsigned vectorReady = 0;
 #endif
@@ -1444,12 +1475,50 @@ static py::array_t<double> scoreOrientations(
   return scores;
 }
 
-static double quatDistance(CArray<double> q1, CArray<double> q2, CArray<double> sym) {
-  checkShape(q1, {4}); checkShape(q2, {4}); checkShape(sym, {-1, 4});
-  const double *a = q1.data(), *b = q2.data(); double maximum = 0;
-  py::gil_scoped_release release;
-  for (Index i = 0; i < sym.shape(0); ++i) {
-    const double *s = sym.data()+4*i;
+static py::array measuredXY(CArray<double> angles, CArray<double> rd,
+                            CArray<double> rc, double chi, CArray<double> td,
+                            CArray<double> ts, CArray<double> tc,
+                            CArray<double> beam) {
+  checkShape(angles, {-1, 3});
+  checkShape(rd, {3, 3});
+  checkShape(rc, {3, 3});
+  checkShape(td, {3});
+  checkShape(ts, {3});
+  checkShape(tc, {3});
+  checkShape(beam, {3});
+  py::array_t<double> output({angles.shape(0), Index(2)});
+  CArray<double> vector({Index(1), Index(3)}), sample({Index(3), Index(3)});
+  Eigen::MatrixXd ang(1, 3);
+  Eigen::Matrix3d crystal;
+  Eigen::Vector3d incident(beam.data()[0], beam.data()[1], beam.data()[2]),
+      eta(1., 0., 0.);
+  for (int j = 0; j < 3; ++j)
+    for (int k = 0; k < 3; ++k)
+      crystal(j, k) = rc.data()[3 * j + k];
+  Eigen::VectorXd omega(1);
+  for (Index i = 0; i < angles.shape(0); ++i) {
+    for (int j = 0; j < 3; ++j)
+      ang(0, j) = angles.data()[3 * i + j];
+    // Evaluate one angle at a time: the reference uses the scalar trig tail
+    // here, followed by the single-matrix projection's multiplication order.
+    auto gvec = anglesToGVec(ang, incident, eta, chi, crystal);
+    omega.setConstant(angles.data()[3 * i + 2]);
+    auto rotations = makeOscillRotMat(chi, omega);
+    for (int j = 0; j < 3; ++j) {
+      vector.mutable_data()[j] = gvec(0, j);
+      for (int k = 0; k < 3; ++k)
+        sample.mutable_data()[3 * j + k] = rotations(j, k);
+    }
+    auto result = projectGvecs<true>(vector, rd, sample, rc, td, ts, tc, beam);
+    std::copy(result.data(), result.data() + 2, output.mutable_data() + 2 * i);
+  }
+  return output;
+}
+
+static double quatDistance(const double *a, const double *b, const double *sym, Index count) {
+  double maximum = 0.;
+  for (Index i = 0; i < count; ++i) {
+    const double *s = sym+4*i;
     double r[4] = {b[0]*s[0]-b[1]*s[1]-b[2]*s[2]-b[3]*s[3],
                    b[1]*s[0]+b[0]*s[1]-b[3]*s[2]+b[2]*s[3],
                    b[2]*s[0]+b[3]*s[1]+b[0]*s[2]-b[1]*s[3],
@@ -1466,6 +1535,7 @@ PYBIND11_MODULE(transforms, m) {
   m.def("_reduceFiber", &reduceFiber);
   m.doc() = "HEXRD transforms plugin";
   m.def("oscillAnglesOfHKLs", &oscillAnglesOfHKLs);
+  m.def("_measuredXY", &measuredXY);
   m.def("projectGvecs", &projectGvecs<true>, py::arg("vectors"), py::arg("rmat_d"),
         py::arg("rmat_s"), py::arg("rmat_c"), py::arg("tvec_d"), py::arg("tvec_s"),
         py::arg("tvec_c"), py::arg("beam") = py::none());
@@ -1475,7 +1545,22 @@ PYBIND11_MODULE(transforms, m) {
   m.def("detectorXYToGvec", &detectorXYToGvec);
   m.def("makeEtaFrameRotMat", &makeEtaFrameRotMat);
   m.def("rotate_vecs_about_axis", &rotateVectors);
-  m.def("quat_distance", &quatDistance);
+  m.def("quat_distance", [](CArray<double> a, CArray<double> b, CArray<double> sym) {
+    checkShape(a, {4}); checkShape(b, {4}); checkShape(sym, {-1, 4});
+    py::gil_scoped_release release;
+    return quatDistance(a.data(), b.data(), sym.data(), sym.shape(0));
+  });
+  m.def("_quatDistances", [](CArray<double> quats, CArray<double> sym) {
+    checkShape(quats, {-1, 4}); checkShape(sym, {-1, 4});
+    const Index n = quats.shape(0);
+    py::array_t<double> result(n * (n - 1) / 2);
+    auto out = result.mutable_data();
+    py::gil_scoped_release release;
+    for (Index i = 0; i < n; ++i)
+      for (Index j = i + 1; j < n; ++j)
+        *out++ = quatDistance(quats.data()+4*i, quats.data()+4*j, sym.data(), sym.shape(0));
+    return result;
+  });
   m.def("quaternionRotations", &quaternionRotations);
   m.def("_npzIndex", &npzIndex);
   m.def("_csrPixelIds", &csrPixelIds, py::arg("offsets"), py::arg("columns"),
@@ -1493,7 +1578,7 @@ PYBIND11_MODULE(transforms, m) {
         py::arg("valid_eta"), py::arg("valid_omega"), py::arg("omega_offset"),
         py::arg("ring_maps"), py::arg("ring_for_hkl"), py::arg("dpix_eta"),
         py::arg("dpix_omega"), py::arg("threshold"), py::arg("hit_status") = py::none(),
-        py::arg("bin_indices") = py::none());
+        py::arg("bin_indices") = py::none(), py::arg("paired_counts") = py::none());
 
   m.def("make_binary_rot_mat", &makeBinaryRotMat,
         "Function that computes a rotation matrix from a binary vector");

@@ -31,7 +31,7 @@ Created on Fri Dec  9 13:05:27 2016
 @author: bernier2
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
 import copy
 import logging
@@ -64,9 +64,6 @@ from hexrd.core.fitting.utils import fit_ring
 from hexrd.core.gridutil import make_tolerance_grid
 from hexrd.core import matrixutil as mutil
 from hexrd.core.transforms.xfcapi import (
-    angles_to_gvec,
-    gvec_to_xy,
-    make_sample_rmat,
     make_rmat_of_expmap,
     unit_vector,
 )
@@ -1131,46 +1128,12 @@ class HEDMInstrument(object):
         tth_tol: Optional[float] = None,
         eta_tol: float = 0.25,
     ) -> tuple[dict[str, NDArray[np.float64]], NDArray[np.float64]]:
-        """
-        Extract eta-omega maps from an imageseries.
+        """Histogram detector frames into per-panel (ring, omega, eta) maps.
 
-        Quick and dirty way to histogram angular patch data for make
-        pole figures suitable for fiber generation
-
-        Pixels excluded by the panel buffer are not histogrammed. Eta bins
-        with no unbuffered pixels are returned as NaN.
-
-        Parameters
-        ----------
-
-        plane_data : hexrd.crystallography.PlaneData object
-        imgser_dict : dict[str, OmegaImageSeries] object
-            Dictionary of imageseries, one for each panel.
-        active_hkls : list[int], optional
-            List of active HKL IDs to extract. If None (default), all non-excluded
-            reflections in plane_data are used.
-        threshold : float, optional
-            Intensity threshold for pixel inclusion. If None (default), no
-            thresholding is applied.
-        tth_tol : float, optional
-            Tolerance for merging reflections in degrees. If None (default),
-            falls back to `plane_data.tThWidth`.
-        eta_tol : float, optional
-            Eta bin width in degrees. If None (default), 0.25 degrees is used.
-
-        Returns
-        -------
-
-        ring_maps_panel : dict[str, NDArray[np.float64]]
-            Dictionary of eta-omega maps for each detector panel. Each map has
-            shape (n_rings, n_omegas, n_eta_bins).
-        eta_edges : NDArray[np.float64]
-            The edges of the eta bins used in the histograms.
-
-        TODO: streamline projection code
-        TODO: normalization
-        !!!: images must be non-negative!
-        !!!: plane_data is NOT a copy!
+        Select master HKL IDs with active_hkls (default all active families).
+        A supplied two-theta tolerance in degrees sets plane_data.tThWidth.
+        Eta bins are eta_tol degrees wide. Buffered pixels are excluded and
+        bins outside coverage are NaN. Return the maps and eta edges in radians.
         """
         if plane_data.tThWidth is None and tth_tol is None:
             raise RuntimeError(
@@ -1178,16 +1141,6 @@ class HEDMInstrument(object):
             )
         if tth_tol is not None:
             plane_data.tThWidth = np.radians(tth_tol)
-        else:
-            assert plane_data.tThWidth is not None
-            tth_tol = np.degrees(plane_data.tThWidth)
-
-        # make rings clipped to panel
-        # !!! eta_idx has the same length as plane_data.exclusions
-        #     each entry are the integer indices into the bins
-        # !!! eta_edges is the list of eta bin EDGES; same for all
-        #     detectors, so calculate it once
-        # !!! grab first panel
         panel = next(iter(self.detectors.values()))
         _, _, tth_ranges, _, eta_edges = panel.make_powder_rings(
             plane_data,
@@ -1200,14 +1153,7 @@ class HEDMInstrument(object):
             if not hasattr(active_hkls, '__len__'):
                 raise TypeError("active_hkls must be an iterable with __len__")
 
-            # these are all active reflection unique hklIDs
-            # np.asarray: getHKLID may return a list, and `list == int` below is
-            # a scalar bool -> np.where(scalar) raises "0d array nonzero".
-            active_hklIDs = np.asarray(
-                plane_data.getHKLID(plane_data.hkls, master=True)
-            )
-
-            # find indices
+            active_hklIDs = np.asarray(plane_data.getHKLID(plane_data.hkls, master=True))
             idx = np.zeros_like(active_hkls, dtype=int)
             for i, input_hklID in enumerate(active_hkls):
                 matches = np.where(active_hklIDs == input_hklID)[0]
@@ -1216,79 +1162,31 @@ class HEDMInstrument(object):
                 idx[i] = matches[0]
             tth_ranges = tth_ranges[idx]
 
-        delta_eta = eta_edges[1] - eta_edges[0]
-        ncols_eta = len(eta_edges) - 1
-
-        ring_maps_panel: dict[str, NDArray[np.float64]] = {
-            k: np.empty((0, 0)) for k in self.detectors
-        }
-        for det_key in self.detectors:
-            logger.info(f"working on detector '{det_key}'...")
-
-            # grab panel
-            panel = self.detectors[det_key]
-
-            # pixel angular coords for the detector panel
+        ring_maps_panel: dict[str, NDArray[np.float64]] = {}
+        for det_key, panel in self.detectors.items():
+            logger.info("working on detector '%s'...", det_key)
             ptth, peta = panel.pixel_angles()
-
-            # pixels excluded by the panel buffer do not contribute
             panel_buffer = panel_buffer_as_2d_array(panel)
-
-            # grab imageseries for this detector
             ims = _parse_imgser_dict(
                 imgser_dict, det_key, roi=panel.roi, group=panel.group
             )
             assert isinstance(ims, OmegaImageSeries)
 
-            # grab omegas from imageseries and squawk if missing
-            try:
-                omegas = ims.metadata['omega']
-            except KeyError:
+            if 'omega' not in ims.metadata:
                 raise RuntimeError(f"imageseries for '{det_key}' has no omega info")
-
-            # initialize maps and assign by row (omega/frame)
-            nrows_ome = len(omegas)
-
-            # init map with NaNs
-            shape = (len(tth_ranges), nrows_ome, ncols_eta)
+            shape = (len(tth_ranges), len(ims.metadata['omega']), len(eta_edges) - 1)
             ring_maps = np.full(shape, np.nan)
-
-            # Generate ring parameters once, and re-use them for each image
-            ring_params = []
-            for tthr in tth_ranges:
-                kwargs = {
-                    'tthr': tthr,
-                    'ptth': ptth,
-                    'peta': peta,
-                    'eta_edges': eta_edges,
-                    'delta_eta': delta_eta,
-                    'panel_buffer': panel_buffer,
-                }
-                ring_params.append(_generate_ring_params(**kwargs))
-
-            # Divide up the images among processes
+            ring_params = [_generate_ring_params(tthr, ptth, peta, eta_edges,
+                           eta_edges[1] - eta_edges[0], panel_buffer) for tthr in tth_ranges]
             tasks = distribute_tasks(len(ims), self.max_workers)
-            func = partial(
-                _run_histograms,
-                ims=ims,
-                tth_ranges=tth_ranges,
-                ring_maps=ring_maps,
-                ring_params=ring_params,
-                threshold=threshold,
-            )
-
-            max_workers = self.max_workers
-            if max_workers == 1 or len(tasks) == 1:
-                # Just execute it serially.
+            accumulate = partial(_run_histograms, ims=ims, tth_ranges=tth_ranges,
+                                 ring_maps=ring_maps, ring_params=ring_params, threshold=threshold)
+            if self.max_workers == 1 or len(tasks) == 1:
                 for task in tasks:
-                    func(task)
+                    accumulate(task)
             else:
-                with ThreadPoolExecutor(max_workers=max_workers) as executor:
-                    # Evaluate the results via `list()`, so that if an
-                    # exception is raised in a thread, it will be re-raised
-                    # and visible to the user.
-                    list(executor.map(func, tasks))
-
+                with ThreadPoolExecutor(self.max_workers) as pool:
+                    list(pool.map(accumulate, tasks))
             ring_maps_panel[det_key] = ring_maps
 
         return ring_maps_panel, eta_edges
@@ -1774,7 +1672,7 @@ class HEDMInstrument(object):
             assert isinstance(omega_image_series, OmegaImageSeries)
             nrows, ncols = panel.shape
             panel_buffer = panel_buffer_as_2d_array(panel)
-            patches = (
+            patches: Iterable[Any] = (
                 det_xy.reshape(-1, 4, 2)[mask]
                 if check_only
                 else xrdutil.make_reflection_patches(
@@ -1796,6 +1694,7 @@ class HEDMInstrument(object):
                     npdiv=npdiv,
                     full_output=False,
                     executor=getattr(omega_image_series._adapter, 'executor', None),
+                    pixels_only=interp == 'nearest' and not (write_hdf5 or return_spot_list),
                 )
             )
 
@@ -1822,6 +1721,22 @@ class HEDMInstrument(object):
                         ).astype(int)
                     if np.all(frames < len(omega_image_series)):
                         peaks = bulk(patches, frames, panel_buffer, threshold)
+                        measured = np.full((len(patches), 3), np.nan)
+                        xy = np.full((len(patches), 2), np.nan)
+                        accepted = peaks[:, 0] == 1
+                        if np.any(accepted):
+                            edges = [patches[i][0] for i in np.flatnonzero(accepted)]
+                            tth = np.array([t[0, :2] for t, _ in edges])
+                            eta = np.array([e[:2, 0] for _, e in edges])
+                            origins = np.column_stack((tth[:, 0], eta[:, 0],
+                                omega_image_series.omega[frames[accepted, 0], 0]))
+                            steps = np.column_stack((tth[:, 1] - tth[:, 0],
+                                eta[:, 1] - eta[:, 0], np.full(len(edges), delta_omega)))
+                            angles = origins + (.5 + peaks[accepted, 3:0:-1]) * steps
+                            angles[:, 2] = mapAngle(np.radians(angles[:, 2]), ome_period)
+                            measured[accepted] = angles
+                            xy[accepted] = self._get_meas_xy(panel, angles, rMat_c, tVec_c)
+
 
             if write_text:
                 output_dir = Path(dirname) / detector_id
@@ -1886,7 +1801,11 @@ class HEDMInstrument(object):
                 if interp == 'bilinear' or write_hdf5 or return_spot_list:
                     xy_eval = np.column_stack((xy_eval[0].ravel(), xy_eval[1].ravel()))
 
-                if contains_signal:
+                if fast is not None and fast[0] == 1:
+                    peak_id = patch_id
+                    sum_intensities, max_intensities = fast[4:]
+                    meas_angs, meas_xy = measured[patch_id], xy[patch_id]
+                elif contains_signal:
                     if interp == 'bilinear':
                         patch_data = np.stack(
                             [
@@ -1900,17 +1819,9 @@ class HEDMInstrument(object):
                             axis=0,
                         )
 
-                    peak = (
-                        (fast[1:4], np.float64(fast[4]), np.float64(fast[5]))
-                        if fast is not None and fast[0] == 1
-                        else _spot_statistics(
-                            patch_data,
-                            patch_data_raw,
-                            valid_pixels,
-                            threshold,
-                            label_struct,
-                        )
-                    )
+                    assert patch_data is not None and patch_data_raw is not None
+                    peak = _spot_statistics(patch_data, patch_data_raw, valid_pixels,
+                                            threshold, label_struct)
                     if peak is None:
                         continue
                     centroid, sum_intensities, max_intensities = peak
@@ -2018,28 +1929,14 @@ class HEDMInstrument(object):
         meas_angles: NDArray[np.float64],
         rMat_c: NDArray[np.float64],
         tVec_c: NDArray[np.float64],
-    ):
-        gvec_c = angles_to_gvec(
-            meas_angles,
-            self.beam_vector,
-            chi=self.chi,
-            rmat_c=rMat_c,
-        )
-        rMat_s = make_sample_rmat(self.chi, meas_angles[2])
-        meas_xy = gvec_to_xy(
-            gvec_c,
-            panel.rmat,
-            rMat_s,
-            rMat_c,
-            panel.tvec,
-            self.tvec,
-            tVec_c,
-            self.beam_vector,
-        )
+    ) -> NDArray[np.float64]:
+        from hexrd.core.extensions import transforms
 
+        xy = transforms._measuredXY(np.atleast_2d(meas_angles), panel.rmat, rMat_c,
+            self.chi, panel.tvec.ravel(), self.tvec.ravel(), tVec_c.ravel(), self.beam_vector.ravel())
         if panel.distortion is not None:
-            meas_xy = panel.distortion.apply_inverse(np.atleast_2d(meas_xy)).flatten()
-        return meas_xy
+            xy = np.vstack([panel.distortion.apply_inverse(point[None, :]) for point in xy])
+        return xy[0] if meas_angles.ndim == 1 else xy
 
     def update_memoization_sizes(self):
         # Resize all known memoization functions to have a cache at least

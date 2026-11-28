@@ -8,6 +8,7 @@ example repo (gated on ``HEXRD_EXAMPLE_REPO_PATH`` like the other
 example-data tests).
 """
 import os
+import threading
 import pickle
 from pathlib import Path
 
@@ -725,20 +726,14 @@ def test_registered_image_series_and_metadata_panel(synthetic_config, style, mon
             np.testing.assert_array_equal(ids, [8])
             np.testing.assert_array_equal(values, [40_000.])
             np.testing.assert_array_equal(offsets, [0, 1])
-        import multiprocessing as mp
-
-        children = set()
-
-        def cancel_after_spawn():
-            children.update(child.pid for child in mp.active_children())
-            if children:
-                raise KeyboardInterrupt
-
+        threads = set(threading.enumerate())
         with monkeypatch.context() as patch:
-            patch.setattr('hexrd.hedm._progress.check_cancelled', cancel_after_spawn)
+            def cancel():
+                raise KeyboardInterrupt
+            patch.setattr('hexrd.hedm._progress.check_cancelled', cancel)
             with pytest.raises(KeyboardInterrupt):
                 list(series.pixel_chunks(np.arange(3)))
-        assert children and not children.intersection(child.pid for child in mp.active_children())
+        assert set(threading.enumerate()) <= threads
     assert len(chunks) == 2
     for ids, values, offsets, rows in chunks:
         np.testing.assert_array_equal(ids, np.full(len(rows), 8))
@@ -767,7 +762,8 @@ def test_fch5_filter_coalesces_before_thresholding(tmp_path, dtype, index_dtype)
     with h5py.File(tmp_path / 'pixels.h5', 'w') as group:
         group['indices'], group['data'] = indices, data[:, None]
         for threshold in (None, 10000.):
-            ids, values = _fch5_pixels(group, 0, 4, (1, 2), np.dtype(dtype), threshold)
+            ids, values = _fch5_pixels(group['indices'][:, 0], group['indices'][:, 1],
+                                       group['data'][:, 0], (1, 2), threshold)
             keep = np.ones(reference.nnz, bool) if threshold is None else ~(reference.data.astype(float) < threshold)
             np.testing.assert_array_equal(ids, reference.col[keep])
             np.testing.assert_array_equal(values, reference.data[keep])

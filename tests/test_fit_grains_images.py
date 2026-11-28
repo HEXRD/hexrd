@@ -247,6 +247,40 @@ def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
         np.testing.assert_array_equal(raw[0, rows, cols], frames[0, rows, cols])
 
 
+@pytest.mark.parametrize('stale', [False, True])
+def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool) -> None:
+    from types import SimpleNamespace
+    from hexrd.hedm.experiment import _AdapterImageSeries
+    from hexrd.hedm._fit_images import _claim_index, _exchange, indexed_frames
+
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path))
+    frames = np.ones((3, 40, 40))
+    frames[:, 1, 2:5] = [10, 11, 12]
+    path = cache_file(frames)
+    series = _AdapterImageSeries('panel', str(path), 'frame-cache', {'style': 'fch5'})
+    experiment = SimpleNamespace(fit_grains=SimpleNamespace(
+        threshold=9., do_fit=True, image_cache=SimpleNamespace(mode='lazy', max_size_mb=1)))
+    rows = np.arange(3)
+    for i, (pixels, weights, offsets, frame) in enumerate(indexed_frames(experiment, series, rows, 11., 1)):
+        np.testing.assert_array_equal(pixels, [43, 44])
+        np.testing.assert_array_equal(weights, [11, 12])
+        np.testing.assert_array_equal(offsets, [0, 2])
+        np.testing.assert_array_equal(frame, [i])
+    view = reader(str(path), cache_size_mb=1)
+    slot, _ = _exchange(view.frame_cache, 9.)
+    assert slot.is_dir()
+    if stale:
+        with h5py.File(path, 'r+') as file:
+            file.attrs['revision'] = 2
+    with contextlib.ExitStack() as stack:
+        claimed = _claim_index(backend.OmegaImageSeries(view), view.frame_cache, 9., stack)
+        assert (claimed is None) == stale
+        assert not slot.exists()
+        if claimed is not None:
+            np.testing.assert_array_equal(claimed.arrays[0], np.tile([10, 11, 12], 3))
+            claimed.close()
+
+
 @pytest.mark.parametrize('codec', ['lz4', 'zstd', 'zlib'])
 def test_direct_chunk_columns(tmp_path, codec) -> None:
     import hdf5plugin

@@ -7,37 +7,25 @@ sc = constants.sc
 
 
 @njit(cache=True, nogil=True)
-def getPyramid(xyz):
-    x = xyz[0]
-    y = xyz[1]
-    z = xyz[2]
-    if (np.abs(x) <= z) and (np.abs(y) <= z):
-        return 1
-
-    elif (np.abs(x) <= -z) and (np.abs(y) <= -z):
-        return 2
-
-    elif (np.abs(z) <= x) and (np.abs(y) <= x):
-        return 3
-
-    elif (np.abs(z) <= -x) and (np.abs(y) <= -x):
-        return 4
-
-    elif (np.abs(x) <= y) and (np.abs(z) <= y):
-        return 5
-
-    elif (np.abs(x) <= -y) and (np.abs(z) <= -y):
-        return 6
+def getPyramid(xyz: np.ndarray) -> int | None:
+    x, y, z = xyz
+    if abs(x) <= abs(z) and abs(y) <= abs(z):
+        return 1 if z >= 0 else 2
+    if abs(z) <= abs(x) and abs(y) <= abs(x):
+        return 3 if x >= 0 else 4
+    if abs(x) <= abs(y) and abs(z) <= abs(y):
+        return 5 if y >= 0 else 6
+    return None
 
 
 @njit(cache=True, nogil=True)
-def cu2ro(cu):
+def cu2ro(cu: np.ndarray) -> np.ndarray:
     ho = cu2ho(cu)
     return ho2ro(ho)
 
 
 @njit(cache=True, nogil=True)
-def cu2ho(cu):
+def cu2ho(cu: np.ndarray) -> np.ndarray:
     ma = np.max(np.abs(cu))
     assert ma <= ap_2, "point outside cubochoric grid"
     pyd = getPyramid(cu)
@@ -46,34 +34,27 @@ def cu2ho(cu):
         sXYZ = cu
     elif pyd == 3 or pyd == 4:
         sXYZ = np.array([cu[1], cu[2], cu[0]])
-    elif pyd == 5 or pyd == 6:
+    else:  # Finite in-cube points belong to one of the six pyramids.
         sXYZ = np.array([cu[2], cu[0], cu[1]])
 
     xyz = sXYZ * sc
-    ma = np.max(np.abs(xyz))
+    ma = abs(xyz[2])
     if ma < 1e-8:
         return np.array([0.0, 0.0, 0.0])
 
-    ma2 = np.max(np.abs(xyz[0:2]))
+    ma2 = max(abs(xyz[0]), abs(xyz[1]))
     if ma2 < 1e-8:
         LamXYZ = np.array([0.0, 0.0, constants.pref * xyz[2]])
 
     else:
-        if np.abs(xyz[1]) <= np.abs(xyz[0]):
-            q = (np.pi / 12.0) * xyz[1] / xyz[0]
-            c = np.cos(q)
-            s = np.sin(q)
-            q = constants.prek * xyz[0] / np.sqrt(np.sqrt(2.0) - c)
-            T1 = (np.sqrt(2.0) * c - 1.0) * q
-            T2 = np.sqrt(2.0) * s * q
-        else:
-            q = (np.pi / 12.0) * xyz[0] / xyz[1]
-            c = np.cos(q)
-            s = np.sin(q)
-            q = constants.prek * xyz[1] / np.sqrt(np.sqrt(2.0) - c)
-            T1 = np.sqrt(2.0) * s * q
-            T2 = (np.sqrt(2.0) * c - 1.0) * q
-
+        swap = abs(xyz[1]) > abs(xyz[0])
+        major, minor = (xyz[1], xyz[0]) if swap else (xyz[0], xyz[1])
+        angle = (np.pi / 12.0) * minor / major
+        c, s = np.cos(angle), np.sin(angle)
+        q = constants.prek * major / np.sqrt(np.sqrt(2.0) - c)
+        T1, T2 = (np.sqrt(2.0) * c - 1.0) * q, np.sqrt(2.0) * s * q
+        if swap:
+            T1, T2 = T2, T1
         c = T1**2 + T2**2
         s = np.pi * c / (24.0 * xyz[2] ** 2)
         c = np.sqrt(np.pi) * c / np.sqrt(24.0) / xyz[2]
@@ -84,18 +65,18 @@ def cu2ho(cu):
         return LamXYZ
     elif pyd == 3 or pyd == 4:
         return np.array([LamXYZ[2], LamXYZ[0], LamXYZ[1]])
-    elif pyd == 5 or pyd == 6:
+    else:
         return np.array([LamXYZ[1], LamXYZ[2], LamXYZ[0]])
 
 
 @njit(cache=True, nogil=True)
-def ho2ro(ho):
+def ho2ro(ho: np.ndarray) -> np.ndarray:
     ax = ho2ax(ho)
     return ax2ro(ax)
 
 
 @njit(cache=True, nogil=True)
-def ho2ax(ho):
+def ho2ax(ho: np.ndarray) -> np.ndarray:
     hmag = np.linalg.norm(ho[:]) ** 2
     if hmag < 1e-8:
         return np.array([0.0, 0.0, 1.0, 0.0])
@@ -114,7 +95,7 @@ def ho2ax(ho):
 
 
 @njit(cache=True, nogil=True)
-def ax2ro(ax):
+def ax2ro(ax: np.ndarray) -> np.ndarray:
     if np.abs(ax[3]) < 1e-8:
         return np.array([0.0, 0.0, 1.0, 0.0])
 
@@ -126,13 +107,13 @@ def ax2ro(ax):
 
 
 @njit(cache=True, nogil=True)
-def ro2qu(ro):
+def ro2qu(ro: np.ndarray) -> np.ndarray:
     ax = ro2ax(ro)
     return ax2qu(ax)
 
 
 @njit(cache=True, nogil=True)
-def ro2ax(ro):
+def ro2ax(ro: np.ndarray) -> np.ndarray:
     if np.abs(ro[3]) < 1e-8:
         return np.array([0.0, 0.0, 1.0, 0.0])
     elif ro[3] == np.inf:
@@ -144,7 +125,7 @@ def ro2ax(ro):
 
 
 @njit(cache=True, nogil=True)
-def ax2qu(ro):
+def ax2qu(ro: np.ndarray) -> np.ndarray:
     if np.abs(ro[3]) < 1e-8:
         return np.array([1.0, 0.0, 0.0, 0.0])
     else:

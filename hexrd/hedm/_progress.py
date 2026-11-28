@@ -6,13 +6,17 @@ from contextvars import ContextVar
 import logging
 import os
 import threading
+from types import SimpleNamespace
 from time import monotonic
+from typing import Iterator
 
 from pydantic.dataclasses import dataclass
 
 
 logger = logging.getLogger('hexrd.hedm.find_orientations')
 _dashboard = ContextVar('find_orientations_dashboard', default=None)
+_active = ContextVar('orientation_stage', default=None)
+_abort: ContextVar[threading.Event | None] = ContextVar('orientation_abort', default=None)
 STAGES = ('Configuration', 'Material', 'Eta/omega maps', 'Fibers',
           'Sampling', 'Scoring', 'Clustering', 'Write results')
 
@@ -37,7 +41,8 @@ def stage(name):
     if dashboard:
         dashboard.check_cancelled()
         with dashboard.lock:
-            item = dashboard.active = dashboard.stages[name]
+            item = dashboard.stages[name]
+            token = _active.set(item)
             item.status, item.started = 'running', started
     try:
         yield
@@ -53,6 +58,7 @@ def stage(name):
         logger.info('%s complete (%.2fs)', name, monotonic() - started)
     finally:
         if item:
+            _active.reset(token)
             with dashboard.lock:
                 item.elapsed = monotonic() - started
                 if item.status == 'running':
@@ -70,13 +76,36 @@ def progress_bar(**kwargs):
         with tqdm(**kwargs) as bar:
             yield bar
     else:
+        item = _active.get()
         with dashboard.lock:
-            dashboard.active.total = kwargs['total']
-            dashboard.active.unit = kwargs['unit']
-        yield dashboard
+            item.total = kwargs['total']
+            item.unit = kwargs['unit']
+        def update(count: int) -> None:
+            dashboard.check_cancelled()
+            with dashboard.lock:
+                item.count += count
+
+        yield SimpleNamespace(update=update, disable=False)
 
 
-def check_cancelled():
+@contextmanager
+def cancel_sibling_on_error() -> Iterator[None]:
+    """Stop background grid generation when reading maps fails or is interrupted."""
+    event = threading.Event()
+    token = _abort.set(event)
+    try:
+        yield
+    except BaseException:
+        event.set()
+        raise
+    finally:
+        _abort.reset(token)
+
+
+def check_cancelled() -> None:
+    event = _abort.get()
+    if event is not None and event.is_set():
+        raise KeyboardInterrupt
     dashboard = _dashboard.get()
     if dashboard:
         dashboard.check_cancelled()
@@ -87,7 +116,7 @@ def activity(message):
     if dashboard:
         dashboard.check_cancelled()
         with dashboard.lock:
-            dashboard.active.detail = message
+            _active.get().detail = message
 
 
 def report_hkls(role, hkls):
@@ -137,7 +166,6 @@ class Dashboard(logging.Handler):
     def __init__(self):
         super().__init__()
         self.stages = {name: _Stage() for name in STAGES}
-        self.active = None
         self.message = ''
         self.diagnostics = {}
         self.hkls = {}
@@ -163,11 +191,6 @@ class Dashboard(logging.Handler):
             message = ' '.join(record.getMessage().split())
             if not message.startswith('==='):
                 self.message = message
-
-    def update(self, count):
-        self.check_cancelled()
-        with self.lock:
-            self.active.count += count
 
     def close(self):
         if self.token is not None:

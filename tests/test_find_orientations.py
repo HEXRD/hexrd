@@ -137,7 +137,7 @@ def test_grid_sampler_preserves_legacy_order():
     from hexrd.core import constants
     from hexrd.hedm.sampleOrientations.conversions import cu2ro, ro2qu
     from hexrd.hedm.sampleOrientations.rfz import insideFZ
-    from hexrd.hedm.sampleOrientations.sampleRFZ import _sample, _sample_slab
+    from hexrd.hedm.sampleOrientations.sampleRFZ import _sample, _layers
 
     n = 3
     half = constants.cuA_2
@@ -156,9 +156,12 @@ def test_grid_sampler_preserves_legacy_order():
             np.testing.assert_array_equal(
                 _sample(group, n, delta, shift, half), np.array(expected).reshape(-1, 4))
     n = 64
-    np.testing.assert_array_equal(
-        _sample(32, n, half / n, 0., half),
-        _sample_slab(32, n, half / n, 0., half, -n, n + 1))
+    # An unpaired slab traversal includes each signed x coordinate independently.
+    expected = []
+    for i in range(-n, n + 1, 4):
+        values, _, counts = _layers(32, n, half/n, 0., half, i, min(i+4, n+1), False)
+        expected.extend(v[:count].copy() for v, count in zip(values, counts))
+    assert _sample(32, n, half/n, 0., half).tobytes() == np.concatenate(expected).tobytes()
 
 
 def test_cancelled_map_write_preserves_existing_archive(tmp_path, monkeypatch):
@@ -688,6 +691,17 @@ def test_four_orientation_scoring_matches_matrix_path(count, positive_maps, pair
     expected = native.scoreOrientations(*args, status)
     args[0] = q
     np.testing.assert_array_equal(native.scoreOrientations(*args, _pack_hit_status(status)), expected)
+    from hexrd.hedm.find_orientations import _paired_hit_counts
+
+    args[9] = args[6][0]
+    args[7] = np.array([-np.pi + .1, -.3, 0., .5*np.pi])
+    args[8] = args[6][[0, -1]]
+    args[0] = native.quaternionRotations(np.ascontiguousarray(q.T))
+    expected = native.scoreOrientations(*args, status)
+    args[0] = q
+    counts = _paired_hit_counts(status, *args[5:9])
+    np.testing.assert_array_equal(native.scoreOrientations(*args, _pack_hit_status(status), None, counts),
+                                  expected)
     q *= 1. + 1e-12
     args[0] = native.quaternionRotations(np.ascontiguousarray(q.T))
     expected = native.scoreOrientations(*args, status)

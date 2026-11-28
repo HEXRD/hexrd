@@ -15,14 +15,14 @@ from hexrd.core import matrixutil as mutil
 from hexrd.core import rotations
 from hexrd.core.experiment import RoiImageSeries
 from hexrd.hedm.experiment import (
-    ClusteringAlgorithm, HedmExperiment, SeedSearchMethod,
+    ClusteringAlgorithm, HedmExperiment, SeedSearchMethod, _AdapterImageSeries,
 )
 from hexrd.core.extensions import transforms_c_api, transforms as native
 from hexrd.core.material.material_data import Material, PlaneData, load_plane_data_cached
 from hexrd.core.transforms import xfcapi
-from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache
+from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache, savez_compressed
 from hexrd.hedm._progress import (
-    activity, check_cancelled, diagnostic, progress_bar, report_hkls, report_peaks, stage,
+    activity, cancel_sibling_on_error, check_cancelled, diagnostic, progress_bar, report_hkls, report_peaks, stage,
 )
 
 logger = logging.getLogger(__name__)
@@ -108,8 +108,13 @@ def find_orientations(experiment: HedmExperiment, material: Optional[Material] =
     """
     _validate_planar_detectors(experiment)
     plane_data = load_plane_data(experiment, material)
-    maps = load_or_build_eta_omega_maps(experiment, plane_data, clean=clean)
-    orientations = generate_trial_orientations(experiment, plane_data, maps)
+    independent_grid = (experiment.find_orientations.direct_search is not None
+                        or experiment.quaternion_grid_file is not None)
+    with ThreadPoolExecutor(1) as pool, cancel_sibling_on_error():
+        grid = (pool.submit(copy_context().run, generate_trial_orientations, experiment, plane_data, None)
+                if independent_grid and experiment.max_workers > 1 else None)
+        maps = load_or_build_eta_omega_maps(experiment, plane_data, clean=clean)
+        orientations = grid.result() if grid else generate_trial_orientations(experiment, plane_data, maps)
     min_samples = select_min_samples(experiment, plane_data, maps, orientations)
     completeness = score_orientations(experiment, plane_data, maps, orientations)
     grains = cluster_grains(experiment, plane_data, orientations, completeness,
@@ -140,7 +145,7 @@ def load_plane_data(experiment: HedmExperiment, material: Optional[Material] = N
 
 @stage('Fibers')
 def generate_trial_orientations(experiment: HedmExperiment, plane_data: PlaneData,
-                                maps: EtaOmegaMaps) -> np.ndarray:
+                                maps: EtaOmegaMaps | None) -> np.ndarray:
     """Return (4, n) quaternions from a saved grid, uniform grid, or seeded fibers."""
     fo = experiment.find_orientations
     grid_file = experiment.quaternion_grid_file
@@ -157,6 +162,7 @@ def generate_trial_orientations(experiment: HedmExperiment, plane_data: PlaneDat
                 'validate grid resolution or use seed_search.', spacing, eta_tol, ome_tol)
         activity('Generating uniform orientation grid')
         return generate_orientation_grid(experiment, plane_data)
+    assert maps is not None
     plane_data = maps.plane_data or plane_data
     report_hkls('Seed', plane_data.unexcluded_hkls[
         maps.ring_ids[fo.seed_search.hkl_seeds]])
@@ -360,27 +366,45 @@ def build_eta_omega_maps(experiment: HedmExperiment,
             if len(np.unique(rows)) != len(rows):
                 workers = 1
             chunk_size = 1 if workers > 1 else (262144 if not progress.disable else 8_000_000)
-            chunks = (ims.pixel_chunks(rows, max_pixels=chunk_size, threshold=threshold) if hasattr(ims, 'pixel_chunks')
-                      else _pixel_chunks(ims.images, rows, max_pixels=chunk_size))
+            if isinstance(ims, _AdapterImageSeries):
+                from hexrd.hedm._fit_images import indexed_frames
+                chunks = indexed_frames(experiment, ims, rows, threshold, chunk_size)
+            elif hasattr(ims, 'pixel_chunks'):
+                chunks = ims.pixel_chunks(rows, max_pixels=chunk_size, threshold=threshold)
+            else:
+                chunks = _pixel_chunks(ims.images, rows, max_pixels=chunk_size)
 
             def bin_chunk(chunk):
                 ids, vals, offsets, chunk_rows = chunk
                 if histograms is not None:
-                    weights = np.zeros(int(np.prod(ims.shape)))
+                    weights = None
                     for row, lo, hi in zip(chunk_rows, offsets[:-1], offsets[1:]):
-                        data = vals[lo:hi]
-                        weights[ids[lo:hi]] = np.where(data < threshold, 0., data)
-                        for ring, (plan, bins) in enumerate(zip(histograms, bins_on_detector)):
-                            cumulative = np.zeros(n_eta + 1)
-                            for pixels, cuts in (plan if hi > lo else ()):
-                                check_cancelled()
-                                cumulative += native._histogramPrefix(weights, pixels, cuts)
-                            histogram = np.diff(cumulative)
+                        pixels = ids[lo:hi]
+                        data = np.where(vals[lo:hi] < threshold, 0., vals[lo:hi])
+                        # Half-count sums within the exact double range are order independent.
+                        exact = (bool(histograms) and histograms[0][1] is not None
+                                 and np.all(pixels[1:] > pixels[:-1])
+                                 and np.max(np.abs(data), initial=0.) * len(data) < 2**51
+                                 and np.all(data * 2 == np.floor(data * 2)))
+                        if not exact:
+                            if weights is None:
+                                weights = np.zeros(int(np.prod(ims.shape)))
+                            weights[pixels] = data
+                        for ring, ((plan, lookup), bins) in enumerate(zip(histograms, bins_on_detector)):
+                            if exact:
+                                histogram = np.bincount(lookup[pixels], weights=data, minlength=n_eta + 1)[1:]
+                            else:
+                                cumulative = np.zeros(n_eta + 1)
+                                for ordered, cuts in (plan if hi > lo else ()):
+                                    check_cancelled()
+                                    cumulative += native._histogramPrefix(weights, ordered, cuts)
+                                histogram = np.diff(cumulative)
                             bins = bins[~np.isnan(histogram[bins])]
                             previous = ring_maps[ring, row, bins]
                             ring_maps[ring, row, bins] = (
                                 np.where(np.isnan(previous), 0., previous) + histogram[bins])
-                        weights[ids[lo:hi]] = 0.
+                        if not exact:
+                            weights[pixels] = 0.
                     progress.update(len(chunk_rows))
                     return
                 for start in range(0, len(ids), 262144):
@@ -491,7 +515,13 @@ def _histogram_plan(panel, two_theta_ranges, eta_edges):
             cuts[-1] = np.searchsorted(sorted_eta, eta_edges[-1], side='right')
             plan.append((ids[order], cuts))
             coverage[ring] |= np.diff(cuts) > 0
-        plans.append(plan)
+        lookup = None
+        bin_dtype = np.min_scalar_type(len(eta_edges))
+        if tth.size >= 65536 and tth.size * len(two_theta_ranges) * bin_dtype.itemsize <= 512 * 1024**2:
+            lookup = np.zeros(tth.size, dtype=bin_dtype)
+            for ordered, cuts in plan:
+                lookup[ordered[cuts[0]:cuts[-1]]] = np.repeat(np.arange(1, len(cuts)), np.diff(cuts))
+        plans.append((plan, lookup))
     return plans, coverage
 
 
@@ -874,6 +904,36 @@ def _pack_hit_status(status):
     return packed.ravel()
 
 
+def _paired_hit_counts(status: np.ndarray, eta: np.ndarray, omega: np.ndarray,
+                       eta_ranges: np.ndarray, omega_ranges: np.ndarray) -> np.ndarray | None:
+    """Combine opposite reflections' counts on a complete regular angular grid."""
+    rings, rows, cols = status.shape
+    if (rows % 2 or rings * rows * cols >= 2**31 - 3
+            or not np.allclose(eta, np.linspace(-np.pi, np.pi, cols + 1), rtol=0, atol=1e-12)
+            or not np.allclose(omega, np.linspace(omega[0], omega[0] + 2*np.pi, rows + 1),
+                               rtol=0, atol=1e-12)):
+        return None
+
+    def validity(edges: np.ndarray, ranges: np.ndarray) -> np.ndarray:
+        # SIMD handles predictions within 2e-7 of an edge separately.
+        # A range ending exactly on an edge does not split its interior.
+        lo = np.searchsorted(ranges, edges[:-1] + 1e-7, side='right')
+        hi = np.searchsorted(ranges, edges[1:] - 1e-7, side='right')
+        return np.where(lo == hi, lo % 2, -1)
+
+    e, o = validity(eta, eta_ranges), validity(omega, omega_ranges)
+    # A byte holds hits + 4*visible. Flag bins crossing a range boundary
+    # for exact angular evaluation. Padding permits a four-byte SIMD gather.
+    result = np.empty(status.size + 3, dtype=np.uint8)
+    for ring, values in enumerate(status):
+        code = ((values >= 0).astype(np.uint8)*4 + (values > 0))
+        code[:, e == 0] = code[o == 0] = 0
+        code[:, e < 0] = code[o < 0] = 32
+        result[ring*values.size:(ring+1)*values.size] = (
+            code + np.roll(code[:, ::-1], rows//2, axis=0)).ravel()
+    return result
+
+
 @stage('Scoring')
 def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
                        maps: EtaOmegaMaps, q_fibers: np.ndarray) -> np.ndarray:
@@ -944,7 +1004,10 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
         activity('Scoring cached reflection bins')
         return native._scoreOrientationBins(bins, hit_status)
     bins = np.empty((n, 2, len(symm_hkls)), dtype=np.int32) if cache_bins else None
+    pairs = None
     if hit_status is not None and hit_status.size >= 16*1024**2:
+        if bins is None and n >= 1_000_000:
+            pairs = _paired_hit_counts(hit_status, maps.eta_edges, maps.omega_edges, valid_eta, valid_ome)
         hit_status = _pack_hit_status(hit_status)
     scores = np.empty(n)
     with progress_bar(total=n, desc='Scoring orientations', unit='orientation', disable=None) as progress:
@@ -959,7 +1022,7 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
                 orientations, symm_hkls, bmat, plane_data.wavelength, beam_vector,
                 maps.eta_edges, maps.omega_edges, valid_eta, valid_ome, ome_offset,
                 ring_maps, ring_for_hkl, dpix_eta, dpix_ome, float(fo.threshold), hit_status,
-                bins[start:stop] if bins is not None else None)
+                bins[start:stop] if bins is not None else None, pairs)
             progress.update(stop - start)
 
         if chunks == 1:
@@ -1197,21 +1260,16 @@ def cluster_grains(experiment: HedmExperiment, plane_data: PlaneData,
     if n > 25000 and algorithm in (Algo.SPH_DBSCAN, Algo.FCLUSTERDATA):
         algorithm = Algo.ORT_DBSCAN
 
-    def quat_distance(x, y):
-        """Return the symmetry-aware quaternion distance in radians."""
-        return xfcapi.quat_distance(np.ascontiguousarray(x),
-                                    np.ascontiguousarray(y), qsym)
 
     if algorithm is Algo.FCLUSTERDATA:
-        from scipy.cluster.hierarchy import fclusterdata
-        labels = fclusterdata(keep.T, np.radians(radius),
-                              criterion='distance', metric=quat_distance)
-        labels = np.asarray(labels, dtype=int)  # already 1..N, no noise
+        from scipy.cluster.hierarchy import fcluster, linkage
+        distances = native._quatDistances(keep.T, qsym.T)
+        labels = fcluster(linkage(distances), np.radians(radius), criterion='distance')
     else:
         if algorithm is Algo.SPH_DBSCAN:
             from sklearn.cluster import dbscan
-            from sklearn.metrics.pairwise import pairwise_distances
-            pdist = pairwise_distances(keep.T, metric=quat_distance, n_jobs=1)
+            from scipy.spatial.distance import squareform
+            pdist = squareform(native._quatDistances(keep.T, qsym.T))
             _, labels = dbscan(pdist, eps=np.radians(radius),
                                min_samples=min_samples, metric='precomputed')
         else:
@@ -1227,41 +1285,36 @@ def cluster_grains(experiment: HedmExperiment, plane_data: PlaneData,
         labels += 1
         labels[noise] = -1
 
-    n_grains = len(np.unique(labels)) - (1 if -1 in labels else 0)
-    qbar = np.zeros((4, n_grains))
-    for i in range(n_grains):
-        members = keep[:, labels == i + 1]
-        qbar[:, i] = rotations.quatAverageCluster(members, qsym).flatten()
-
+    qbar = _cluster_means(keep, labels, qsym)
     # the euclidean algorithms can split one orientation across clusters;
     # merge any centroids closer than the clustering radius
-    if algorithm in (Algo.DBSCAN, Algo.ORT_DBSCAN) and n_grains > 1:
-        qbar = _merge_duplicates(qbar, qsym, quat_distance, radius)
+    if algorithm in (Algo.DBSCAN, Algo.ORT_DBSCAN) and qbar.shape[1] > 1:
+        qbar = _merge_duplicates(qbar, qsym, radius)
     diagnostic('Grains', f'{qbar.shape[1]:,}')
     return qbar
 
 
-def _merge_duplicates(qbar, qsym, quat_distance, radius) -> np.ndarray:
+def _cluster_means(quats: np.ndarray, labels: np.ndarray, symmetry: np.ndarray) -> np.ndarray:
+    """Group once in stable input order so quaternion means retain their rounding."""
+    keep = np.flatnonzero(labels > 0)
+    if not len(keep):
+        return np.empty((4, 0))
+    order = keep[np.argsort(labels[keep], kind='stable')]
+    groups = np.split(order, np.flatnonzero(np.diff(labels[order])) + 1)
+    return np.column_stack([rotations.quatAverageCluster(quats[:, ids], symmetry).ravel()
+                            for ids in groups])
+
+
+def _merge_duplicates(qbar: np.ndarray, qsym: np.ndarray, radius: float) -> np.ndarray:
     """Merge symmetry-equivalent grain centroids within radius, in degrees."""
-    # Preserve centroid order when no merge is needed.
-    if qbar.shape[1] <= 32:
-        cutoff = np.radians(radius)
-        if all(quat_distance(qbar[:, i], qbar[:, j]) > cutoff
-               for i in range(qbar.shape[1]) for j in range(i)):
-            return qbar
+    from scipy.cluster.hierarchy import fcluster, linkage
 
-    from scipy.cluster.hierarchy import fclusterdata
-
-    cl = fclusterdata(qbar.T, np.radians(radius),
-                      criterion='distance', metric=quat_distance)
-    n_merged = len(np.unique(cl))
-    if n_merged == qbar.shape[1]:
+    cutoff = np.radians(radius)
+    distances = native._quatDistances(qbar.T, qsym.T)
+    if np.all(distances > cutoff):
         return qbar
-    merged = np.zeros((4, n_merged))
-    for i in range(n_merged):
-        members = qbar[:, cl == i + 1]
-        merged[:, i] = rotations.quatAverageCluster(members, qsym).flatten()
-    return merged
+    cl = fcluster(linkage(distances), cutoff, criterion='distance')
+    return qbar if len(np.unique(cl)) == qbar.shape[1] else _cluster_means(qbar, cl, qsym)
 
 
 def write_results(results: FindOrientationsResult,
@@ -1272,7 +1325,7 @@ def write_results(results: FindOrientationsResult,
     os.makedirs(analysis_dir, exist_ok=True)
     np.savetxt(experiment.accepted_orientations_file,
                qbar.T, fmt='%.18e', delimiter='\t')
-    np.savez_compressed(
+    savez_compressed(
         experiment.scored_orientations_file,
         test_quaternions=results.test_orientations, score=results.completeness)
     _write_grains_out(os.path.join(analysis_dir, 'grains.out'), qbar)
@@ -1280,34 +1333,10 @@ def write_results(results: FindOrientationsResult,
 
 
 def _write_grains_out(path: str, qbar: np.ndarray) -> None:
-    """Write grains.out with completeness 1, zero centroids, and identity strain.
+    """Write the shared grain-table format from scalar-first orientations."""
+    from contextlib import closing
+    from hexrd.hedm.grain_data import GrainDataWriter, grains_from_orientations
 
-    Only the crystal orientation (exponential map) varies between grains.
-    """
-    header_items = (
-        '# grain ID', 'completeness', 'chi^2',
-        'exp_map_c[0]', 'exp_map_c[1]', 'exp_map_c[2]',
-        't_vec_c[0]', 't_vec_c[1]', 't_vec_c[2]',
-        'inv(V_s)[0,0]', 'inv(V_s)[1,1]', 'inv(V_s)[2,2]',
-        'inv(V_s)[1,2]*sqrt(2)', 'inv(V_s)[0,2]*sqrt(2)', 'inv(V_s)[0,1]*sqrt(2)',
-        'ln(V_s)[0,0]', 'ln(V_s)[1,1]', 'ln(V_s)[2,2]',
-        'ln(V_s)[1,2]', 'ln(V_s)[0,2]', 'ln(V_s)[0,1]',
-    )
-    delim = '  '
-    header = delim.join([
-        delim.join(['{:<12}'] * 3).format(*header_items[:3]),
-        delim.join(['{:<23}'] * (len(header_items) - 3)).format(*header_items[3:]),
-    ])
-    with open(path, 'w') as fid:
-        fid.write(header + '\n')
-        for gid, q in enumerate(qbar.T):
-            phi = 2 * np.arccos(q[0])
-            n = xfcapi.unit_vector(q[1:])
-            grain_params = np.hstack(
-                [phi * n, np.zeros(3), np.array([1., 1., 1., 0., 0., 0.])])
-            res = [int(gid), 1.0, 0.0] + grain_params.tolist() + [0.0] * 6
-            out = delim.join([
-                delim.join(['{:<12d}', '{:<12f}', '{:<12e}']).format(*res[:3]),
-                delim.join(['{:<23.16e}'] * (len(res) - 3)).format(*res[3:]),
-            ])
-            fid.write(out + '\n')
+    with closing(GrainDataWriter(filename=path)) as writer:
+        for row in grains_from_orientations(qbar):
+            writer.dump_row([int(row[0]), *row[1:]])

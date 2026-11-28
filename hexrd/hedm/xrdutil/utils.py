@@ -209,221 +209,49 @@ validateAngleRanges = xfcapi.validate_angle_ranges
 
 @deprecated(removal_date='2025-01-01')
 def simulateOmeEtaMaps(
-    omeEdges,
-    etaEdges,
-    planeData,
-    expMaps,
-    chi=0.0,
-    etaTol=None,
-    omeTol=None,
-    etaRanges=None,
-    omeRanges=None,
-    bVec=constants.beam_vec,
-    eVec=constants.eta_vec,
-    vInv=constants.identity_6x1,
-):
+    omeEdges: np.ndarray, etaEdges: np.ndarray, planeData: PlaneData, expMaps: np.ndarray,
+    chi: float = 0.0, etaTol: float | None = None, omeTol: float | None = None,
+    etaRanges: Sequence | None = None, omeRanges: Sequence | None = None,
+    bVec: np.ndarray = constants.beam_vec, eVec: np.ndarray = constants.eta_vec,
+    vInv: np.ndarray = constants.identity_6x1,
+) -> np.ndarray:
+    """Paint predicted reflections into (ring, omega, eta) occupancy maps.
+
+    Bin edges and optional dilation tolerances are in degrees. Angle ranges
+    and chi are in radians. Exponential maps are columns of a (3, n) array.
     """
-    Simulate spherical maps.
-
-    Parameters
-    ----------
-    omeEdges : TYPE
-        DESCRIPTION.
-    etaEdges : TYPE
-        DESCRIPTION.
-    planeData : TYPE
-        DESCRIPTION.
-    expMaps : (3, n) ndarray
-        DESCRIPTION.
-    chi : TYPE, optional
-        DESCRIPTION. The default is 0..
-    etaTol : TYPE, optional
-        DESCRIPTION. The default is None.
-    omeTol : TYPE, optional
-        DESCRIPTION. The default is None.
-    etaRanges : TYPE, optional
-        DESCRIPTION. The default is None.
-    omeRanges : TYPE, optional
-        DESCRIPTION. The default is None.
-    bVec : TYPE, optional
-        DESCRIPTION. The default is [0, 0, -1].
-    eVec : TYPE, optional
-        DESCRIPTION. The default is [1, 0, 0].
-    vInv : TYPE, optional
-        DESCRIPTION. The default is [1, 1, 1, 0, 0, 0].
-
-    Returns
-    -------
-    eta_ome : TYPE
-        DESCRIPTION.
-
-    Notes
-    -----
-    all angular info is entered in degrees
-
-    ??? might want to creat module-level angluar unit flag
-    ??? might want to allow resvers delta omega
-
-    """
-    # convert to radians
-    etaEdges = np.radians(np.sort(etaEdges))
-    omeEdges = np.radians(np.sort(omeEdges))
-
-    omeIndices = list(range(len(omeEdges)))
-    etaIndices = list(range(len(etaEdges)))
-
-    i_max = omeIndices[-1]
-    j_max = etaIndices[-1]
-
-    etaMin = etaEdges[0]
-    etaMax = etaEdges[-1]
-    omeMin = omeEdges[0]
-    omeMax = omeEdges[-1]
+    omega, eta = (np.radians(np.sort(edges)) for edges in (omeEdges, etaEdges))
+    nr, nc = len(omega) - 1, len(eta) - 1
+    dr = 1 if omeTol is None else round(np.radians(omeTol) / abs(omega[1] - omega[0]))
+    dc = 1 if etaTol is None else round(np.radians(etaTol) / abs(eta[1] - eta[0]))
     if omeRanges is None:
-        omeRanges = [
-            [omeMin, omeMax],
-        ]
-
+        omeRanges = [(omega[0], omega[-1])]
     if etaRanges is None:
-        etaRanges = [
-            [etaMin, etaMax],
-        ]
-
-    # signed deltas IN RADIANS
-    del_ome = omeEdges[1] - omeEdges[0]
-    del_eta = etaEdges[1] - etaEdges[0]
-
-    delOmeSign = np.sign(del_eta)
-
-    # tolerances are in degrees (easier)
-    if omeTol is None:
-        omeTol = abs(del_ome)
-    else:
-        omeTol = np.radians(omeTol)
-    if etaTol is None:
-        etaTol = abs(del_eta)
-    else:
-        etaTol = np.radians(etaTol)
-
-    # pixel dialtions
-    dpix_ome = round(omeTol / abs(del_ome))
-    dpix_eta = round(etaTol / abs(del_eta))
-
-    i_dil, j_dil = np.meshgrid(
-        np.arange(-dpix_ome, dpix_ome + 1), np.arange(-dpix_eta, dpix_eta + 1)
-    )
-
-    # get symmetrically expanded hkls from planeData
-    sym_hkls = planeData.getSymHKLs()
-    nhkls = len(sym_hkls)
-
-    # make things C-contiguous for use in xfcapi functions
-    expMaps = np.array(expMaps.T, order='C')
-    nOrs = len(expMaps)
-
-    bMat = np.array(planeData.latVecOps['B'], order='C')
-    wlen = planeData.wavelength
-
-    bVec = np.array(bVec.flatten(), order='C')
-    eVec = np.array(eVec.flatten(), order='C')
-    vInv = np.array(vInv.flatten(), order='C')
-
-    eta_ome = np.zeros((nhkls, max(omeIndices), max(etaIndices)), order='C')
-    for iHKL in range(nhkls):
-        these_hkls = np.ascontiguousarray(sym_hkls[iHKL].T, dtype=float)
-        for iOr in range(nOrs):
-            rMat_c = xfcapi.make_rmat_of_expmap(expMaps[iOr, :])
-            angList = np.vstack(
-                xfcapi.oscill_angles_of_hkls(
-                    these_hkls,
-                    chi,
-                    rMat_c,
-                    bMat,
-                    wlen,
-                    beam_vec=bVec,
-                    eta_vec=eVec,
-                    v_inv=vInv,
-                )
-            )
-            if not np.all(np.isnan(angList)):
-                #
-                angList[:, 1] = rot.mapAngle(
-                    angList[:, 1], [etaEdges[0], etaEdges[0] + 2 * np.pi]
-                )
-                angList[:, 2] = rot.mapAngle(
-                    angList[:, 2], [omeEdges[0], omeEdges[0] + 2 * np.pi]
-                )
-                #
-                # do eta ranges
-                angMask_eta = np.zeros(len(angList), dtype=bool)
-                for etas in etaRanges:
-                    angMask_eta = np.logical_or(
-                        angMask_eta,
-                        xfcapi.validate_angle_ranges(angList[:, 1], etas[0], etas[1]),
-                    )
-
-                # do omega ranges
-                ccw = True
-                angMask_ome = np.zeros(len(angList), dtype=bool)
-                for omes in omeRanges:
-                    if omes[1] - omes[0] < 0:
-                        ccw = False
-                    angMask_ome = np.logical_or(
-                        angMask_ome,
-                        xfcapi.validate_angle_ranges(
-                            angList[:, 2], omes[0], omes[1], ccw=ccw
-                        ),
-                    )
-
-                # mask angles list, hkls
-                angMask = np.logical_and(angMask_eta, angMask_ome)
-
-                culledTTh = angList[angMask, 0]
-                culledEta = angList[angMask, 1]
-                culledOme = angList[angMask, 2]
-
-                for iTTh in range(len(culledTTh)):
-                    culledEtaIdx = np.where(etaEdges - culledEta[iTTh] > 0)[0]
-                    if len(culledEtaIdx) > 0:
-                        culledEtaIdx = culledEtaIdx[0] - 1
-                        if culledEtaIdx < 0:
-                            culledEtaIdx = None
-                    else:
-                        culledEtaIdx = None
-                    culledOmeIdx = np.where(omeEdges - culledOme[iTTh] > 0)[0]
-                    if len(culledOmeIdx) > 0:
-                        if delOmeSign > 0:
-                            culledOmeIdx = culledOmeIdx[0] - 1
-                        else:
-                            culledOmeIdx = culledOmeIdx[-1]
-                        if culledOmeIdx < 0:
-                            culledOmeIdx = None
-                    else:
-                        culledOmeIdx = None
-
-                    if culledEtaIdx is not None and culledOmeIdx is not None:
-                        if dpix_ome > 0 or dpix_eta > 0:
-                            i_sup = omeIndices[culledOmeIdx] + np.array(
-                                [i_dil.flatten()], dtype=int
-                            )
-                            j_sup = etaIndices[culledEtaIdx] + np.array(
-                                [j_dil.flatten()], dtype=int
-                            )
-
-                            # catch shit that falls off detector...
-                            # maybe make this fancy enough to wrap at 2pi?
-                            idx_mask = np.logical_and(
-                                np.logical_and(i_sup >= 0, i_sup < i_max),
-                                np.logical_and(j_sup >= 0, j_sup < j_max),
-                            )
-                            eta_ome[iHKL, i_sup[idx_mask], j_sup[idx_mask]] = 1.0
-                        else:
-                            eta_ome[
-                                iHKL,
-                                omeIndices[culledOmeIdx],
-                                etaIndices[culledEtaIdx],
-                            ] = 1.0
-    return eta_ome
+        etaRanges = [(eta[0], eta[-1])]
+    hkls = planeData.getSymHKLs()
+    maps = np.zeros((len(hkls), nr, nc))
+    rotations = [xfcapi.make_rmat_of_expmap(v) for v in np.ascontiguousarray(expMaps.T)]
+    for ring, family in enumerate(hkls):
+        reflections = np.ascontiguousarray(family.T, dtype=float)
+        for rotation in rotations:
+            angles = np.vstack(xfcapi.oscill_angles_of_hkls(
+                reflections, chi, rotation, planeData.latVecOps['B'], planeData.wavelength,
+                beam_vec=bVec.ravel(), eta_vec=eVec.ravel(), v_inv=vInv.ravel()))
+            if np.all(np.isnan(angles)):
+                continue
+            for axis, edges in ((1, eta), (2, omega)):
+                angles[:, axis] = rot.mapAngle(angles[:, axis], [edges[0], edges[0] + 2*np.pi])
+            angles, _ = _filter_hkls_eta_ome(reflections, angles, etaRanges, omeRanges)
+            rows = np.searchsorted(omega, angles[:, 2], side='right') - 1
+            cols = np.searchsorted(eta, angles[:, 1], side='right') - 1
+            valid = (rows >= 0) & (rows < nr) & (cols >= 0) & (cols < nc)
+            if dr <= 0 and dc <= 0:
+                maps[ring, rows[valid], cols[valid]] = 1
+            else:
+                for r, c in zip(rows[valid], cols[valid]):
+                    if dr >= 0 and dc >= 0:
+                        maps[ring, max(0,r-dr):r+dr+1, max(0,c-dc):c+dc+1] = 1
+    return maps
 
 
 def _fetch_hkls_from_planedata(pd: PlaneData):
@@ -735,6 +563,41 @@ def _reflection_grid(
     return offsets, connectivity
 
 
+@numba.njit(cache=True, nogil=True)
+def _planar_pixels(tth: np.ndarray, eta: np.ndarray, rotation: np.ndarray,
+                   origin: np.ndarray, step: np.ndarray, edge: np.ndarray,
+                   shape: tuple[int, int], error: float) -> tuple[np.ndarray, np.ndarray] | None:
+    """Intersect a separable angular grid with a plane for integer pixel lookup.
+
+    Use the full projection near grazing incidence, detector edges and pixel
+    boundaries where rounding could change the discrete sample.
+    """
+    radius = np.tan((tth[1:] + tth[:-1] + tth[:-1] + tth[1:]) * .25)
+    azimuth = (eta[1:] + eta[1:] + eta[:-1] + eta[:-1]) * .25
+    rows = np.empty((len(azimuth), len(radius)), np.int32)
+    cols = np.empty_like(rows)
+    if tth.min() < 1e-5 or tth.max() > 1.4:
+        return None
+    for r, angle in enumerate(azimuth):
+        c, s = np.cos(angle), np.sin(angle)
+        for j, tangent in enumerate(radius):
+            x, y = tangent * c, tangent * s
+            normal = rotation[0, 2]*x + rotation[1, 2]*y - rotation[2, 2]
+            if abs(normal) < .1 or origin[2] * normal >= 0:
+                return None
+            distance = -origin[2] / normal
+            for axis in range(2):
+                ray = rotation[0, axis]*x + rotation[1, axis]*y - rotation[2, axis]
+                pixel = (origin[axis] + distance*ray - edge[axis]) / step[axis]
+                if not 0 < pixel < shape[1-axis] - 1 or abs(pixel - np.rint(pixel)) < error:
+                    return None
+                if axis == 0:
+                    cols[r, j] = int(pixel)
+                else:
+                    rows[r, j] = int(pixel)
+    return rows, cols
+
+
 def make_reflection_patches(
     instr_cfg: dict[str, Any],
     tth_eta: NDArray[np.float64],
@@ -749,13 +612,15 @@ def make_reflection_patches(
     compute_areas_func: Callable = gutil.compute_areas,
     *,
     full_output: bool = True,
+    pixels_only: bool = False,
     executor: Executor | None = None,
 ) -> Iterator[Patch]:
     """Yield angular vertices, vertex XY, connectivity, areas, sample XY and pixels.
 
     ``full_output=False`` skips vertex projection and areas, returning empty
     coordinate/area arrays and shared connectivity. Sampling remains identical.
-    The legacy ``quiet`` argument is retained for callers.
+    Nearest-neighbor extraction uses ``pixels_only`` to request pixel indices
+    and angular edge coordinates. Other fields may then be empty.
     """
     detector = instr_cfg['detector']
     rmat_d, tvec_d, chi, tvec_s = extract_detector_transformation(instr_cfg)
@@ -791,14 +656,11 @@ def make_reflection_patches(
     omega = np.zeros(len(tth_eta)) if omega is None else omega.ravel()
     full_angs = np.column_stack((tth_eta, omega))
 
+    shapes = (npdiv * np.ceil([tth_tol, eta_tol] /
+              np.minimum(np.degrees(ang_pixel_size), [tth_tol, eta_tol]))).astype(int)
+
     def grids() -> Iterator[tuple]:
-        for angles, pixel in zip(full_angs, ang_pixel_size):
-            ntth = int(
-                npdiv * np.ceil(tth_tol / float(min(np.degrees(pixel[0]), tth_tol)))
-            )
-            neta = int(
-                npdiv * np.ceil(eta_tol / float(min(np.degrees(pixel[1]), eta_tol)))
-            )
+        for angles, (ntth, neta) in zip(full_angs, shapes):
             offsets, connectivity = _reflection_grid(ntth, neta, tth_tol, eta_tol)
             vertices = angles + offsets
             centers = gutil.cellCentroids(vertices[:, :2], connectivity)
@@ -812,6 +674,30 @@ def make_reflection_patches(
             gutil.cellIndices(row_edges, xy[:, 1]),
             gutil.cellIndices(col_edges, xy[:, 0]),
         )
+
+    if (pixels_only and not full_output and distortion is None
+            and np.max(np.abs(beam.ravel() - [0., 0., -1.])) < 1e-15
+            and np.max(np.abs(rmat_c.T @ rmat_c - np.eye(3))) < 1e-14 and len(omega)):
+        # In the lab frame the scattered rays depend only on two-theta and eta.
+        # The crystal orientation cancels, and omega moves the ray origin.
+        origins = xfcapi.make_sample_rmat(chi, omega).reshape(-1, 3, 3) @ tvec_c.ravel()
+        origins = (origins + tvec_s.ravel() - tvec_d.ravel()) @ rmat_d
+        pixel_step = np.array([col_edges[1] - col_edges[0], row_edges[1] - row_edges[0]])
+        edge = np.array([col_edges[0], row_edges[0]])
+        scale = 1 + np.sum(np.abs(tvec_c)) + np.sum(np.abs(tvec_s)) + np.sum(np.abs(tvec_d))
+        error = 1e-10 * scale / min(abs(pixel_step))
+        for i, ((ntth, neta), angles, origin) in enumerate(zip(shapes, full_angs, origins)):
+            tth = angles[0] + np.radians(np.arange(ntth+1) * tth_tol / ntth - .5*tth_tol)
+            eta = angles[1] + np.radians(np.arange(neta+1) * eta_tol / neta - .5*eta_tol)
+            pixels = _planar_pixels(tth, eta, rmat_d, origin, pixel_step, edge, (nrows, ncols), error)
+            if pixels is None:
+                yield from make_reflection_patches(instr_cfg, tth_eta[i:i+1], ang_pixel_size[i:i+1],
+                    omega[i:i+1], tth_tol, eta_tol, rmat_c, tvec_c, npdiv, full_output=False)
+            else:
+                empty = np.empty(0)
+                yield ((tth[None, :], eta[:, None]), (empty, empty), empty, empty,
+                       (empty, empty), pixels)
+        return
 
     patches = grids() if full_output else list(grids())
     projected = None

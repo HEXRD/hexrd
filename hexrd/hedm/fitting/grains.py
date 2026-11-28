@@ -164,12 +164,13 @@ class GrainFitProblem:
         omega_period: np.ndarray | list[float] | None = None,
     ) -> np.ndarray:
         """Flatten detector-ordered (dx, dy, angular distance) rows for MINPACK."""
-        calculated = np.vstack(list(self.predict(parameters, omega_period).values()))
+        panels = self.predict(parameters, omega_period)
+        calculated = next(iter(panels.values())) if len(panels) == 1 else np.vstack(list(panels.values()))
         calculated[:, :2] -= self._measured[:, :2]
         calculated[:, 2] = rotations.angularDifference(
             calculated[:, 2], self._measured[:, 2]
         )
-        return calculated.flatten()
+        return calculated.ravel()
 
     def chisq(
         self,
@@ -245,10 +246,11 @@ def matchOmegas(
             + families
             + 'you may need to deselect this hkl family.'
         )
-    calculated = np.vstack([a[:, 2] for a in angles])
+    first, second = (a[:, 2] for a in angles)
     if omePeriod is not None:
         measured = rotations.mapAngle(measured, omePeriod)
-        calculated = np.vstack([rotations.mapAngle(a[:, 2], omePeriod) for a in angles])
-    differences = rotations.angularDifference(np.tile(measured, (2, 1)), calculated)
-    matched = np.argsort(differences, axis=0) == 0
-    return matched, calculated.T.flatten()[matched.T.flatten()]
+        first, second = rotations.mapAngle(first, omePeriod), rotations.mapAngle(second, omePeriod)
+    distances = rotations.angularDifference(measured, np.stack((first, second)))
+    # A stable two-way sort keeps solution zero on ties and sorts NaNs last.
+    choose_second = (distances[1] < distances[0]) | (np.isnan(distances[0]) & ~np.isnan(distances[1]))
+    return np.stack((~choose_second, choose_second)), np.where(choose_second, second, first)

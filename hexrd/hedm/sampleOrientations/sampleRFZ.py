@@ -1,4 +1,5 @@
-from array import array
+from collections import deque
+from typing import Callable
 
 import numpy as np
 import numba
@@ -10,154 +11,129 @@ from hexrd.core import constants
 
 
 @numba.njit(cache=True, nogil=True, parallel=True)
-def _sample_slab(pgnum, N, delta, shift, ap_2, first, stop):
-    side = 2 * N + 1
-    res = np.full(((stop - first) * side**2, 4), np.nan, dtype=np.float64)
-
-    for ii in prange(first, stop):
-        xx = (ii + shift) * delta
-        for jj in prange(-N, N + 1):
-            yy = (jj + shift) * delta
-            for kk in prange(-N, N + 1):
-                zz = (kk + shift) * delta
-                cu = np.array([xx, yy, zz])
-                ma = np.max(np.abs(cu))
-
-                if ma <= ap_2:
-                    ro = cu2ro(cu)
+def _layers(pgnum: int, limit: int, delta: float, shift: float, ap_2: float,
+            first: int, stop: int, paired: bool) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    cubic = constants.FZtypeArray[pgnum - 1] == 4
+    side = 2 * limit + 1
+    counts = np.zeros(stop - first, dtype=np.int64)
+    values = np.empty((len(counts), side**2, 4))
+    mirrors = np.empty((len(counts) if paired else 0, side**2, 4))
+    for slab in prange(len(counts)):
+        x = (first + slab + shift) * delta
+        reflect = cubic and shift == 0 and x != 0
+        quadrant = np.empty((limit + 1 if reflect else 0, limit + 1, 4))
+        if reflect:
+            for j in range(1, limit + 1):
+                for k in range(1, limit + 1):
+                    ro = cu2ro(np.array([x, j*delta, k*delta]))
                     if insideFZ(ro, pgnum):
-                        idx = (ii - first) * side**2 + (jj + N) * side + kk + N
-                        res[idx, :] = ro2qu(ro)
-    return res[~np.isnan(res[:, 0])]
+                        quadrant[j, k] = ro2qu(ro)
+                    else:
+                        quadrant[j, k, 0] = np.nan
+        count = 0
+        for j in range(-limit, limit + 1):
+            y = (j + shift) * delta
+            for k in range(-limit, limit + 1):
+                z = (k + shift) * delta
+                if reflect and j and k:
+                    q = quadrant[abs(j), abs(k)]
+                    if np.isnan(q[0]):
+                        continue
+                    if q[1] != 0 and q[2] != 0 and q[3] != 0:
+                        qy, qz = (-q[2] if j < 0 else q[2]), (-q[3] if k < 0 else q[3])
+                        values[slab, count] = q[0], q[1], qy, qz
+                        if paired:
+                            mirrors[slab, count] = q[0], -q[1], qy, qz
+                        count += 1
+                        continue
+                if max(abs(x), abs(y), abs(z)) <= ap_2:
+                    ro = cu2ro(np.array([x, y, z]))
+                    if insideFZ(ro, pgnum):
+                        values[slab, count] = ro2qu(ro)
+                        if paired and x != 0:
+                            # Compute coordinate planes directly to preserve signed zeros.
+                            mirrors[slab, count] = ro2qu(cu2ro(np.array([-x, y, z])))
+                        count += 1
+        counts[slab] = count
+    return values, mirrors, counts
 
 
-def _sample(pgnum, N, delta, shift, ap_2, progress=None):
-    # Compact bounded slabs instead of allocating the entire sampling cube.
-    step = max(numba.get_num_threads(), 1_048_576 // (2 * N + 1)**2)
-    values = array('d')
-    slabs = range(-N, N + 1, step)
-    for first in progress(slabs) if progress is not None else slabs:
-        slab = _sample_slab(pgnum, N, delta, shift, ap_2, first, min(first + step, N + 1))
-        if slab.size:
-            values.frombytes(memoryview(slab).cast('B'))
-    return np.frombuffer(values, dtype=np.float64).reshape(-1, 4)
+def _sample(pgnum: int, N: int, delta: float, shift: float, ap_2: float,
+            progress: Callable | None = None) -> np.ndarray:
+    # At half the cubochoric radius the rotation already exceeds the cubic bound
+    # 2 atan(sqrt(3) tan(pi/8)), including insideCubicFZ's tolerance.
+    cubic = constants.FZtypeArray[pgnum - 1] == 4 and delta > 0
+    limit = min(N, int(np.ceil(.5*ap_2/delta + abs(shift)))) if cubic else N
+    paired = cubic and shift == 0
+    step = max(numba.get_num_threads(), 1_048_576 // (2*limit+1)**2)
+    layers = range(0 if paired else -limit, limit+1, step)
+    slabs: deque[np.ndarray] = deque()
+    for first in progress(layers) if progress is not None else layers:
+        values, mirror, counts = _layers(pgnum, limit, delta, shift, ap_2,
+                                         first, min(first+step, limit+1), paired)
+        for i, count in enumerate(counts):
+            if count:
+                slabs.append(values[i, :count].copy())
+                if paired and first+i:
+                    slabs.appendleft(mirror[i, :count].copy())
+    return np.concatenate(slabs) if slabs else np.empty((0, 4))
 
 
 class sampleRFZ:
-    """This class samples the rodrigues fundamental zone
-    of a point group uniformly in the density sense and
-    returns a list of orientations which are spaced,
-    on an average, to the user specified angular spacing
-    @author Saransh Singh, LLNL
-    @date   11/28/2022 1.0 original
+    """Sample scalar-first quaternions in a point group's Rodrigues fundamental zone.
 
-     Note
-    ----
-    Details can be found in:
-    S. Singh and M. De Graef, "Orientation sampling for
-    dictionary-based diffraction pattern indexing methods".
-    MSMSE 24, 085013 (2016)
-
-    Attributes
-    ----------
-    pgnum: int
-        point group number of crystal
-    average_angular_spacing" float
-        average angular spacing of sampling (in degrees)
-
+    Uses the equal-volume cubochoric grid of Singh and De Graef (2016),
+    MSMSE 24, 085013. Spacing is in degrees. Default grids contain the origin,
+    and special grids sample cell midpoints. Setting a parameter regenerates
+    the orientations. An optional progress wrapper receives the slab iterator.
     """
 
-    def __init__(self, pgnum, sampling_type='default', average_angular_spacing=3.0,
-                 progress=None):
-        """__init__ method of the sampleRFZ class.
+    pgnum: int
+    sampling_type: str
+    avg_ang_spacing: float
 
-
-        Parameters
-        ----------
-        pgnum : int
-            point group number
-        sampling_type : str
-            default sampling with origin
-            special which is shifted to mid-points
-            of each cubochoric cell
-        average_angular_spacing : float
-            average angular spacing in degrees
-        progress : callable, optional
-            Iterable wrapper for reporting completed sampling batches.
-
-        """
-
+    def __init__(self, pgnum: int, sampling_type: str = 'default',
+                 average_angular_spacing: float = 3.0, progress: Callable | None = None) -> None:
         self._progress = progress
         self.ap_2 = constants.cuA_2
         self.pgnum = pgnum
         self.sampling_type = sampling_type
         self.avg_ang_spacing = average_angular_spacing
 
-    def sampling_N(self):
-        """Get the number of sampling steps in the cubochoric
-        cube based on the average angular spacing requested.
-        Uses eqns. 9 and 10 of S. Singh and M. De Graef MSMSE 24,
-        085013 (2016)
+    def sampling_N(self) -> np.int32:
+        """Number of cubochoric grid steps from Singh and De Graef, equations 9–10."""
+        scale, offset = {'default': (131.97049, .03732), 'special': (125.70471, .07127)}[
+            self.sampling_type.lower()]
+        return np.int32(np.rint(scale / (self.avg_ang_spacing - offset)))
 
-        """
-        if self.sampling_type.lower() == 'default':
-            return np.rint(131.97049 / (self.avg_ang_spacing - 0.03732)).astype(
-                np.int32
-            )
-        elif self.sampling_type.lower() == 'special':
-            return np.rint(125.70471 / (self.avg_ang_spacing - 0.07127)).astype(
-                np.int32
-            )
-
-    def sample(self):
-        self.orientations = _sample(self.pgnum, self.cubN, self.delta, self.shift, self.ap_2,
+    def sample(self) -> None:
+        self.orientations = _sample(self.pgnum, int(self.cubN), self.delta, self.shift, self.ap_2,
                                     self._progress)
 
-    def sample_if_possible(self):
+    def sample_if_possible(self) -> None:
         required_attributes = ('pgnum', 'avg_ang_spacing', 'sampling_type')
         if not all(hasattr(self, x) for x in required_attributes):
             return
 
         self.sample()
 
-    @property
-    def pgnum(self):
-        return self._pgnum
-
-    @pgnum.setter
-    def pgnum(self, pgn):
-        self._pgnum = pgn
-        self.sample_if_possible()
+    def __setattr__(self, name: str, value: object) -> None:
+        object.__setattr__(self, name, value)
+        if name in ('pgnum', 'sampling_type', 'avg_ang_spacing'):
+            self.sample_if_possible()
 
     @property
-    def sampling_type(self):
-        return self._sampling_type
-
-    @sampling_type.setter
-    def sampling_type(self, stype):
-        self._sampling_type = stype
-        self.sample_if_possible()
-
-    @property
-    def avg_ang_spacing(self):
-        return self._avg_ang_spacing
-
-    @avg_ang_spacing.setter
-    def avg_ang_spacing(self, ang):
-        self._avg_ang_spacing = ang
-        self.sample_if_possible()
-
-    @property
-    def cubN(self):
+    def cubN(self) -> np.int32:
         return self.sampling_N()
 
     @property
-    def shift(self):
+    def shift(self) -> float:
         if self.sampling_type == 'default':
             return 0.0
         elif self.sampling_type == 'special':
             return 0.5
+        raise ValueError(f'Unknown sampling type {self.sampling_type!r}')
 
     @property
-    def delta(self):
+    def delta(self) -> float:
         return self.ap_2 / self.cubN

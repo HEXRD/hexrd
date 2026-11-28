@@ -7,8 +7,7 @@ with the settings for find-orientations and fit-grains.
 import enum
 import os
 import threading
-from functools import lru_cache
-from typing import Any, Callable, Literal, Optional
+from typing import Any, Callable, Iterator, Literal, Optional
 
 import numpy as np
 from pydantic import Field, PositiveFloat, PositiveInt, NonNegativeFloat, TypeAdapter, field_validator
@@ -19,39 +18,26 @@ from hexrd.core.experiment import Beam, Experiment, ImageSeries, _pixel_chunks
 _FCH5_PARALLEL_MIN_PIXELS = 128 * 1024**2
 
 
-@lru_cache(maxsize=1)
-def _fch5_file(filename):
-    import h5py
-    import hdf5plugin  # Register the frame cache compression filters.
-
-    return h5py.File(filename, 'r')
-
-
-def _fch5_pixels(group, start, stop, shape, dtype, threshold):
+def _fch5_pixels(row: np.ndarray, col: np.ndarray, data: np.ndarray,
+                 shape: tuple[int, int], threshold: float | None) -> tuple[np.ndarray, np.ndarray]:
     from scipy.sparse import csr_array
 
-    indices = group['indices'][int(start):int(stop)]
-    data = group['data'][int(start):int(stop), 0].astype(dtype, copy=False)
-    canonical = indices.dtype.kind in 'iu'
+    canonical = row.dtype.kind in 'iu'
     if canonical:
-        if np.any(indices < 0) or np.any(indices >= shape):
+        if (np.any(row < 0) or np.any(col < 0)
+                or np.any(row >= shape[0]) or np.any(col >= shape[1])):
             raise ValueError('frame-cache pixel index is out of bounds')
-        ids = np.multiply(indices[:, 0], shape[1], dtype=np.int64)
-        ids += indices[:, 1]
-        canonical = np.all(ids[1:] > ids[:-1])
+        ids = np.multiply(row, shape[1], dtype=np.int64)
+        ids += col
+        canonical = bool(np.all(ids[1:] > ids[:-1]))
     if not canonical:
-        frame = csr_array((data, (indices[:, 0], indices[:, 1])), shape=shape, dtype=dtype).tocoo()
+        frame = csr_array((data, (row, col)), shape=shape, dtype=data.dtype).tocoo()
         ids, data = frame.row.astype(np.int64) * shape[1] + frame.col, frame.data
     if threshold is not None:
         data = data.astype(np.float64, copy=False)
         keep = ~(data < threshold)
         ids, data = ids[keep], data[keep]
     return ids, data
-
-
-def _read_fch5_frame(args):
-    index, filename, start, stop, shape, dtype, threshold = args
-    return index, _fch5_pixels(_fch5_file(filename), start, stop, shape, dtype, threshold)
 
 
 class _AdapterImageSeries(ImageSeries):
@@ -77,7 +63,8 @@ class _AdapterImageSeries(ImageSeries):
         self._images = None
         self._lock = threading.Lock()
 
-    def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
+    def pixel_chunks(self, row_of_frame: np.ndarray, max_pixels: int = 8_000_000,
+                     threshold: float | None = None) -> Iterator[tuple[np.ndarray, ...]]:
         from scipy.sparse import csr_array
         from hexrd.core.imageseries.imageseriesabc import ImageSeriesABC
         from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
@@ -90,42 +77,47 @@ class _AdapterImageSeries(ImageSeries):
             return
         adapter = getattr(self._series, '_adapter', None)
         if isinstance(adapter, FrameCacheImageSeriesAdapter) and adapter._style == 'fch5':
-            import multiprocessing as mp
+            from concurrent.futures import ThreadPoolExecutor
+            from hexrd.core.imageseries.load._fch5 import _column_reader, compact_frame
             import psutil
 
             with adapter._fch5_group_cm() as group:
                 frames = group['frame_ids'][()].reshape(-1, 2)
                 shape, dtype = tuple(adapter.shape), adapter.dtype
-                largest = max((int(stop) - int(start) for start, stop in frames), default=0)
-                budget = min(16 * 1024**3, psutil.virtual_memory().available // 4)
-                # Reserve space for decoded coordinates, weights, and IPC copies.
-                workers = min(self._max_workers, len(frames), max(1, budget // max(1, largest * 64)))
-                large = sum(int(stop) - int(start) for start, stop in frames) >= _FCH5_PARALLEL_MIN_PIXELS
-                if workers > 1 and large and isinstance(adapter._fname, (str, os.PathLike)):
-                    activity(f'Reading {self.panel} with {workers} FCH5 decoder processes')
-                    ordered = len(np.unique(row_of_frame)) != len(row_of_frame)
-                    with mp.get_context('spawn').Pool(workers) as pool:
-                        for first in range(0, len(frames), workers):
-                            jobs = [(i, os.fspath(adapter._fname), *frames[i], shape, dtype, threshold)
-                                    for i in range(first, min(first + workers, len(frames)))]
-                            results = (pool.imap if ordered else pool.imap_unordered)(_read_fch5_frame, jobs)
-                            for _ in jobs:
-                                while True:
-                                    check_cancelled()
-                                    try:
-                                        i, (ids, data) = results.next(timeout=0.1)
-                                        break
-                                    except mp.TimeoutError:
-                                        pass
-                                yield ids, data.astype(np.float64, copy=False), np.array([0, len(ids)]), row_of_frame[i:i+1]
-                    return
+                read_data, read_indices = _column_reader(group['data']), _column_reader(group['indices'])
 
-                def pixels():
-                    for start, stop in frames:
-                        check_cancelled()
-                        yield _fch5_pixels(group, start, stop, shape, dtype, threshold)
+                def read(bounds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+                    start, stop = map(int, bounds)
+                    row, col = read_indices(start, stop, 0), read_indices(start, stop, 1)
+                    weights = read_data(start, stop, 0).astype(dtype, copy=False)
+                    if (threshold is not None and np.isfinite(threshold) and dtype == np.float64 and row.dtype.kind in 'iu'
+                            and row.dtype.isnative and max(*shape, stop - start) < 2**31):
+                        # compact_frame uses a strict cut. Map histograms include equality.
+                        compact = compact_frame(weights, row, col, *shape, np.nextafter(threshold, -np.inf))
+                        if compact is not None:
+                            weights, cols, ptr = compact
+                            ids = np.repeat(np.arange(shape[0], dtype=np.int64) * shape[1], np.diff(ptr))
+                            return ids + cols, weights
+                    return _fch5_pixels(row, col, weights, shape, threshold)
 
-                yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
+                lengths = frames[:, 1] - frames[:, 0]
+                largest = max(1, int(lengths.max(initial=0)))
+                if self._max_workers > 1 and lengths.sum() >= _FCH5_PARALLEL_MIN_PIXELS:
+                    workers = max(1, min(12, len(frames), os.cpu_count() or 1,
+                                         psutil.virtual_memory().available // (64 * largest)))
+                    activity(f'Reading {self.panel} with {workers} FCH5 decoder threads')
+                    with ThreadPoolExecutor(workers) as pool:
+                        for first in range(0, len(frames), workers * 2):
+                            batch = frames[first:first + workers * 2]
+                            for i, (ids, vals) in enumerate(pool.map(read, batch), first):
+                                check_cancelled()
+                                yield ids, vals.astype(np.float64, copy=False), np.array([0, len(ids)]), row_of_frame[i:i+1]
+                else:
+                    def serial() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                        for bounds in frames:
+                            check_cancelled()
+                            yield read(bounds)
+                    yield from _pixel_chunks(serial(), row_of_frame, max_pixels)
             return
 
         def sparse_frame(series: ImageSeriesABC, i: int) -> csr_array:
@@ -144,7 +136,7 @@ class _AdapterImageSeries(ImageSeries):
                 return series._framelist[i]
             return csr_array(series[i])
 
-        def pixels():
+        def pixels() -> Iterator[tuple[np.ndarray, np.ndarray]]:
             for i in range(len(self)):
                 check_cancelled()
                 frame = sparse_frame(self._series, i)
