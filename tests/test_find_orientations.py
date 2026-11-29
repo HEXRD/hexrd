@@ -17,7 +17,7 @@ from hexrd.core.experiment import Detector, ImageSeries
 from hexrd.core.extensions import transforms as native
 from hexrd.core.material.material_data import PlaneData, load_plane_data_cached
 from hexrd.core.utils.npz import _NpzReader, _read_array
-from hexrd.hedm.experiment import HedmExperiment, SeedSearch
+from hexrd.hedm.experiment import HedmExperiment, Omega, SeedSearch
 from hexrd.hedm.find_orientations import (
     _cached_panel_bin_data, _hit_status_maps, _load_or_generate_fibers, _pack_hit_status,
     _resolve_active_rings,
@@ -84,11 +84,17 @@ def test_scoring_uses_map_omega_period(multiruby_experiment: HedmExperiment) -> 
 
     # Each half of this nearly 0..360-degree scan must contribute to scoring.
     original = maps.ring_maps.copy()
-    for half in np.array_split(np.arange(len(maps.omegas)), 2):
+    settings = experiment.find_orientations
+    first_half = (maps.omega_edges[0], maps.omega_edges[len(maps.omegas) // 2])
+    for i, half in enumerate(np.array_split(np.arange(len(maps.omegas)), 2)):
+        experiment.find_orientations = settings
         maps.ring_maps = original.copy()
         maps.ring_maps[:, half] = 0
         scores = score_orientations(experiment, plane_data, maps, quats)
         np.testing.assert_allclose(scores, 0.5, atol=0.01)
+        experiment.find_orientations = replace(settings, omega=replace(settings.omega, scoring_range=first_half))
+        restricted = score_orientations(experiment, plane_data, maps, quats)
+        np.testing.assert_allclose(restricted, i, atol=0.01)
 
 
 @pytest.fixture(scope='module')
@@ -201,7 +207,7 @@ def test_cancelled_map_write_preserves_existing_archive(tmp_path, monkeypatch):
                             laue_group='Oh', wavelength=0.1, strain_magnitude=0.,
                             master_hkl_ids=np.array([0]), hkls=np.array([[1, 1, 1]]),
                             exclusions=np.array([False]))
-    maps = SimpleNamespace(ring_maps=np.ones((1, 1, 1)), eta_edges=np.array([0., 1.]),
+    maps = SimpleNamespace(ring_maps=np.ones((1, 1, 1)), eta_edges=np.array([0., 1.]), masked_eta_bins=None,
                            ring_ids=np.array([0]), omegas=np.array([0.]), omega_edges=np.array([0., 1.]))
     dashboard = Dashboard()
 
@@ -894,6 +900,37 @@ def test_shared_ring_histogram_matches_numpy(ranges):
             np.testing.assert_array_equal(result[r, 0], expected)
 
 
+@pytest.mark.parametrize('count_masked', [False, True])
+def test_masked_eta_bins_preserve_signal_and_off_panel_gaps(count_masked: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hexrd.hedm import eta_omega as fo
+
+    tth = np.array([[1., 1., 1., 3.]])
+    eta = np.array([[0., .5, 1., 2.]])
+    valid = np.array([[True, False, False, True]])
+    edges, rings = np.arange(4.), np.array([[.5, 1.5]])
+    ids, values = np.arange(4), np.array([7., 9999., 9999., 9.])
+    offsets, rows = np.array([0, 4]), np.array([0])
+    expected = np.array([[[7., 0. if count_masked else np.nan, np.nan]]])
+
+    panel = SimpleNamespace(pixel_angles=lambda: (tth, eta), panel_buffer=valid, shape=tth.shape)
+    plan, coverage = fo._histogram_plan(panel, rings, edges, count_masked)
+    output = np.full(expected.shape, np.nan)
+    plan.accumulate(ids, values, offsets, rows, 0., coverage, output)
+    np.testing.assert_array_equal(output, expected)
+    missing = values.copy()
+    missing[0] = np.nan
+    output.fill(np.nan)
+    plan.accumulate(ids, missing, offsets, rows, 0., coverage, output)
+    np.testing.assert_array_equal(output, [[[np.nan, expected[0, 0, 1], np.nan]]])
+
+    monkeypatch.setattr(fo, '_panel_pixel_angles', lambda *args: (tth.ravel(), eta.ravel()))
+    detector = SimpleNamespace(buffer=valid, buffer_mask=valid)
+    bins, masks, coverage = fo._panel_bin_data(detector, np.array([0., 0., -1.]), rings, edges, count_masked)
+    output = np.where(coverage[:, None, :], 0., np.nan)
+    fo._bin_pixels(offsets, ids, values, rows, masks[0], bins, 0., output)
+    np.testing.assert_array_equal(output, expected)
+
+
 def test_geometry_cache_invalidates_inputs(tmp_path, monkeypatch):
     import hexrd.hedm.eta_omega as fo
 
@@ -920,6 +957,8 @@ def test_geometry_cache_invalidates_inputs(tmp_path, monkeypatch):
     assert len(calls) == 2
     _cached_panel_bin_data(experiment, 'p', ranges + 0.01, edges)
     assert len(calls) == 3
+    _cached_panel_bin_data(experiment, 'p', ranges + 0.01, edges, count_masked=True)
+    assert len(calls) == 4
 
 
 @pytest.mark.parametrize('unsorted', [False, True])
@@ -1161,7 +1200,7 @@ def test_dashboard_progress_preserves_scores(tmp_path, monkeypatch, workers):
                             B=args[2], wavelength=args[3])
     settings = SimpleNamespace(threshold=args[14],
         eta=SimpleNamespace(range=args[7].reshape(-1, 2), tolerance=2*np.pi/32),
-        omega=SimpleNamespace(period=np.array([-np.pi, np.pi]), tolerance=4*np.pi/21))
+        omega=Omega(period=np.array([-np.pi, np.pi]), tolerance=4*np.pi/21))
     experiment = SimpleNamespace(find_orientations=settings, max_workers=workers,
         beam=SimpleNamespace(vector=args[4]), analysis_dir=str(tmp_path / 'quiet'))
     quiet = io.StringIO()
@@ -1352,7 +1391,7 @@ def test_scoring_caches_invalidate_maps_threshold_and_geometry(tmp_path, monkeyp
     current.wavelength *= 2
     settings = SimpleNamespace(threshold=args[14],
         eta=SimpleNamespace(range=args[7].reshape(-1, 2), tolerance=2*np.pi/32),
-        omega=SimpleNamespace(period=np.array([-np.pi, np.pi]), tolerance=4*np.pi/21))
+        omega=Omega(period=np.array([-np.pi, np.pi]), tolerance=4*np.pi/21))
     experiment = SimpleNamespace(find_orientations=settings, max_workers=1,
         beam=SimpleNamespace(vector=args[4]), analysis_dir=str(tmp_path))
     predict = native.scoreOrientations

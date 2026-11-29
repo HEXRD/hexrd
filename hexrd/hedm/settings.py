@@ -9,7 +9,7 @@ from typing import Annotated, Any, Callable, Literal, Optional
 
 import numpy as np
 from pydantic import (
-    BeforeValidator, Field, NonNegativeFloat, PositiveFloat, PositiveInt, TypeAdapter,
+    BeforeValidator, Field, FiniteFloat, NonNegativeFloat, PositiveFloat, PositiveInt, TypeAdapter,
     field_validator,
 )
 from pydantic.dataclasses import dataclass
@@ -45,6 +45,9 @@ def _hkl_array(value: Any, key: str) -> Optional[np.ndarray]:
     return hkls
 
 
+MaskedEtaBins = Literal['exclude', 'zero']
+
+
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
 class OrientationMaps:
     threshold: float | None
@@ -54,6 +57,7 @@ class OrientationMaps:
     file: Optional[str]                 # maps cache; None -> default path
     filter_maps: bool                   # subtract each eta column's median
     filter_fwhm: Optional[float]        # additionally LoG-filter, this FWHM in pixels
+    masked_eta_bins: MaskedEtaBins = 'exclude'  # coverage for fully buffered on-panel bins
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> 'OrientationMaps':
@@ -76,7 +80,8 @@ class OrientationMaps:
                    _hkl_array(d.get('active_hkls'), 'active_hkls'),
                    float(d.get('eta_step', 0.25)), d.get('file'),
                    filter_maps,
-                   None if filter_fwhm is None else float(filter_fwhm))
+                   None if filter_fwhm is None else float(filter_fwhm),
+                   masked_eta_bins=d.get('masked_eta_bins', 'exclude'))
 
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
@@ -142,6 +147,14 @@ class DirectSearch:
 class Omega:
     tolerance: float           # radians
     period: np.ndarray         # radians
+    scoring_range: tuple[FiniteFloat, FiniteFloat] | None = None  # radians, measured span by default
+
+    @field_validator('scoring_range')
+    @classmethod
+    def validate_scoring_range(cls, span: tuple[float, float] | None) -> tuple[float, float] | None:
+        if span is not None and not 0 < span[1] - span[0] <= 2 * np.pi + 1e-12:
+            raise ValueError('omega scoring_range must increase and span at most 360 degrees')
+        return span
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> 'Omega':
@@ -149,7 +162,9 @@ class Omega:
         if not np.isclose(abs(period[1] - period[0]), 2 * np.pi,
                           rtol=0, atol=1e-8):
             raise ValueError('omega period range must be 360 degrees')
-        return cls(np.radians(d.get('tolerance', 0.5)), period)
+        span = d.get('scoring_range')
+        return cls(np.radians(d.get('tolerance', 0.5)), period,
+                   scoring_range=None if span is None else np.radians(span))
 
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})

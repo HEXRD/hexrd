@@ -308,6 +308,10 @@ def test_orientation_maps_from_dict():
     assert om.active_hkls is None and om.file is None
     assert om.eta_step == 0.25
     assert om.filter_maps is False and om.filter_fwhm is None
+    assert om.masked_eta_bins == 'exclude'
+    assert OrientationMaps.from_dict({'masked_eta_bins': 'zero'}).masked_eta_bins == 'zero'
+    with pytest.raises(ValueError, match='masked_eta_bins'):
+        OrientationMaps.from_dict({'masked_eta_bins': 'include'})
 
     # a null threshold (as in the DAC example configs) means no thresholding
     assert OrientationMaps.from_dict({'threshold': None}).threshold == 0.0
@@ -322,6 +326,15 @@ def test_orientation_maps_from_dict():
     assert OrientationMaps.from_dict({'filter_maps': None}).filter_maps is False
     with pytest.raises(ValueError, match='filter_maps: true'):
         OrientationMaps.from_dict({'filter_fwhm': 2.0})
+
+
+def test_omega_scoring_range() -> None:
+    assert Omega.from_dict({}).scoring_range is None
+    np.testing.assert_allclose(Omega.from_dict({'scoring_range': [-90, 270]}).scoring_range,
+                               [-np.pi / 2, 3 * np.pi / 2])
+    for invalid in ([0], [90, 90], [90, 0], [0, 361], [0, np.nan]):
+        with pytest.raises(ValueError, match='scoring_range'):
+            Omega.from_dict({'scoring_range': invalid})
 
 
 def test_seed_search_from_dict():
@@ -1133,6 +1146,21 @@ def test_experiment_preserves_saved_material_selection(
              ring_ids=stale.ring_ids, eta_step=stale.eta_step)
     maps = load_or_build_eta_omega_maps(experiment, actual)
     np.testing.assert_array_equal(maps.ring_ids, np.arange(len(actual.unexcluded_hkls)))
+
+
+def test_automatic_maps_follow_mask_policy(synthetic_config: Path, ruby_materials_file: str) -> None:
+    from hexrd.core.material.material_data import Material
+    from hexrd.hedm.eta_omega import load_or_build_eta_omega_maps
+
+    experiment = HedmExperiment(str(synthetic_config))
+    plane = Material('ruby', ruby_materials_file, dmin=1.6, beam_energy=80.).plane_data
+    options = experiment.config['find_orientations']['orientation_maps']
+    for policy in ('exclude', 'zero', 'zero', 'exclude'):
+        options['masked_eta_bins'] = policy
+        maps = load_or_build_eta_omega_maps(experiment, plane)
+        assert (maps.masked_eta_bins or 'exclude') == policy
+        with np.load(experiment.eta_ome_maps_file) as archive:
+            assert ('masked_eta_bins' in archive.files) == (policy == 'zero')
 
 
 def test_staged_map_builder_rejects_nonplanar_panels(synthetic_config: Path) -> None:

@@ -17,7 +17,8 @@ from hexrd.core.material.material_data import PlaneData, load_plane_data_cached
 from hexrd.core.utils.concurrent import map_buffered
 from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache
 from hexrd.hedm.experiment import HedmExperiment, _AdapterImageSeries
-from hexrd.hedm._progress import activity, check_cancelled, progress_bar, report_hkls, stage
+from hexrd.hedm._progress import activity, check_cancelled, diagnostic, progress_bar, report_hkls, stage
+from hexrd.hedm.settings import MaskedEtaBins
 
 if TYPE_CHECKING:
     from _typeshed import ReadableBuffer
@@ -38,6 +39,7 @@ class EtaOmegaMaps:
     ring_ids: np.ndarray          # (n_rings,) index among the non-excluded hkls
     eta_step: float               # radians
     plane_data: PlaneData | None = None  # crystallography stored with legacy maps
+    masked_eta_bins: MaskedEtaBins | None = None  # untagged archives retain their own coverage
 
 
 @dataclass(config={'arbitrary_types_allowed': True})
@@ -112,11 +114,16 @@ def load_or_build_eta_omega_maps(experiment: HedmExperiment, plane_data: PlaneDa
         activity('Loading saved maps')
         maps = _load_eta_omega_maps(path, plane_data,
                                     experiment.active_material.two_theta_width, source_cache)
-        plane_data = maps.plane_data or plane_data
-        if np.any((maps.ring_ids < 0) | (maps.ring_ids >= len(plane_data.unexcluded_hkls))):
-            maps = load_or_build_eta_omega_maps(experiment, plane_data, clean=True)
+        map_plane = maps.plane_data or plane_data
+        # A named archive supplies its own coverage.
+        changed_coverage = (om.file is None
+                            and (maps.masked_eta_bins or 'exclude') != om.masked_eta_bins)
+        if changed_coverage or np.any((maps.ring_ids < 0)
+                                      | (maps.ring_ids >= len(map_plane.unexcluded_hkls))):
+            maps = load_or_build_eta_omega_maps(
+                experiment, plane_data if changed_coverage else map_plane, clean=True)
         else:
-            report_hkls('Map', plane_data.unexcluded_hkls[maps.ring_ids])
+            report_hkls('Map', map_plane.unexcluded_hkls[maps.ring_ids])
     _filter_maps(maps, om.filter_maps, om.filter_fwhm)
     return maps
 
@@ -176,6 +183,7 @@ def build_eta_omega_maps(experiment: HedmExperiment,
     """
     _validate_planar_detectors(experiment)
     fo = experiment.find_orientations
+    diagnostic('Masked eta bins', fo.orientation_maps.masked_eta_bins)
 
     ring_ids, two_theta_ranges = _map_rings(experiment, plane_data)
     report_hkls('Map', plane_data.unexcluded_hkls[ring_ids])
@@ -287,8 +295,8 @@ def build_eta_omega_maps(experiment: HedmExperiment,
 
     eta_centers = eta_edges[:2] + 0.5 * eta_step
     eta_step = float(eta_centers[1] - eta_centers[0])
-    return EtaOmegaMaps(ring_maps, eta_edges, omega_edges, omegas, period,
-                        two_theta_ranges, ring_ids, eta_step)
+    return EtaOmegaMaps(ring_maps, eta_edges, omega_edges, omegas, period, two_theta_ranges,
+                        ring_ids, eta_step, masked_eta_bins=fo.orientation_maps.masked_eta_bins)
 
 
 def _direct_sum_safe(series: Image, panel_count: int) -> bool:
@@ -302,12 +310,13 @@ def _iter_panel_bins(experiment: HedmExperiment, active: list[Image], two_theta_
                      eta_edges: np.ndarray) -> Iterator[tuple[Image, tuple]]:
     panels = (experiment.instrument.detectors
               if any(not _direct_sum_safe(series, len(active)) for series in active) else None)
+    count_masked = experiment.find_orientations.orientation_maps.masked_eta_bins == 'zero'
 
     def load(series: Image) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray, _RingHistograms | None]:
         if panels is None:
             return (*_cached_panel_bin_data(
-                experiment, series.panel, two_theta_ranges, eta_edges), None)
-        plan, coverage = _histogram_plan(panels[series.panel], two_theta_ranges, eta_edges)
+                experiment, series.panel, two_theta_ranges, eta_edges, count_masked), None)
+        plan, coverage = _histogram_plan(panels[series.panel], two_theta_ranges, eta_edges, count_masked)
         return None, None, coverage, plan
 
     if experiment.max_workers == 1:
@@ -326,6 +335,7 @@ class _RingHistograms:
     pixels: int
     blocks: list[list[tuple[np.ndarray, np.ndarray]]]
     lookups: list[np.ndarray]
+    masked_only: np.ndarray | None = None
 
     def accumulate(self, ids: np.ndarray, values: np.ndarray, offsets: np.ndarray,
                    rows: np.ndarray, threshold: float, coverage: np.ndarray,
@@ -354,6 +364,8 @@ class _RingHistograms:
                             cumulative[ring] += native._histogramPrefix(weights, ordered, cuts)
                 counts = np.diff(cumulative, axis=1)
                 weights[pixels] = 0.
+                if self.masked_only is not None:
+                    counts[self.masked_only] = 0.  # A NaN elsewhere in the prefix sum cannot reach these bins.
             valid = coverage & ~np.isnan(counts)
             target = ring_maps[:, row]
             previous = target[valid]
@@ -361,7 +373,7 @@ class _RingHistograms:
 
 
 def _histogram_plan(panel: InstrumentPanel, two_theta_ranges: np.ndarray,
-                    eta_edges: np.ndarray) -> tuple[_RingHistograms, np.ndarray]:
+                    eta_edges: np.ndarray, count_masked: bool = False) -> tuple[_RingHistograms, np.ndarray]:
     """Precompute weighted-histogram ordering and share one pixel lookup across disjoint rings."""
     from hexrd.core.utils.panel_buffer import panel_buffer_as_2d_array
 
@@ -369,6 +381,7 @@ def _histogram_plan(panel: InstrumentPanel, two_theta_ranges: np.ndarray,
     buffer = panel_buffer_as_2d_array(panel).ravel()
     rings, bins = len(two_theta_ranges), len(eta_edges) - 1
     coverage = np.zeros((rings, bins), dtype=bool)
+    masked_only = np.zeros_like(coverage) if count_masked else None
     ordered_ranges = two_theta_ranges[np.argsort(two_theta_ranges[:, 0])]
     disjoint = np.all(ordered_ranges[:-1, 1] < ordered_ranges[1:, 0])
     nlookups, width = (1, rings*bins) if disjoint else (rings, bins)
@@ -377,7 +390,10 @@ def _histogram_plan(panel: InstrumentPanel, two_theta_ranges: np.ndarray,
                if rings and tth.size >= 65536 and tth.size*nlookups*dtype.itemsize <= 512*1024**2 else [])
     plans = []
     for ring, (lo, hi) in enumerate(two_theta_ranges):
-        pixels = np.flatnonzero((tth >= lo) & (tth <= hi) & buffer)
+        in_ring = (tth >= lo) & (tth <= hi)
+        if masked_only is not None:
+            masked_only[ring] = np.histogram(eta[in_ring & ~buffer], bins=eta_edges)[0] > 0
+        pixels = np.flatnonzero(in_ring & buffer)
         plan = []
         for first in range(0, len(pixels), 65536):  # NumPy's histogram block size.
             ids = pixels[first:first + 65536]
@@ -392,7 +408,10 @@ def _histogram_plan(panel: InstrumentPanel, two_theta_ranges: np.ndarray,
                 lookups[0 if disjoint else ring][ordered[cuts[0]:cuts[-1]]] = np.repeat(
                     np.arange(offset + 1, offset + bins + 1), np.diff(cuts))
         plans.append(plan)
-    return _RingHistograms(tth.size, plans, lookups), coverage
+    if masked_only is not None:
+        masked_only &= ~coverage
+        coverage |= masked_only
+    return _RingHistograms(tth.size, plans, lookups, masked_only), coverage
 
 
 def _omega_grid(image_series: Image) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
@@ -442,11 +461,14 @@ def _save_eta_omega_maps(maps: EtaOmegaMaps, path: str,
     with tempfile.TemporaryDirectory(dir=os.path.dirname(path) or '.') as directory:
         temporary = os.path.join(directory, 'maps.npz')
         with Writer(io.FileIO(temporary, 'w')) as stream:
-            np.savez_compressed(
-                stream, dataStore=_intensities(maps), etas=maps.eta_edges[:-1] + 0.5 * eta_step,
+            arrays: dict[str, Any] = dict(
+                dataStore=_intensities(maps), etas=maps.eta_edges[:-1] + 0.5 * eta_step,
                 etaEdges=maps.eta_edges, iHKLList=plane_data.master_hkl_ids[maps.ring_ids],
                 omegas=maps.omegas, omeEdges=maps.omega_edges, planeData_args=args,
                 planeData_hkls=plane_data.hkls.T, planeData_excl=plane_data.exclusions)
+            if maps.masked_eta_bins == 'zero':
+                arrays['masked_eta_bins'] = 'zero'
+            np.savez_compressed(stream, **arrays)
         check_cancelled()
         os.replace(temporary, path)
 
@@ -476,6 +498,7 @@ def _load_eta_omega_maps(path: str, plane_data: PlaneData,
 
     with _NpzReader(path) as d:
         legacy = 'dataStore' in d
+        masked_eta_bins = d['masked_eta_bins'].item() if 'masked_eta_bins' in d else None
         if legacy:  # legacy hexrd archive
             plane_data = (load_plane_data_cached(
                 path, os.path.join(os.path.dirname(source_cache), 'map-plane-data.npz'),
@@ -498,7 +521,7 @@ def _load_eta_omega_maps(path: str, plane_data: PlaneData,
             eta_step = float(d['eta_step'])
     maps = _LazyEtaOmegaMaps(read_maps, eta_edges, omega_edges, omegas, period,
                              two_theta_ranges, ring_ids, eta_step,
-                             plane_data if legacy else None)
+                             plane_data if legacy else None, masked_eta_bins)
     if lazy and cached is not None:
         maps._content_key = str(cached['content_key'])
     else:
@@ -556,8 +579,10 @@ def _panel_pixel_angles(detector: Detector, beam_vector: np.ndarray) -> tuple[np
     return ptth, peta
 
 
-def _panel_bin_data(detector: Detector, beam_vector: np.ndarray, two_theta_ranges: np.ndarray,
-                    eta_edges: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _panel_bin_data(
+        detector: Detector, beam_vector: np.ndarray, two_theta_ranges: np.ndarray,
+        eta_edges: np.ndarray, count_masked: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return per-pixel eta bins, packed ring masks, and per-ring eta coverage.
 
     Ring ranges and eta edges are in radians.
@@ -569,14 +594,20 @@ def _panel_bin_data(detector: Detector, beam_vector: np.ndarray, two_theta_range
     eta_bin = np.minimum(
         np.searchsorted(eta_edges, peta, side='right') - 1, n_eta - 1)
     eta_bin[(peta < eta_edges[0]) | (peta > eta_edges[-1]) | np.isnan(peta)] = -1
-    if detector.buffer is not None:
-        eta_bin[~detector.buffer_mask.ravel()] = -1
+    masked = ~detector.buffer_mask.ravel() if detector.buffer is not None else None
+    if masked is not None and not count_masked:
+        eta_bin[masked] = -1
     masks, coverage = native._ringMasks(ptth, eta_bin, two_theta_ranges, n_eta)
+    if masked is not None and count_masked:
+        masks[:, masked] = 0  # Retain geometric coverage while discarding every masked intensity.
+        eta_bin[masked] = -1
     return eta_bin, masks, coverage
 
 
-def _cached_panel_bin_data(experiment: HedmExperiment, panel: str, two_theta_ranges: np.ndarray,
-                           eta_edges: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _cached_panel_bin_data(
+        experiment: HedmExperiment, panel: str, two_theta_ranges: np.ndarray,
+        eta_edges: np.ndarray, count_masked: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Reuse geometry across scans while still rebuilding maps from live pixels."""
     from dataclasses import asdict
     import hashlib
@@ -601,8 +632,8 @@ def _cached_panel_bin_data(experiment: HedmExperiment, panel: str, two_theta_ran
             sources.append(Path(inspect.getfile(mapping_type)))
         except TypeError:
             return _panel_bin_data(detector, experiment.beam.vector,
-                                   two_theta_ranges, eta_edges)
-    key = fingerprint(asdict(detector),
+                                   two_theta_ranges, eta_edges, count_masked)
+    key = fingerprint(dict(detector=asdict(detector), count_masked=count_masked),
                       arrays=(experiment.beam.vector, two_theta_ranges, eta_edges),
                       files=sources, packages=('numpy',))
     name = hashlib.sha256(panel.encode()).hexdigest()[:16]
@@ -612,7 +643,7 @@ def _cached_panel_bin_data(experiment: HedmExperiment, panel: str, two_theta_ran
         return saved['eta_bin'], saved['ring_masks'], saved['coverage']
 
     eta_bin, masks, coverage = _panel_bin_data(
-        detector, experiment.beam.vector, two_theta_ranges, eta_edges)
+        detector, experiment.beam.vector, two_theta_ranges, eta_edges, count_masked)
     eta_bin = eta_bin.astype(np.int32)
     save_array_cache(path, key, compressed=True, eta_bin=eta_bin,
                      ring_masks=masks, coverage=coverage)

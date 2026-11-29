@@ -8,7 +8,7 @@ from hexrd.core import constants as const, rotations
 from hexrd.core.extensions import transforms as native
 from hexrd.core.material.material_data import PlaneData
 from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache
-from hexrd.hedm._progress import activity, progress_bar, report_hkls, stage
+from hexrd.hedm._progress import activity, diagnostic, progress_bar, report_hkls, stage
 from hexrd.hedm.eta_omega import EtaOmegaMaps, _cache_dir, _intensities, _map_key
 from hexrd.hedm.experiment import HedmExperiment
 
@@ -66,8 +66,9 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
                        maps: EtaOmegaMaps, q_fibers: np.ndarray) -> np.ndarray:
     """Return completeness scores for (4, n) trial quaternions.
 
-    This is the historical paintGrid algorithm, evaluated in bounded parallel
-    batches against eta-omega maps.
+    Evaluate paintGrid against eta-omega maps in bounded batches. An explicit
+    omega scoring range selects reflection centers. Each center uses the
+    configured eta and omega tolerances on the measured maps.
     """
     plane_data = getattr(maps, 'plane_data', None) or plane_data
     fo = experiment.find_orientations
@@ -84,9 +85,9 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
     eta_ranges = fo.eta.range
     ome_offset = maps.omega_edges.min()
     valid_eta = normalize_ranges(eta_ranges[:, 0], eta_ranges[:, 1], -np.pi)
-    valid_ome = normalize_ranges(
-        np.array([maps.omega_edges.min()]),
-        np.array([maps.omega_edges.max()]), ome_offset)
+    start, stop = fo.omega.scoring_range or (ome_offset, maps.omega_edges.max())
+    diagnostic('Scoring omega', f'{np.degrees(start):g} to {np.degrees(stop):g} deg')
+    valid_ome = normalize_ranges(np.array([start]), np.array([stop]), ome_offset)
     dpix_ome = int(round(
         fo.omega.tolerance / abs(maps.omega_edges[1] - maps.omega_edges[0])))
     dpix_eta = int(round(

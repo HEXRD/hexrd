@@ -4,10 +4,14 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from hexrd.hedm.config._section import Section, Setting, setting, subsection
+
+if TYPE_CHECKING:
+    from hexrd.hedm.settings import MaskedEtaBins
 
 logger = logging.getLogger('hexrd.config')
 seed_search_methods = {
@@ -41,6 +45,7 @@ class _AngularSection(Section):
 
 class OmegaConfig(_AngularSection):
     prefix = 'find_orientations:omega'
+    scoring_range: Setting[list[float] | None] = setting('scoring_range', None)
 
     @property
     def period(self) -> list[float] | np.ndarray:
@@ -102,6 +107,7 @@ class SeedSearchConfig(Section):
 
 class OrientationMapsConfig(Section):
     prefix = 'find_orientations:orientation_maps'
+    masked_eta_bins: Setting[MaskedEtaBins] = setting('masked_eta_bins', 'exclude')
     bin_frames: Setting[int] = setting('bin_frames', 1)
     eta_step: Setting[float] = setting('eta_step', 0.25)
     threshold: Setting[int] = setting('threshold')
