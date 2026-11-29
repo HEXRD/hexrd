@@ -13,10 +13,7 @@ from hexrd.hedm._progress import Dashboard, stage
 from hexrd.hedm.cli import analysis_log, analysis_parser, logger, profile_run, run_cli
 
 descr = 'Process rotation image series to find grain orientations'
-example = """
-examples:
-    hexrd find-orientations configuration.yml
-"""
+example = "\nexamples:\n    hexrd find-orientations configuration.yml\n"
 
 
 def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
@@ -25,21 +22,8 @@ def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
         clean_help='overwrites existing analysis, including cached eta-omega maps',
         epilog='Interactive terminals show a live stage dashboard; redirected output uses plain logs.',
     )
-    p.add_argument(
-        '--hkls',
-        metavar='HKLs',
-        type=str,
-        default=None,
-        help="""\
-          list hkl entries in the materials file to use for fitting;
-          if None, defaults to list specified in the yml file""",
-    )
-    p.add_argument(
-        '--study',
-        type=int,
-        default=None,
-        help='apply the Nth study overlay of a multi-document config',
-    )
+    p.add_argument('--hkls', metavar='HKLs', help='comma-separated material HKL IDs; defaults to the YAML selection')
+    p.add_argument('--study', type=int, help='apply the Nth study overlay of a multi-document config')
     p.set_defaults(func=execute)
 
 
@@ -54,23 +38,14 @@ def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
         logger.info('=== begin find-orientations ===')
 
         with stage('Configuration'):
-            experiment = HedmExperiment(
-                args.yml,
-                study=getattr(args, 'study', None),
-                working_dir=os.getcwd(),
-                new_file_placement=False,
-            )
+            experiment = HedmExperiment(args.yml, study=getattr(args, 'study', None), working_dir=os.getcwd())
             hkls = getattr(args, 'hkls', None)
             if isinstance(hkls, str):
                 hkls = [int(i) for i in hkls.split(',') if i]
             if hkls:
                 fo = experiment.find_orientations
-                experiment.find_orientations = replace(
-                    fo,
-                    orientation_maps=replace(
-                        fo.orientation_maps, active_hkls=np.asarray(hkls, dtype=int)
-                    ),
-                )
+                maps = replace(fo.orientation_maps, active_hkls=np.asarray(hkls, dtype=int))
+                experiment.find_orientations = replace(fo, orientation_maps=maps)
 
             accepted = experiment.accepted_orientations_file
             if os.path.exists(accepted) and not (args.force or args.clean):

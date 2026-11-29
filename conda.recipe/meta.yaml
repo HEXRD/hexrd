@@ -50,7 +50,6 @@ requirements:
     - h5py
     - hdf5plugin
     - lmfit
-    - cbor2 >=6.0
     - matplotlib-base
     - numba
     - {{ pin_compatible('numpy') }}
@@ -60,7 +59,6 @@ requirements:
     - python
     - python-xxhash
     - pyyaml
-    - pyzmq
     - scikit-image
     - scikit-learn
     - scipy

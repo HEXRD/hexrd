@@ -1,3 +1,9 @@
+"""Single-crystal calibration from detector positions and rotation angles."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, cast
 import logging
 
 import numpy as np
@@ -10,213 +16,108 @@ from hexrd.hedm import xrdutil
 from hexrd.core.fitting.calibration.abstract_grain import AbstractGrainCalibrator
 from hexrd.core.fitting.calibration.lmfit_param_handling import (
     DEFAULT_EULER_CONVENTION,
+    EULER_CONVENTION_TYPES,
 )
 from hexrd.hedm.fitting import grains as grainutil
+
+if TYPE_CHECKING:
+    from hexrd.core.instrument import HEDMInstrument
+    from hexrd.core.material.material import Material
 
 logger = logging.getLogger(__name__)
 
 
+PanelPicks = Mapping[str, Sequence[np.ndarray]]
+
+
 class GrainCalibrator(AbstractGrainCalibrator):
-    """This is for HEDM grain calibration"""
+    """HEDM grain calibration with measured (x, y, omega) picks per detector."""
 
     type = 'grain'
 
     def __init__(
-        self,
-        instr,
-        material,
-        grain_params,
-        ome_period,
-        index=0,
-        default_refinements=None,
-        calibration_picks=None,
-        euler_convention=DEFAULT_EULER_CONVENTION,
-    ):
-        super().__init__(
-            instr,
-            material,
-            grain_params,
-            default_refinements,
-            calibration_picks,
-            euler_convention,
-        )
+        self, instr: HEDMInstrument, material: Material, grain_params: np.ndarray,
+        ome_period: Sequence[float] | np.ndarray | None, index: int = 0,
+        default_refinements: Sequence[bool] | None = None, calibration_picks: dict | None = None,
+        euler_convention: EULER_CONVENTION_TYPES = DEFAULT_EULER_CONVENTION,
+    ) -> None:
+        super().__init__(instr, material, grain_params, default_refinements, calibration_picks, euler_convention)
         self.ome_period = ome_period
         self.index = index
 
     @property
-    def name(self):
+    def name(self) -> str:
         return f'{self.material.name}_{self.index}'
 
-    def autopick_points(self):
-        # We could call `pull_spots()` here to perform auto-picking.
+    def autopick_points(self) -> None:
         raise NotImplementedError
 
-    def _evaluate(self):
-        data_dict = self.data_dict
+    def _evaluate(self, data: dict | None = None) -> tuple[dict[str, list[np.ndarray]], dict[str, list[np.ndarray]]]:
+        if data is None:
+            data = self.data_dict
+        assert data is not None
+        hkls, picks = {}, {}
+        for name in self.instr.detectors:
+            xyo = np.asarray(data['pick_xys'][name], dtype=float)
+            valid = ~np.isnan(xyo[:, 0])
+            hkls[name] = [np.asarray(data['hkls'][name], dtype=int)[valid, :]]
+            picks[name] = [xyo[valid, :]]
+        return hkls, picks
 
-        # grab reflection data from picks input
-        pick_hkls_dict = {}
-        pick_xys_dict = {}
-        for det_key in self.instr.detectors:
-            # find valid reflections and recast hkls to int
-            xys = np.asarray(data_dict['pick_xys'][det_key], dtype=float)
-            hkls = np.asarray(data_dict['hkls'][det_key], dtype=int)
+    def residual(self, calibration_data: dict | None = None) -> np.ndarray:
+        hkls, picks = self._evaluate(calibration_data)
+        return cast(np.ndarray, sxcal_obj_func(
+            [self.grain_params], self.instr, picks, hkls, self.bmatx, self.ome_period,
+        ))
 
-            valid_idx = ~np.isnan(xys[:, 0])
-
-            # fill local dicts
-            pick_hkls_dict[det_key] = [np.atleast_2d(hkls[valid_idx, :])]
-            pick_xys_dict[det_key] = [np.atleast_2d(xys[valid_idx, :])]
-
-        return pick_hkls_dict, pick_xys_dict
-
-    def residual(self):
-        pick_hkls_dict, pick_xys_dict = self._evaluate()
-
-        return sxcal_obj_func(
-            [self.grain_params],
-            self.instr,
-            pick_xys_dict,
-            pick_hkls_dict,
-            self.bmatx,
-            self.ome_period,
-        )
-
-    def model(self):
-        pick_hkls_dict, pick_xys_dict = self._evaluate()
-
-        return sxcal_obj_func(
-            [self.grain_params],
-            self.instr,
-            pick_xys_dict,
-            pick_hkls_dict,
-            self.bmatx,
-            self.ome_period,
-            sim_only=True,
-        )
+    def model(self) -> dict[str, list[np.ndarray]]:
+        hkls, picks = self._evaluate()
+        return cast(dict[str, list[np.ndarray]], sxcal_obj_func(
+            [self.grain_params], self.instr, picks, hkls, self.bmatx, self.ome_period, sim_only=True,
+        ))
 
 
-# Objective function for multigrain fitting
 def sxcal_obj_func(
-    grain_params, instr, xyo_det, hkls_idx, bmat, ome_period, sim_only=False
-):
-    ngrains = len(grain_params)
-
-    # assign some useful params
-    wavelength = instr.beam_wavelength
-    bvec = instr.beam_vector
-    chi = instr.chi
-    tvec_s = instr.tvec
-    energy_correction = instr.energy_correction
-
-    # right now just stuck on the end and assumed
-    # to all be the same length... FIX THIS
-    xy_unwarped = {}
-    meas_omes = {}
-    calc_omes = {}
-    calc_xy = {}
-
-    # loop over panels
-    npts_tot = 0
-    for det_key, panel in instr.detectors.items():
-        rmat_d = panel.rmat
-        tvec_d = panel.tvec
-
-        xy_unwarped[det_key] = []
-        meas_omes[det_key] = []
-        calc_omes[det_key] = []
-        calc_xy[det_key] = []
-
-        for ig, grain in enumerate(grain_params):
-            ghkls = hkls_idx[det_key][ig]
-            xyo = xyo_det[det_key][ig]
-
-            npts_tot += len(xyo)
-
-            xy_unwarped[det_key].append(xyo[:, :2])
-            meas_omes[det_key].append(xyo[:, 2])
-            if panel.distortion is not None:  # do unwarping
-                xy_unwarped[det_key][ig] = panel.distortion.apply(
-                    xy_unwarped[det_key][ig]
-                )
-
-            # transform G-vectors:
-            # 1) convert inv. stretch tensor from MV notation in to 3x3
-            # 2) take reciprocal lattice vectors from CRYSTAL to SAMPLE frame
-            # 3) apply stretch tensor
-            # 4) normalize reciprocal lattice vectors in SAMPLE frame
-            # 5) transform unit reciprocal lattice vetors back to CRYSAL frame
-            rmat_c = xfcapi.make_rmat_of_expmap(grain[:3])
-            tvec_c = grain[3:6]
-            vinv_s = grain[6:]
-            gvec_c = np.dot(bmat, ghkls.T)
-            vmat_s = mutil.vecMVToSymm(vinv_s)
-            ghat_s = mutil.unitVector(np.dot(vmat_s, np.dot(rmat_c, gvec_c)))
-            ghat_c = np.dot(rmat_c.T, ghat_s)
-
-            # Apply an energy correction according to grain position
-            corrected_wavelength = xrdutil.apply_correction_to_wavelength(
-                wavelength,
-                energy_correction,
-                tvec_s,
-                tvec_c,
+    grain_params: Sequence[np.ndarray], instr: HEDMInstrument, xyo_det: PanelPicks,
+    hkls_idx: PanelPicks, bmat: np.ndarray, ome_period: Sequence[float] | np.ndarray | None,
+    sim_only: bool = False,
+) -> np.ndarray | dict[str, list[np.ndarray]]:
+    """Predict each grain's (x, y, omega), or flatten residuals in panel/grain order."""
+    panels: dict[str, list[np.ndarray]] = {name: [] for name in instr.detectors}
+    observations: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {name: [] for name in panels}
+    for i, grain in enumerate(grain_params):
+        rotation = xfcapi.make_rmat_of_expmap(grain[:3])
+        centroid, inverse_stretch = grain[3:6], grain[6:]
+        stretch = mutil.vecMVToSymm(inverse_stretch)
+        wavelength = xrdutil.apply_correction_to_wavelength(
+            instr.beam_wavelength, instr.energy_correction, instr.tvec, centroid,
+        )
+        for name, panel in instr.detectors.items():
+            hkls = hkls_idx[name][i].T
+            xyo = xyo_det[name][i]
+            # Normalize in the sample frame before projecting in the crystal frame.
+            sample = mutil.unitVector(stretch @ (rotation @ (bmat @ hkls)))
+            _, omega = grainutil.matchOmegas(
+                xyo, hkls, instr.chi, rotation, bmat, wavelength,
+                vInv=inverse_stretch, beamVec=instr.beam_vector,
+                etaVec=instr.eta_vector, omePeriod=ome_period,
             )
-
-            match_omes, calc_omes_tmp = grainutil.matchOmegas(
-                xyo,
-                ghkls.T,
-                chi,
-                rmat_c,
-                bmat,
-                corrected_wavelength,
-                vInv=vinv_s,
-                beamVec=bvec,
-                etaVec=instr.eta_vector,
-                omePeriod=ome_period,
+            sample_rotation = xfcapi.make_sample_rmat(instr.chi, np.ascontiguousarray(omega))
+            xy = xfcapi.gvec_to_xy(
+                (rotation.T @ sample).T, panel.rmat, sample_rotation, rotation,
+                panel.tvec, instr.tvec, centroid, beam_vec=instr.beam_vector,
             )
-
-            rmat_s_arr = xfcapi.make_sample_rmat(
-                chi, np.ascontiguousarray(calc_omes_tmp)
-            )
-            calc_xy_tmp = xfcapi.gvec_to_xy(
-                ghat_c.T, rmat_d, rmat_s_arr, rmat_c, tvec_d, tvec_s, tvec_c,
-                beam_vec=bvec,
-            )
-            if np.any(np.isnan(calc_xy_tmp)):
-                logger.warning(
-                    "infeasible parameters: may want to scale back "
-                    "finite difference step size"
-                )
-
-            calc_omes[det_key].append(calc_omes_tmp)
-            calc_xy[det_key].append(calc_xy_tmp)
-
-    # return values
+            if np.any(np.isnan(xy)):
+                logger.warning("infeasible parameters: may want to scale back finite difference step size")
+            measured = xyo[:, :2]
+            if panel.distortion is not None:
+                measured = panel.distortion.apply(measured)
+            observations[name].append((measured, xyo[:, 2]))
+            panels[name].append(np.vstack((xy.T, omega)).T)
     if sim_only:
-        retval = {}
-        for det_key in calc_xy.keys():
-            # ??? calc_xy is always 2-d
-            retval[det_key] = []
-            for ig in range(ngrains):
-                retval[det_key].append(
-                    np.vstack([calc_xy[det_key][ig].T, calc_omes[det_key][ig]]).T
-                )
-    else:
-        meas_xy_all = []
-        calc_xy_all = []
-        meas_omes_all = []
-        calc_omes_all = []
-        for det_key in xy_unwarped.keys():
-            meas_xy_all.append(np.vstack(xy_unwarped[det_key]))
-            calc_xy_all.append(np.vstack(calc_xy[det_key]))
-            meas_omes_all.append(np.hstack(meas_omes[det_key]))
-            calc_omes_all.append(np.hstack(calc_omes[det_key]))
-        meas_xy_all = np.vstack(meas_xy_all)
-        calc_xy_all = np.vstack(calc_xy_all)
-        meas_omes_all = np.hstack(meas_omes_all)
-        calc_omes_all = np.hstack(calc_omes_all)
-
-        diff_vecs_xy = calc_xy_all - meas_xy_all
-        diff_ome = angularDifference(calc_omes_all, meas_omes_all)
-        retval = np.hstack([diff_vecs_xy, diff_ome.reshape(npts_tot, 1)]).flatten()
-    return retval
+        return panels
+    predicted = np.vstack([row for rows in panels.values() for row in rows])
+    xy_obs, omega_obs = zip(*(pair for rows in observations.values() for pair in rows))
+    xy_error = predicted[:, :2] - np.vstack(xy_obs)
+    omega_error = angularDifference(predicted[:, 2], np.concatenate(omega_obs))
+    return np.column_stack((xy_error, omega_error)).ravel()

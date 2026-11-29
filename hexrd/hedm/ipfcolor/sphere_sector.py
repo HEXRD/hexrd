@@ -24,499 +24,152 @@
 # the Free Software Foundation, Inc., 59 Temple Place, Suite 330,
 # Boston, MA 02111-1307 USA or visit <http://www.gnu.org/licenses/>.
 # =============================================================================
+from collections.abc import Iterable, Sequence
+
 import numpy as np
 
 from hexrd.core import constants
 
 eps = constants.sqrt_epsf
 
-'''
-In this section we will list the vertices of the spherical triangles
-for each of the point group. this will be in the form of a dictionary
-conforming to the symbols in unitcell.py
+# Point group to spherical triangle mesh. Columns of the exported arrays are
+# vertices and faces respectively. Keep separate arrays for each group since
+# callers can access and modify them through pg2vertex.
+_Point = tuple[float, float, float]
+_Face = tuple[int, int, int]
 
-the entries are organized as follows:
 
-key : point group symmetry
+def _mesh(
+    vertices: tuple[_Point, ...], faces: tuple[_Face, ...] = ((0, 1, 2),),
+    hemisphere: str = 'upper',
+) -> list:
+    return [len(faces), np.array(vertices, dtype=float).T, np.array(faces).T, hemisphere]
 
-entry 0 in list: number of SST triangles needed to specify the 
-fundamental region. this could have values 0, 1 or 2. If it is 0,
-then the whole sphere is valid (either upper or ower or both depending
-on symmetry). If this is 1, then only 1 triangle is needed. If two, then
-two triangles are needed i.e. 4 coordinates
 
-entry 1 in list: specify coordinates of the triangle(s). this will be 
-empty array if size is 0 in previous entry. If size in previous entry is 1,
-then this will 3x3. Finally if size in previous entry is 2, this will be 3x4.
+_north, _south = (0., 0., 1.), (0., 0., -1.)
+_x, _y, _mx = (1., 0., 0.), (0., 1., 0.), (-1., 0., 0.)
+_cos30 = np.sqrt(3.) / 2.
+_cos45 = 1. / np.sqrt(2.)
+_body = 1. / np.sqrt(3.)
+_ray30, _ray_m30 = (_cos30, .5, 0.), (_cos30, -.5, 0.)
+_ray60, _ray120 = (.5, _cos30, 0.), (-.5, _cos30, 0.)
+_face_xy = (_cos45, _cos45, 0.)
+_face_xz, _face_yz = (_cos45, 0., _cos45), (0., _cos45, _cos45)
+_body_pos, _body_neg = (_body, _body, _body), (_body, -_body, _body)
+_cap = (_north, _x, _ray120, (-.5, -_cos30, 0.))
+_cap_faces = ((0, 1, 2), (0, 2, 3), (0, 3, 1))
+_adjacent = ((0, 1, 2), (0, 2, 3))
+_opposite = ((0, 1, 3), (2, 3, 1))
+_cubic = (_north, _face_xz, _body_pos, _face_yz)
 
-entry 2 in list is the connectivity of the triangles. This is only useful for
-the cases of T, Th, O and symmetry groups.
-
-entry 3 in list: if both upper anf lower hemispheres are to be considered. For
-the case of x-rays only upper hemisphere is considered because of Friedel's law,
-which imposes and artificial inversion symmetry such that hkl and -hkl can't be
-distinguished. However, for the formulation is general and can handle all symmetry
-groups. This will say 'upper' or 'both' depending on what hemisphere is considered.
-
-there are no triangles for the triclininc cases and needs to be handles differently
-
-'''
-# fmt: off
 pg2vertex = {
-    'c1': [3, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [-0.5, np.sqrt(3.)/2., 0.],
-                        [-0.5, -np.sqrt(3.)/2., 0.]]).T,
-          np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1]]).T, 'both'],
-
-    # supergroup 00 in our convention
-    'ci': [3, np.array([[0., 0., 1.],
-                        [1.0, 0., 0.],
-                        [-0.5, np.sqrt(3.)/2., 0.],
-                        [-0.5, -np.sqrt(3.)/2., 0.]]).T,
-          np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1]]).T, 'upper'],
-
-    'c2': [4, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [0., 1., 0.],
-                        [-1., 0., 0.],
-                        [0., 0., -1.]]).T,
-           np.array([[0, 1, 2], [0, 2, 3], [4, 2, 1], [4, 3, 2]]).T,
-           'upper'],
-
-    # supergroup 1 in our convention
-    'cs': [3, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [-0.5, np.sqrt(3.)/2., 0.],
-                        [-0.5, -np.sqrt(3.)/2., 0.]]).T,
-          np.array([[0, 1, 2], [0, 2, 3], [0, 3, 1]]).T,
-           'upper'],
-
-    'c2h': [2, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [0., 1., 0.],
-                         [-1., 0., 0.]]).T,
-            np.array([[0, 1, 2], [0, 2, 3]]).T,
-            'upper'],
-
-    'd2': [2, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [0., 1., 0.],
-                        [-1., 0., 0.]]).T,
-           np.array([[0, 1, 2], [0, 2, 3]]).T,
-           'upper'],
-
-    # supergroup 2 in our convention
-    'c2v': [2, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [0., 0., -1.],
-                         [0., 1., 0.]]).T,
-            np.array([[0, 1, 3], [2, 3, 1]]).T,
-            'upper'],
-
-    # supergroup 3 in our convention
-    'd2h': [1, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [0., 1., 0.]]).T,
-            np.atleast_2d(np.array([0, 1, 2])).T,
-            'upper'],
-
-    'c4': [2, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [0., 0., -1.],
-                        [0., 1., 0.]]).T,
-           np.array([[0, 1, 3], [2, 3, 1]]).T,
-           'upper'],
-
-    # supergroup 01 in our convention
-    's4': [2, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [0., 1., 0.],
-                        [-1., 0., 0.]]).T,
-           np.array([[0, 1, 2], [0, 2, 3]]).T,
-           'upper'],
-
-    'c4h': [1, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [0., 1., 0.]]),
-            np.atleast_2d(np.array([0, 1, 2])).T,
-            'upper'],
-
-    'd4': [1, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [0., 1., 0.0]]),
-           np.atleast_2d(np.array([0, 1, 2])).T,
-           'upper'],
-
-    # supergroup 4 in our convention
-    'c4v': [2, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [0., 0., -1.],
-                         [1./np.sqrt(2.), 1./np.sqrt(2.), 0.]]).T,
-            np.array([[0, 1, 3], [2, 3, 1]]).T,
-            'upper'],
-
-    'd2d': [1, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [0., 1., 0.]]),
-            np.atleast_2d(np.array([0, 1, 2])).T,
-            'upper'],
-
-    # supergroup 5 in our convention
-    'd4h': [1, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [1./np.sqrt(2.), 1./np.sqrt(2.), 0.]]).T,
-            np.atleast_2d(np.array([0, 1, 2])).T,
-            'upper'],
-
-    'c3': [2, np.array([[0., 0., 1.],
-                        [np.sqrt(3.)/2., -0.5, 0.],
-                        [0., 0., -1.],
-                        [0., 1., 0.]]).T,
-           np.array([[0, 1, 3], [2, 3, 1]]).T,
-           'upper'],
-
-    # supergroup 02 in our convention
-    's6': [1, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [-0.5, np.sqrt(3.)/2., 0.]]).T,
-           np.atleast_2d(np.array([0, 1, 2])).T,
-           'upper'],
-
-    'd3': [1, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [-0.5, np.sqrt(3.)/2., 0.]]).T,
-           np.atleast_2d(np.array([0, 1, 2])).T,
-           'upper'],
-
-    # supergroup 6 in our convention
-    'c3v': [2, np.array([[0., 0., 1.],
-                         [np.sqrt(3.)/2., -0.5, 0.],
-                         [0., 0., -1.],
-                         [np.sqrt(3.)/2., 0.5, 0.]]).T,
-            np.array([[0, 1, 3], [2, 3, 1]]).T,
-            'upper'],
-
-    'd3d': [1, np.array([[0., 0., 1.],
-                         [np.sqrt(3.)/2., -0.5, 0.],
-                         [np.sqrt(3.)/2., 0.5, 0.]]).T,
-            np.atleast_2d(np.array([0, 1, 2])).T,
-            'upper'],
-
-    'c6': [2, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [0., 0., -1.],
-                        [0.5, np.sqrt(3.)/2., 0.]]).T,
-           np.array([[0, 1, 3], [2, 3, 1]]).T,
-           'upper'],
-
-    'c3h': [1, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [-0.5, np.sqrt(3.)/2., 0.]]).T,
-            np.atleast_2d(np.array([0, 1, 2])).T,
-            'upper'],
-
-    'c6h': [1, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [0.5, np.sqrt(3.)/2., 0.]]).T,
-            np.atleast_2d(np.array([0, 1, 2])).T,
-            'upper'],
-
-    'd6': [1, np.array([[0., 0., 1.],
-                        [1., 0., 0.],
-                        [0.5, np.sqrt(3.)/2., 0.]]).T,
-           np.atleast_2d(np.array([0, 1, 2])).T,
-           'upper'],
-
-    # supergroup 7 in our convention
-    'c6v': [2, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [0., 0., -1.],
-                         [np.sqrt(3.)/2., 0.5, 0.]]).T,
-            np.array([[0, 1, 3], [2, 3, 1]]).T,
-            'upper'],
-
-    # supergroup 8 in our convention
-    'd3h': [1, np.array([[0., 0., 1.],
-                         [np.sqrt(3.)/2., -0.5, 0.],
-                         [np.sqrt(3.)/2., 0.5, 0.]]).T,
-            np.atleast_2d(np.array([0, 1, 2])).T,
-            'upper'],
-
-    # supergroup 9 in our convention
-    'd6h': [1, np.array([[0., 0., 1.],
-                         [1., 0., 0.],
-                         [np.sqrt(3.)/2., 0.5, 0.]]).T,
-            np.atleast_2d(np.array([0, 1, 2])).T,
-            'upper'],
-
-    # Special case with 2 triangles
-    't': [2, np.array([[0., 0., 1.],
-                       [1./np.sqrt(3.), -1./np.sqrt(3.), 1./np.sqrt(3.)],
-                       [1./np.sqrt(3.), 1./np.sqrt(3.), 1./np.sqrt(3.)],
-                       [1., 0., 0.]]).T,
-          np.array([[0, 1, 2], [1, 3, 2]]).T,
-          'upper'],
-
-    # Special case with two triangles
-    'th': [2, np.array([[0., 0., 1.],
-                        [1./np.sqrt(2.), 0., 1./np.sqrt(2.)],
-                        [1./np.sqrt(3.), 1./np.sqrt(3.), 1./np.sqrt(3.)],
-                        [0., 1./np.sqrt(2.), 1./np.sqrt(2.)]]).T,
-           np.array([[0, 1, 2], [0, 2, 3]]).T,
-           'upper'],
-
-    # Special case with two triangles, same as Th
-    'o': [2, np.array([[0., 0., 1.],
-                       [1./np.sqrt(2.), 0., 1./np.sqrt(2.)],
-                       [1./np.sqrt(3.), 1./np.sqrt(3.), 1./np.sqrt(3.)],
-                       [0., 1./np.sqrt(2.), 1./np.sqrt(2.)]]).T,
-          np.array([[0, 1, 2], [0, 2, 3]]).T,
-          'upper'],
-
-    # supergroup 10 in our convention
-    'td': [1, np.array([[0., 0., 1.],
-                        [1./np.sqrt(3.), -1./np.sqrt(3.), 1./np.sqrt(3.)],
-                        [1./np.sqrt(3.), 1./np.sqrt(3.), 1./np.sqrt(3.)]]).T,
-           np.atleast_2d(np.array([0, 1, 2])).T,
-           'upper'],
-
-    # supergroup 11 in our convention
-    'oh': [1, np.array([[0., 0., 1.],
-                        [1./np.sqrt(2.), 0., 1./np.sqrt(2.)],
-                        [1./np.sqrt(3.), 1./np.sqrt(3.), 1./np.sqrt(3.)]]).T,
-           np.atleast_2d(np.array([0, 1, 2])).T,
-           'upper']
+    'c1': _mesh(_cap, _cap_faces, 'both'),
+    'ci': _mesh(_cap, _cap_faces),
+    'c2': _mesh((_north, _x, _y, _mx, _south), _adjacent + ((4, 2, 1), (4, 3, 2))),
+    'cs': _mesh(_cap, _cap_faces),
+    'c2h': _mesh((_north, _x, _y, _mx), _adjacent),
+    'd2': _mesh((_north, _x, _y, _mx), _adjacent),
+    'c2v': _mesh((_north, _x, _south, _y), _opposite),
+    'd2h': _mesh((_north, _x, _y)),
+    'c4': _mesh((_north, _x, _south, _y), _opposite),
+    's4': _mesh((_north, _x, _y, _mx), _adjacent),
+    'c4h': _mesh((_y, _north, _x)),
+    'd4': _mesh((_y, _north, _x)),
+    'c4v': _mesh((_north, _x, _south, _face_xy), _opposite),
+    'd2d': _mesh((_y, _north, _x)),
+    'd4h': _mesh((_north, _x, _face_xy)),
+    'c3': _mesh((_north, _ray_m30, _south, _y), _opposite),
+    's6': _mesh((_north, _x, _ray120)),
+    'd3': _mesh((_north, _x, _ray120)),
+    'c3v': _mesh((_north, _ray_m30, _south, _ray30), _opposite),
+    'd3d': _mesh((_north, _ray_m30, _ray30)),
+    'c6': _mesh((_north, _x, _south, _ray60), _opposite),
+    'c3h': _mesh((_north, _x, _ray120)),
+    'c6h': _mesh((_north, _x, _ray60)),
+    'd6': _mesh((_north, _x, _ray60)),
+    'c6v': _mesh((_north, _x, _south, _ray30), _opposite),
+    'd3h': _mesh((_north, _ray_m30, _ray30)),
+    'd6h': _mesh((_north, _x, _ray30)),
+    't': _mesh((_north, _body_neg, _body_pos, _x), ((0, 1, 2), (1, 3, 2))),
+    'th': _mesh(_cubic, _adjacent),
+    'o': _mesh(_cubic, _adjacent),
+    'td': _mesh((_north, _body_neg, _body_pos)),
+    'oh': _mesh((_north, _face_xz, _body_pos)),
 }
-# fmt: on
 
 
 class sector:
-    '''
-    @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-    @DATE    10/28/2020 SS 1.0 original
-    @DETAIL  this class is used to store spherical patch for a given point group.
-             the class also has methods to compute the color of a direction by
-             computing the hue, saturation and lightness values in [0,1]. these
-             values can be converted to rgb for display with the well known
-             conversion formula.
+    """Point-group and Laue-group spherical sectors for inverse pole figure colors.
 
+    Directions are rows in a Cartesian (N, 3) array. Colors follow Nolze and
+    Hielscher, *Orientations – perfectly colored*, J. Appl. Cryst. 49 (2016),
+    1786–1802. A sector stores the point group, Laue group and their two
+    supergroups so callers can choose the symmetry used for reduction.
+    """
 
-    All the methodology and equations have been taken from the paper:
-    Orientations – perfectly colored, G. Nolze and R. Hielscher, J. Appl. Cryst. (2016). 49, 1786–1802
+    # Optional triangle supplied by callers of check_hemisphere.
+    vx: np.ndarray
+    vy: np.ndarray
+    vz: np.ndarray
 
-    '''
+    def __init__(self, pgsym: str, lauesym: str, supergroupsym: str, supergrouplauesym: str) -> None:
+        self.vertices: dict[str, np.ndarray] = {}
+        self.ntriangle: dict[str, int] = {}
+        self.barycenter: dict[str, np.ndarray] = {}
+        self.connectivity: dict[str, np.ndarray] = {}
+        self.hemisphere: dict[str, str] = {}
+        for key, sym in (('pg', pgsym), ('laue', lauesym), ('super', supergroupsym),
+                         ('superlaue', supergrouplauesym)):
+            count, vertices, faces, hemisphere = pg2vertex[sym]
+            self.ntriangle[key] = count
+            self.vertices[key] = vertices
+            self.connectivity[key] = faces
+            self.hemisphere[key] = hemisphere
+            center = vertices.mean(axis=1) if count else np.asarray(_north)
+            self.barycenter[key] = center / np.linalg.norm(center)
 
-    def __init__(self, pgsym, lauesym, supergroupsym, supergrouplauesym):
-        '''
-        AUTHOR: Saransh Singh, Lawrence Livermore national Lab, saransh1@llnl.gov
-        DATE:   11/11/2020 SS 1.0 original
-                11/12/2020 SS 1.1 added lauesym as additional input parameter
-                11/23/2020 SS 1.2 added supergroupsym as additional parameter
+    def check_norm(self, dir3: np.ndarray) -> None:
+        """Normalize nonzero direction rows in place."""
+        norms = np.linalg.norm(dir3, axis=1)
+        mask = norms > eps
+        dir3[mask] = dir3[mask] / norms[mask, None]
 
-        @detail: this routine initializes the data needed for reducing a
-        direction to the stereographic fundamental zone (standard
-        stereographic triangle) for the pointgroup/lauegroup symmetry
-        of the crystal.
-        '''
-        self.vertices = {}
-        self.ntriangle = {}
-        self.barycenter = {}
-        self.connectivity = {}
-        self.hemisphere = {}
-
-        data = pg2vertex[pgsym]
-        self.ntriangle['pg'] = data[0]
-        self.vertices['pg'] = data[1]
-        self.connectivity['pg'] = data[2]
-        self.hemisphere['pg'] = data[3]
-
-        data = pg2vertex[lauesym]
-        self.ntriangle['laue'] = data[0]
-        self.vertices['laue'] = data[1]
-        self.connectivity['laue'] = data[2]
-        self.hemisphere['laue'] = data[3]
-
-        data = pg2vertex[supergroupsym]
-        self.ntriangle['super'] = data[0]
-        self.vertices['super'] = data[1]
-        self.connectivity['super'] = data[2]
-        self.hemisphere['super'] = data[3]
-
-        data = pg2vertex[supergrouplauesym]
-        self.ntriangle['superlaue'] = data[0]
-        self.vertices['superlaue'] = data[1]
-        self.connectivity['superlaue'] = data[2]
-        self.hemisphere['superlaue'] = data[3]
-
-        if self.ntriangle['pg'] != 0:
-            # compute the barycenter or the centroid of point group
-            b = np.mean(self.vertices['pg'], axis=1)
-            b = b / np.linalg.norm(b)
-            self.barycenter['pg'] = b
-        else:
-            self.barycenter['pg'] = np.array([0.0, 0.0, 1.0])
-
-        if self.ntriangle['laue'] != 0:
-            # compute the barycenter or the centroid of the laue group triangle
-            b = np.mean(self.vertices['laue'], axis=1)
-            b = b / np.linalg.norm(b)
-            self.barycenter['laue'] = b
-        else:
-            self.barycenter['laue'] = np.array([0.0, 0.0, 1.0])
-
-        if self.ntriangle['super'] != 0:
-            # compute the barycenter or the centroid of the supergroup group triangle
-            b = np.mean(self.vertices['super'], axis=1)
-            b = b / np.linalg.norm(b)
-            self.barycenter['super'] = b
-        else:
-            self.barycenter['super'] = np.array([0.0, 0.0, 1.0])
-
-        if self.ntriangle['superlaue'] != 0:
-            # compute the barycenter or the centroid of the supergroup group triangle
-            b = np.mean(self.vertices['superlaue'], axis=1)
-            b = b / np.linalg.norm(b)
-            self.barycenter['superlaue'] = b
-        else:
-            self.barycenter['superlaue'] = np.array([0.0, 0.0, 1.0])
-
-    def check_norm(self, dir3):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    10/29/2020 SS 1.0 original
-        @PARAM   dir3 direction in fundamental sector. size is nx3
-        @DETAIL  this function is used to make sure the directions are all unit norm
-
-        '''
-        n = np.linalg.norm(dir3, axis=1)
-        mask = n > eps
-        n = n[mask]
-        dir3[mask, :] = dir3[mask, :] / np.tile(n, [3, 1]).T
-
-    def check_hemisphere(self):
-
+    def check_hemisphere(self) -> None:
         zcoord = np.array([self.vx[2], self.vy[2], self.vz[2]])
-        if np.logical_or(np.all(zcoord >= 0.0), np.all(zcoord <= 0.0)):
-            pass
-        else:
-            raise RuntimeError(
-                "sphere_sector: the vertices of the stereographic \
-                triangle are not in the same hemisphere"
-            )
+        if not (np.all(zcoord >= 0.) or np.all(zcoord <= 0.)):
+            raise RuntimeError("sphere_sector: the vertices of the stereographic triangle are not in the same hemisphere")
 
-    def inside_sphericalpatch(self, vertex, dir3):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    12/09/2020 SS 1.0 original
-        @PARAM   vertex vertices of the spherical triangle
-                 dir3 normalized direction vectors
-                 switch which group to check. acceptable arguments are 'pg', 'laue', 'supergroup'
-                 and 'supergroup_laue'
-        @DETAIL  check if direction is inside a spherical patch
-                 the logic used as follows:
-                 if determinant of [x A B], [x B C] and [x C A] are
-                 all same sign, then the sphere is inside the traingle
-                 formed by A, B and C
-                 returns a mask with inside as True and outside as False
-        '''
-        nn = vertex.shape[1]
+    def inside_sphericalpatch(
+        self, vertex: np.ndarray, dir3: np.ndarray | Iterable[Sequence[float] | np.ndarray],
+    ) -> np.ndarray:
+        """Test directed edge determinants, treating values within epsilon as zero."""
+        directions = dir3 if isinstance(dir3, np.ndarray) else np.asarray(list(dir3))
+        n = len(directions)
+        if not n:
+            return np.empty(0)  # Historical dtype for an empty mask.
+        matrices = np.empty((n, 3, 3), dtype=np.result_type(directions, vertex))
+        matrices[:, :, 0] = directions.reshape(n, 3)
+        inside = np.ones(n, dtype=bool)
+        for i in range(vertex.shape[1]):
+            matrices[:, :, 1] = vertex[:, i]
+            matrices[:, :, 2] = vertex[:, (i + 1) % vertex.shape[1]]
+            inside &= np.linalg.det(matrices) > -eps
+        return inside
 
-        mask = []
-        d = np.zeros(
-            [
-                nn,
-            ]
-        )
+    def fillet_region(self, dir3: np.ndarray, switch: str) -> np.ndarray:
+        """Index of the first centroid–edge triangle containing each direction, or −1."""
+        center = self.barycenter[switch]
+        vertices = self.vertices[switch].T
+        vertices = vertices[~np.all(vertices == center, axis=1)]
+        regions = np.full(len(dir3), -1, dtype=np.int32)
+        for i, a in enumerate(vertices):
+            b = vertices[(i + 1) % len(vertices)]
+            inside = self.inside_sphericalpatch(np.column_stack((center, a, b)), dir3)
+            regions[np.logical_and(inside, regions == -1)] = i
+        return regions
 
-        for x in dir3:
-            x2 = np.atleast_2d(x).T
-
-            for ii in range(nn):
-                A = np.atleast_2d(vertex[:, np.mod(ii, nn)]).T
-                B = np.atleast_2d(vertex[:, np.mod(ii + 1, nn)]).T
-                d[ii] = np.linalg.det(np.hstack((x2, A, B)))
-
-                '''
-                catching cases very close to FZ boundary when the
-                determinant can be very small positive or negative
-                number
-                '''
-                if np.abs(d[ii]) < eps:
-                    d[ii] = 0.0
-
-            ss = np.unique(np.sign(d))
-            if np.all(ss >= 0.0):
-                mask.append(True)
-            else:
-                mask.append(False)
-
-        mask = np.array(mask)
-        return mask
-
-    def fillet_region(self, dir3, switch):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    12/09/2020 SS 1.0 original
-        @PARAM   vertex vertices of the spherical triangle
-                 dir3 normalized direction vectors
-                 switch which group to check. acceptable arguments are 'super', 'superlaue'
-                'super' ----> point group coloring
-                'superlaue' ----> laue group coloring
-
-        this function will check which fillet the point lies in
-        returns 0 if its barycenter, vertex 0 and vertex 1
-        returns 1 if its barycenter, vertex 1 and vertex 2
-        returns 2 if its barycenter, vertex 2 and vertex 3
-
-        it is implicitly assumed that the point lies inside the
-        spherical triangle. behavior is unknown if it is not the
-        case
-
-        first make the vertices of the three fillets
-        '''
-
-        vertex = np.copy(self.vertices[switch])
-        fregion = -np.ones(
-            [
-                dir3.shape[0],
-            ]
-        ).astype(np.int32)
-
-        bar_cen = self.barycenter[switch]
-
-        # if barycenter matches one of the vertices, then remove that vertex
-        mask = np.all(bar_cen == vertex.T, axis=1)
-        vertex = vertex[:, ~mask]
-
-        nn = vertex.shape[1]
-        f = np.zeros([nn, 3, 3])
-
-        for i in range(nn):
-            idx1 = np.mod(i, nn)
-            idx2 = np.mod(i + 1, nn)
-            A = np.atleast_2d(vertex[:, idx1]).T
-            B = np.atleast_2d(vertex[:, idx2]).T
-            f[i, :, :] = np.hstack((np.atleast_2d(bar_cen).T, A, B))
-
-        for i in range(nn):
-            inside = np.logical_and(
-                self.inside_sphericalpatch(np.squeeze(f[i, :, :]), dir3),
-                fregion == -1,
-            )
-            fregion[inside] = i
-
-        return fregion
-
-    def point_on_boundary(self, dir3, switch):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    12/09/2020 SS 1.0 original
-        @PARAM   dir3 direction in fundamental sector. size is nx3
-                 switch color using pg or laue group
-        @DETAIL  this function figures out the equivalent point on the boundary
-        given that the point is inside the spherical triangle
-        '''
+    def point_on_boundary(self, dir3: np.ndarray, switch: str) -> tuple[np.ndarray, np.ndarray]:
+        """Intersect each centroid–direction great circle with the edge of its fillet."""
         vertex = self.vertices[switch]
         fregion = self.fillet_region(dir3, switch)
         nn = vertex.shape[1]
@@ -540,118 +193,36 @@ class sector:
 
         return dir3_b, fregion
 
-    def calculate_rho(self, dir3, switch):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    12/09/2020 SS 1.0 original
-        @PARAM   dir3 direction in fundamental sector. size is nx3
-                 switch color using pg or laue group
-        @DETAIL  this function is used to calculate the azimuthal angle
-                 of a bunch of directions. it is assumed all directions
-                 are indide the SST
-        '''
-        vertex = self.vertices[switch]
-        bar_cen = self.barycenter[switch]
-        rho = np.zeros(
-            [
-                dir3.shape[0],
-            ]
-        )
+    def calculate_rho(self, dir3: np.ndarray, switch: str) -> np.ndarray:
+        """Azimuth around the sector, measured from its first vertex."""
+        if np.array_equal(self.barycenter[switch], _north):
+            return np.arctan2(dir3[:, 1], dir3[:, 0]) + np.pi
 
-        # handle triclinic and monoclinic cases a little differently
-        if np.all(bar_cen == np.array([0.0, 0.0, 1.0])):
-            rho = np.arctan2(dir3[:, 1], dir3[:, 0]) + np.pi
+        boundary, regions = self.point_on_boundary(dir3, switch)
+        vertices = self.vertices[switch].T
+        n = len(vertices)
+        a, b = vertices[regions], vertices[(regions + 1) % n]
+        # Use the same dot product for the edge length and the arc to the point.
+        arc = np.arccos(np.clip((a[:, None, :] @ boundary[:, :, None]).ravel(), -1., 1.))
+        edge = np.arccos(np.clip((a[:, None, :] @ b[:, :, None]).ravel(), -1., 1.))
+        rho = np.zeros_like(arc)
+        np.divide(2 * np.pi * arc, edge, where=arc != 0., out=rho)
+        return rho / n + regions * 2.0 * np.pi / n
 
-        else:
-            dir3_b, fregion = self.point_on_boundary(dir3, switch)
-            nn = vertex.shape[1]
+    def calculate_theta(self, dir3: np.ndarray, switch: str) -> np.ndarray:
+        """Polar angle normalized by the sector boundary along each direction."""
+        center = self.barycenter[switch]
+        omega = np.arccos(np.clip(np.dot(center, dir3.T), -1., 1.))
+        if np.array_equal(center, _north):
+            return omega
+        boundary, _ = self.point_on_boundary(dir3, switch)
+        extent = np.arccos(np.clip(np.dot(center, boundary.T), -1., 1.))
+        theta = np.zeros_like(omega)
+        np.divide(np.pi * omega, extent, where=extent != 0., out=theta)
+        return theta / 2.
 
-            for i in range(fregion.shape[0]):
-                f = fregion[i]
-                d = dir3_b[i, :]
-
-                A = vertex[:, np.mod(f, nn)]
-                B = vertex[:, np.mod(f + 1, nn)]
-
-                # angle between A and B
-                omega = np.dot(A, B)
-                if np.abs(omega) > 1.0:
-                    omega = np.sign(omega)
-
-                # angle between point and A
-                omegap = np.dot(A, d)
-                if np.abs(omegap) > 1.0:
-                    omegap = np.sign(omegap)
-
-                omega = np.arccos(omega)
-                omegap = np.arccos(omegap)
-
-                if omegap != 0.0:
-                    rho[i] = 2 * np.pi * omegap / omega / nn + f * 2.0 * np.pi / nn
-                else:
-                    rho[i] = f * 2.0 * np.pi / nn
-
-        return rho
-
-    def calculate_theta(self, dir3, switch):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    12/09/2020 SS 1.0 original
-        @PARAM   dir3 direction in fundamental sector. size is nx3
-                 switch color using pg or laue group
-        @DETAIL  this function is used to calculate the polar angle
-        of direction vectors. it is assumed that the direction vector
-        lies inside the SST
-        '''
-        vertex = self.vertices[switch]
-        dir3_b, fregion = self.point_on_boundary(dir3, switch)
-        theta = np.zeros(
-            [
-                dir3.shape[0],
-            ]
-        )
-
-        bar_cen = self.barycenter[switch]
-
-        # handle triclinic and monoclinic cases a little differently
-        if np.all(bar_cen == np.array([0.0, 0.0, 1.0])):
-            dp = np.dot(np.array([0.0, 0.0, 1.0]), dir3.T)
-            # catch some cases where dot product is 1+/-epsilon
-            mask = np.abs(dp) > 1.0
-            dp[mask] = np.sign(dp[mask])
-            theta = np.arccos(dp)
-
-        else:
-            # first calculate the angle the point makes with the barycenter
-            omega = np.dot(bar_cen, dir3.T)
-            mask = np.abs(omega) > 1.0
-            omega[mask] = np.sign(omega[mask])
-
-            # calculate the angle the boundary point makes with the barycenter
-            omegap = np.dot(bar_cen, dir3_b.T)
-            mask = np.abs(omegap) > 1.0
-            omegap[mask] = np.sign(omegap[mask])
-
-            omega = np.arccos(omega)
-            omegap = np.arccos(omegap)
-
-            zmask = omegap == 0.0
-
-            theta[~zmask] = np.pi * omega[~zmask] / omegap[~zmask] / 2.0
-            theta[zmask] = 0.0
-        return theta
-
-    def hue_speed(self, rho):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    12/09/2020 SS 1.0 original
-                 10/19/2026 SS 1.1 wrap rho in [-pi, pi]
-        @PARAM   rho azimuthal angle
-        @DETAIL  calculate the hue speed for a vector of azimuthal angles
-                this is utilized in increasing the area of the red, blue and
-                green regions
-        '''
-
+    def hue_speed(self, rho: np.ndarray) -> np.ndarray:
+        """Hue speed with Gaussian peaks at the red, green, and blue vertices."""
         def wrap(x: np.ndarray) -> np.ndarray:
             return np.mod(x + np.pi, 2.0 * np.pi) - np.pi
 
@@ -665,34 +236,15 @@ class sector:
 
         return v
 
-    def hue_speed_normalization_factor(self):
+    def hue_speed_normalization_factor(self) -> None:
         pass
 
-    def calc_hue(self, dir3, switch):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    10/28/2020 SS 1.0 original
-                 11/23/2020 SS 1.2 added mask argument which tell the directions
-                 for which the supergroup reductions dont match the point or laue
-                 group reductions. mask has size dir3.shape[0]
-                 12/09/2020 SS 2.0 completely rewrite the way in which computation
-                 is performed. all the routines have been rewritten
+    def calc_hue(self, dir3: np.ndarray, switch: str) -> np.ndarray:
+        """Integrate hue speed from 0 to each azimuth, relative to a full turn.
 
-        @PARAM   dir3 direction in fundamental sector. behavior is undefined if
-                 direction is outside the fundamental sector
-                 switch color by laue group or point group? acceptable values are 'super', 'superlaue'
-                'super' ----> point group coloring
-                'superlaue' ----> laue group coloring
-        @DETAIL  calculate hue. this is aggigned based on the azimuthal angle in the
-        stereographic triangle. the laueswitch controls which fundamental sector to use.
-
-        the original integrated hue_speed with a 1000-point trapezoid rule from
-        0 to rho for every direction. here the integral is tabulated once on a
-        fine grid (cached on the sector) and interpolated, and the trapezoid
-        rule's leading error term, +(step**2 / 12) * (v'(b) - v'(a)), is added
-        so the result reproduces the 1000-point rule.
-
-        '''
+        The cached integral includes the trapezoid rule's leading error term
+        to reproduce the original 1000-point quadrature.
+        """
         n = 1000  # points used by the original rule
         rho = self.calculate_rho(dir3, switch)
 
@@ -717,47 +269,12 @@ class sector:
 
         return trapezoid_n(rho) / trapezoid_n(np.array(2.0 * np.pi))
 
-    def calc_saturation(self, l):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    10/28/2020 SS 1.0 original
-                 11/12/2020 SS 1.1 added laueswitch as argument
-                 11/16/2020 SS 2.0 more balanced saturation from JAC papaer
-                 the factor lambda_s is hard coded to 1/4. Since lighness is needed,
-                 the function now uses L as an input instead of dir3 to avoid recomputing L
-                 11/23/2020 SS 1.2 added mask argument which tell the directions
-                 for which the supergroup reductions dont match the point or laue
-                 group reductions. mask has size dir3.shape[0]
+    def calc_saturation(self, l: np.ndarray) -> np.ndarray:
+        """Saturation from lightness using the Nolze–Hielscher balance of 1/4."""
+        return 1.0 - 0.5 * np.abs(l - 0.5)
 
-        @PARAM   L lightness values
-        @DETAIL  calculate saturation. this is always set to 1.
-
-        '''
-        s = 1.0 - 2.0 * 0.25 * np.abs(l - 0.5)
-        return s
-
-    def calc_lightness(self, dir3, mask, switch):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    10/28/2020 SS 1.0 original
-                 11/12/2020 SS 1.1 added laueswitch as argument
-                 11/16/2020 SS 1.2 more balanced lightness key from the JAC paper
-                 the factor lambda is hard coded to 1/4
-                 11/23/2020 SS 1.2 added mask argument which tell the directions
-                 for which the supergroup reductions dont match the point or laue
-                 group reductions. mask has size dir3.shape[0]
-                 12/09/2020 SS 2.0 completely rewrite the way in which computation
-                 is performed. all the routines have been rewritten
-                 10/19/2026 SS 2.1 change lightness to 0.25
-
-        @PARAM   dir3 direction in fundamental sector. behavior is undefined if
-                 laueswitch get colors in laue group or pg
-                 mask boolean mask for points where the symmetry reductions donot match the
-                 supergroup symmetry reductions
-        @DETAIL  this function is used to calculate the hsl color for direction vectors
-                in dir3. if laueswitch is True, then color is assigned based on laue group
-
-        '''
+    def calc_lightness(self, dir3: np.ndarray, mask: np.ndarray, switch: str) -> np.ndarray:
+        """Blend the polar-angle lightness components and reflect the opposite sector."""
         theta = np.pi - self.calculate_theta(dir3, switch)
         f1 = theta / np.pi
         f2 = np.sin(theta / 2.0) ** 2
@@ -766,23 +283,12 @@ class sector:
 
         return l
 
-    def get_color(self, dir3, mask, switch):
-        '''
-        @AUTHOR  Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-        @DATE    10/28/2020 SS 1.0 original
-                 11/12/2020 SS 1.1 added laueswitch as argument
-                 11/23/2020 SS 1.2 added mask argument which tell the directions
-                 for which the supergroup reductions dont match the point or laue
-                 group reductions. mask has size dir3.shape[0]
+    def get_color(self, dir3: np.ndarray, mask: np.ndarray, switch: str) -> np.ndarray:
+        """HSL rows for reduced directions using the super or superlaue sector.
 
-        @PARAM   dir3 direction in fundamental sector. behavior is undefined if
-                 mask True if symmetry reduction of dir3 using point group does not
-                 match the super group and False otherwise
-                 switch get colors in laue group or pg
-        @DETAIL  this function is used to calculate the hsl color for direction vectors
-                in dir3. if laueswitch is True, then color is assigned based on laue group
-
-        '''
+        The mask selects directions whose symmetry reduction differs from the
+        supergroup reduction.
+        """
         hsl = np.zeros(dir3.shape)
 
         hsl[:, 0] = self.calc_hue(dir3, switch)

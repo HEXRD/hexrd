@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import field
 from typing import Optional, TYPE_CHECKING
@@ -198,6 +199,36 @@ def _frame_csr(data, row, col, shape, dtype) -> csr_array:
     return csr_array((data, (row, col)), shape=shape, dtype=dtype)
 
 
+def _frame_pixels(row: np.ndarray, col: np.ndarray, data: np.ndarray, shape: tuple[int, int],
+                  *, promote_counts: bool = False) -> tuple[np.ndarray, np.ndarray]:
+    """Flatten coordinates, coalescing duplicates in the reader's count dtype."""
+    from scipy.sparse import csr_array
+
+    if row.dtype.kind in 'iu' or promote_counts:
+        if (np.any(row < 0) or np.any(row >= shape[0]) or
+                np.any(col < 0) or np.any(col >= shape[1])):
+            raise ValueError('frame-cache pixel index is out of bounds')
+        ids = np.multiply(row, shape[1], dtype=np.int64, casting='unsafe')
+        ids = np.add(ids, col, out=None if promote_counts else ids)
+        if np.all(ids[1:] > ids[:-1]):
+            return ids, data
+    dtype = np.float64 if promote_counts and data.dtype.kind in 'iu' else data.dtype
+    frame = csr_array((data, (row, col)), shape=shape, dtype=dtype)
+    return _csr_pixels(frame)
+
+
+def _csr_pixels(frame: csr_array) -> tuple[np.ndarray, np.ndarray]:
+    ids = np.empty(frame.nnz, dtype=np.int64)
+    transforms._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
+    return ids, frame.data
+
+
+def _csr_chunks(frames: Iterable[csr_array], row_of_frame: np.ndarray,
+                max_pixels: int = 8_000_000) -> Iterator[tuple[np.ndarray, ...]]:
+    """Stream CSR frames in bounded batches without changing their pixel order."""
+    yield from _pixel_chunks(map(_csr_pixels, frames), row_of_frame, max_pixels)
+
+
 def _pixel_chunks(frames, row_of_frame, max_pixels):
     """Pack streamed (pixel IDs, weights) into bounded float64 frame batches."""
     ids, values, counts = [], [], []
@@ -287,19 +318,9 @@ class ImageSeries:
     def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
         """Stream sparse pixels without materializing the image series."""
         def load_frame(i):
-            data = self._arrs[f'{i}_data']
-            row, col = self._arrs[f'{i}_row'], self._arrs[f'{i}_col']
-            if (np.any(row < 0) or np.any(row >= self._shape[0])
-                    or np.any(col < 0) or np.any(col >= self._shape[1])):
-                raise ValueError('frame-cache pixel index is out of bounds')
-            ids = row.astype(np.int64) * self._shape[1] + col
-            data = data.astype(self._dtype, copy=False)
-            if np.any(np.diff(ids) <= 0):
-                # Coalesce before thresholding; promote integers to avoid overflow.
-                dtype = np.float64 if data.dtype.kind in 'iu' else data.dtype
-                frame = _frame_csr(data, row, col, self._shape, dtype).tocoo()
-                return frame.row.astype(np.int64)*self._shape[1]+frame.col, frame.data
-            return ids, data
+            data = self._arrs[f'{i}_data'].astype(self._dtype, copy=False)
+            return _frame_pixels(self._arrs[f'{i}_row'], self._arrs[f'{i}_col'], data,
+                                 self._shape, promote_counts=True)
 
         workers = max(1, min(self._max_workers, 8))
         if workers == 1:
@@ -362,17 +383,9 @@ class RoiImageSeries:
         r0, c0 = self._roi
         rows, cols = self._shape
 
-        def pixels():
-            frames = self._images
-            if frames is None:
-                frames = (image[r0:r0 + rows, c0:c0 + cols]
-                          for image in self._parent.images)
-            for frame in frames:
-                ids = np.empty(frame.nnz, dtype=np.int64)
-                transforms._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
-                yield ids, frame.data
-
-        yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
+        frames = self._images if self._images is not None else (
+            image[r0:r0 + rows, c0:c0 + cols] for image in self._parent.images)
+        yield from _csr_chunks(frames, row_of_frame, max_pixels)
 
     def __len__(self):
         return len(self._parent)

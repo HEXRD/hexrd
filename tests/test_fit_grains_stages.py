@@ -221,6 +221,9 @@ def test_overlap_saturation_and_completeness(context, tmp_path) -> None:
         assert fg.determine_valid_reflections(
             extracted, context.instrument, tmp_path, grain_id=9
         ).count == count
+    np.savez(archive, first=np.array([[[9, 0], [3, 1]]], dtype=np.int8),
+             second=np.array([[[3, 0], [9, 1]]], dtype=np.int64))
+    assert fg.determine_valid_reflections(extracted, context.instrument, tmp_path, grain_id=9).count == 0
     np.savez(archive, rings=np.arange(4))
     with pytest.raises(IndexError):
         fg.determine_valid_reflections(extracted, context.instrument, tmp_path, grain_id=9)

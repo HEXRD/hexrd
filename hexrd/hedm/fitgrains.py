@@ -9,7 +9,7 @@ import logging
 from functools import lru_cache, partial
 from io import BytesIO
 from itertools import compress
-from multiprocessing import TimeoutError, get_context
+from multiprocessing import TimeoutError
 from pathlib import Path
 from time import perf_counter
 from typing import Callable, Generator, Iterator, Mapping, Sequence, cast
@@ -27,18 +27,8 @@ from hexrd.core.instrument.hedm_instrument import _standard_pull_spots
 from hexrd.core.material.crystallography import PlaneData
 from hexrd.core.material.material_data import Material
 from hexrd.hedm.experiment import FitGrains, HedmExperiment
-from hexrd.hedm.fitting.grains import (
-    GrainFitProblem,
-    ReflectionData,
-    Reflections,
-    SpotResults,
-)
-from hexrd.hedm.grain_data import (
-    GrainData as GrainData,
-    GrainFit,
-    write_results as write_results,
-)
-
+from hexrd.hedm.fitting.grains import GrainFitProblem, ReflectionData, Reflections, SpotResults
+from hexrd.hedm.grain_data import GrainData as GrainData, GrainFit, write_results as write_results
 from hexrd.hedm.spots import SpotMeasurements, SpotTable, measure_spots
 
 logger = logging.getLogger(__name__)
@@ -106,12 +96,8 @@ class FitGrainsContext:
 
     def problem(self, reflections: Reflections) -> GrainFitProblem:
         """Prepare the numerical problem once for a set of measured reflections."""
-        return GrainFitProblem(
-            self.instrument,
-            reflections,
-            self.plane_data.latVecOps['B'],
-            self.plane_data.wavelength,
-        )
+        return GrainFitProblem(self.instrument, reflections, self.plane_data.latVecOps['B'],
+                               self.plane_data.wavelength)
 
 
 _standard_extract = FitGrainsContext.extract
@@ -157,26 +143,20 @@ def prepare_fit_grains(
     *,
     write_spots_files: bool = True,
     return_pull_spots_data: bool = False,
-    image_series: dict[str, OmegaImageSeries] | None = None,
 ) -> FitGrainsContext:
     """Resolve inputs preserving exclusions; CLI selection uses load_fit_material."""
     settings = experiment.fit_grains
     settings.tolerance.iterations()  # Validate required settings before loading data.
     settings.require_threshold()
-    series = fit_image_series(experiment) if image_series is None else image_series
+    series = fit_image_series(experiment)
     if not series:
         raise ValueError('fit-grains requires at least one image series')
     omega_start = next(iter(series.values())).omega[0, 0]
     return FitGrainsContext(
         (material or experiment.get_active_material())._material.planeData,
-        experiment.instrument,
-        series,
-        settings,
-        experiment.eta_ranges,
-        np.radians(omega_start + np.array([0.0, 360.0])),
-        str(experiment.analysis_dir),
-        write_spots_files,
-        return_pull_spots_data,
+        experiment.instrument, series, settings, experiment.eta_ranges,
+        np.radians(omega_start + np.array([0.0, 360.0])), str(experiment.analysis_dir),
+        write_spots_files, return_pull_spots_data,
     )
 
 
@@ -251,13 +231,8 @@ def fit_grain(
         # The refit already validates the mapped predictions for the final pass.
         if i + 1 == len(tolerances) and settings.refit is not None:
             calculated = problem.predict(parameters, context.omega_period)
-            refined = refine_valid_reflections(
-                observations,
-                calculated,
-                context.instrument,
-                context.image_series,
-                settings.refit,
-            )
+            refined = refine_valid_reflections(observations, calculated, context.instrument,
+                                               context.image_series, settings.refit)
             if refined.count > 12:
                 problem = context.problem(refined.panels)
                 parameters = problem.fit(parameters)
@@ -271,13 +246,9 @@ def fit_grain(
     )
 
 
-class NoPredictedReflections(RuntimeError):
-    """No reflections intersect the measured detector and omega range."""
-
-
 @lru_cache(maxsize=4)
-def _overlap_index(archive: bytes) -> tuple[np.ndarray, ...] | None:
-    """Index small panel archives as compact grain-sorted pairs per ring."""
+def _overlap_index(archive: bytes) -> np.ndarray | None:
+    """Index small panel archives once for all rings, ordered by grain ID."""
     rings: list[np.ndarray] = []
     if len(archive) > _OVERLAP_INDEX_BYTES:
         return None
@@ -287,9 +258,28 @@ def _overlap_index(archive: bytes) -> tuple[np.ndarray, ...] | None:
         for group in tables.values():
             if group.ndim != 3 or group.shape[2] < 2 or group.dtype.kind != 'i':
                 return None
-            pairs = group[..., :2].reshape(-1, 2)
-            rings.append(pairs[pairs[:, 0].argsort()])
-    return tuple(rings)
+            rings.append(group[..., :2].reshape(-1, 2))
+    if not rings:
+        return np.empty((0, 2), dtype=int)
+    pairs = np.concatenate(rings)
+    return pairs[pairs[:, 0].argsort()]
+
+
+def _overlap_ids(path: Path, grain_id: int | None, dtype: np.dtype) -> Iterator[np.ndarray]:
+    if grain_id is None:
+        raise ValueError('grain_id is required when using an overlap table')
+    if (type(grain_id) is int and grain_id.bit_length() < 64
+            and np.can_cast(dtype, np.int64) and path.stat().st_size <= _OVERLAP_INDEX_BYTES):
+        with path.open('rb') as source:
+            pairs = _overlap_index(source.read(_OVERLAP_INDEX_BYTES + 1))
+        if pairs is not None:
+            grains = pairs[:, 0]
+            yield pairs[grains.searchsorted(grain_id):grains.searchsorted(grain_id, 'right'), 1]
+            return
+    with np.load(path) as tables:
+        for group in tables.values():
+            for table in group:
+                yield table[table[:, 0] == grain_id, 1]
 
 
 def determine_valid_reflections(
@@ -309,35 +299,17 @@ def determine_valid_reflections(
     for name, spots in results.items():
         panel = instrument.detectors[name]
         ids = spots.peak_ids if isinstance(spots, SpotTable) else np.array([spot[0] for spot in spots])
-        valid = ids >= 0
-        keep = valid.copy()
+        keep = ids >= 0
+        found += int(np.count_nonzero(keep))
+        total += len(ids)
         if panel.saturation_level is not None:
             intensities = spots.maximum if isinstance(spots, SpotTable) else np.array([spot[4] for spot in spots])
-            keep[valid] &= intensities[valid] < panel.saturation_level
+            keep[keep] = intensities[keep] < panel.saturation_level
         path = Path(analysis_dirname) / name / OVERLAP_TABLE_FILE
         if path.exists():
-            if grain_id is None:
-                raise ValueError('grain_id is required when using an overlap table')
-            index = None
-            if (
-                type(grain_id) is int and grain_id.bit_length() < 64
-                and np.can_cast(ids.dtype, np.int64)
-                and path.stat().st_size <= _OVERLAP_INDEX_BYTES
-            ):
-                with path.open('rb') as source:
-                    index = _overlap_index(source.read(_OVERLAP_INDEX_BYTES + 1))
-            if index is None:
-                with np.load(path) as tables:
-                    for group in tables.values():
-                        for table in group:
-                            keep &= ~np.isin(ids, table[table[:, 0] == grain_id, 1])
-            else:
-                for pairs in index:
-                    grains = pairs[:, 0]
-                    lo = grains.searchsorted(grain_id)
-                    hi = grains.searchsorted(grain_id, 'right')
-                    if hi > lo:
-                        keep &= ~np.isin(ids, pairs[lo:hi, 1])
+            for excluded in _overlap_ids(path, grain_id, ids.dtype):
+                if excluded.size:
+                    keep &= ~np.isin(ids, excluded)
         if not np.any(keep):
             culled[name] = ReflectionData.from_spots([])
         elif isinstance(spots, SpotTable):
@@ -345,10 +317,8 @@ def determine_valid_reflections(
             culled[name] = ReflectionData(spots.hkls[keep].T, xyo)
         else:
             culled[name] = ReflectionData.from_spots(list(compress(spots, keep)))
-        total += len(ids)
-        found += int(np.count_nonzero(valid))
     if total == 0:
-        raise NoPredictedReflections(
+        raise RuntimeError(
             'simulated number of reflections is 0; '
             'check instrument config or grain parameters'
         )
@@ -384,73 +354,44 @@ def refine_valid_reflections(
 _worker_context: FitGrainsContext | None = None
 
 
-def _fit_row(
-    row: np.ndarray, *, rolling: bool, context: FitGrainsContext | None = None,
-) -> GrainFitResult:
-    context = context or _worker_context
-    assert context is not None
-    grain_id, parameters = int(row[0]), row[3:15]
-    try:
-        return fit_grain(grain_id, parameters, context)
-    except NoPredictedReflections:
-        if not rolling:
-            raise
-        return GrainFitResult(grain_id, 0., np.inf, parameters)
-
-
-def _initialize_worker(context: FitGrainsContext, rolling: bool) -> None:
+def _initialize_worker(context: FitGrainsContext) -> None:
     global _worker_context
     _worker_context = context
-    if rolling:
-        warnings.filterwarnings('ignore', message='Not enough valid reflections', category=RuntimeWarning)
-        logging.getLogger().addFilter(lambda r: r.msg != 'window for %s falls outside omega range')
 
 
-def _until_canceled(
-    next_result: Callable[[float], GrainFitResult], count: int, canceled: Callable[[], bool]
-) -> Iterator[GrainFitResult]:
-    while count and not canceled():
-        try:
-            result = next_result(0.25)
-        except TimeoutError:
-            continue
-        yield result
-        count -= 1
+def _fit_worker(row: np.ndarray) -> GrainFitResult:
+    assert _worker_context is not None
+    return fit_grain(int(row[0]), row[3:15], _worker_context)
 
 
-def fit_rows(
+def _fit_rows(
     table: np.ndarray, context: FitGrainsContext, workers: int,
-    canceled: Callable[[], bool] | None = None, *, rolling: bool = False,
-    show_progress: bool = False,
+    canceled: Callable[[], bool] | None,
 ) -> Generator[GrainFitResult, None, None]:
-    """Yield fits in table order and report each result after its caller consumes it."""
-    workers = min(workers, len(table))
-    with (
-        ExitStack() as stack,
-        progress_bar(total=len(table), unit='grain', disable=not show_progress) as bar,
-    ):
-        if not len(table):
+    """Fit in table order. Poll in-flight work only when cancellation is enabled."""
+    if workers == 1 and canceled is None:
+        for row in table:
+            yield fit_grain(int(row[0]), row[3:15], context)
+        return
+    if constants.mp_context.get_start_method() == 'fork':
+        for series in context.image_series.values():
+            adapter = getattr(series, '_adapter', None)
+            if getattr(adapter, '_budget', 0) is None:
+                series[0]  # Share eager frames through copy-on-write.
+    with constants.mp_context.Pool(workers, _initialize_worker, (context,)) as pool:
+        if canceled is None:
+            chunksize = max(1, min(4, len(table) // (4 * workers)))
+            yield from pool.imap(_fit_worker, table, chunksize)
             return
-        if workers == 1 and canceled is None:
-            rows: Iterator[GrainFitResult] = map(partial(_fit_row, context=context, rolling=rolling), table)
-        else:
-            processes = get_context('spawn') if rolling else constants.mp_context
-            if processes.get_start_method() == 'fork':
-                for series in context.image_series.values():
-                    adapter = getattr(series, '_adapter', None)
-                    if getattr(adapter, '_budget', 0) is None:
-                        series[0]  # Share eager frames through copy-on-write.
-            pool = stack.enter_context(processes.Pool(workers, _initialize_worker, (context, rolling)))
-            run = partial(_fit_row, rolling=rolling)
-            if canceled is None:
-                chunksize = max(1, min(4, len(table) // (4 * workers)))
-                rows = pool.imap(run, table, chunksize=chunksize)
-            else:
-                rows = _until_canceled(pool.imap(run, table).next, len(table), canceled)
-        for result in rows:
+        pending = pool.imap(_fit_worker, table)
+        remaining = len(table)
+        while remaining and not canceled():
+            try:
+                result = pending.next(0.25)
+            except TimeoutError:
+                continue
             yield result
-            report_fit(result.grain_id, result.completeness, result.chisq)
-            bar.update()
+            remaining -= 1
 
 
 def fit_grains(
@@ -493,7 +434,8 @@ def fit_grains(
         workers = min(experiment.max_workers, len(table))
         with (
             stage('Fit grains'),
-            closing(fit_rows(table, context, workers, check_if_canceled_func, show_progress=show_progress)) as rows,
+            closing(_fit_rows(table, context, workers, check_if_canceled_func)) as rows,
+            progress_bar(total=len(table), unit='grain', disable=not show_progress) as bar,
         ):
             activity(f'Workers: {workers} · Tolerance passes: {len(context.settings.tolerance.iterations())}')
             fits, spots = [], {}
@@ -501,6 +443,8 @@ def fit_grains(
                 fits.append(result.as_tuple())
                 if result.spots is not None:
                     spots[result.grain_id] = result.spots
+                report_fit(result.grain_id, result.completeness, result.chisq)
+                bar.update()
             if len(fits) < len(table):
                 logger.info('Fit grains canceled.')
                 return None

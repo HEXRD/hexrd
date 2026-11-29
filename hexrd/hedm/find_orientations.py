@@ -449,32 +449,27 @@ def _clip_to_panel(detector: Detector, xy: np.ndarray) -> np.ndarray:
 def _dbscan(points: np.ndarray, eps: float, min_samples: int) -> np.ndarray:
     """DBSCAN for the small candidate sets produced by orientation scoring."""
     n = len(points)
-    if n <= 1024:
-        distance = np.zeros((n, n))
-        for coordinate in points.T:
-            distance += (coordinate[:, None] - coordinate[None, :]) ** 2
-        neighbors = distance <= eps * eps
-        core = neighbors.sum(axis=1) >= min_samples
-        labels = np.full(n, -1, dtype=int)
-        cluster = 0
-        for i in range(n):
-            if labels[i] >= 0 or not core[i]:
-                continue
-            pending = [i]
-            while pending:
-                j = pending.pop()
-                if labels[j] >= 0:
-                    continue
-                labels[j] = cluster
-                if core[j]:
-                    pending.extend(np.flatnonzero(neighbors[j] & (labels < 0)))
-            cluster += 1
-        return labels
+    if n > 1024:
+        from sklearn.cluster import dbscan
 
-    from sklearn.cluster import dbscan
+        return dbscan(points, eps=eps, min_samples=min_samples,
+                      metric='minkowski', p=2, n_jobs=1)[1]
 
-    return dbscan(points, eps=eps, min_samples=min_samples,
-                  metric='minkowski', p=2, n_jobs=1)[1]
+    from scipy.sparse.csgraph import connected_components
+
+    distance = np.zeros((n, n))
+    for coordinate in points.T:
+        distance += (coordinate[:, None] - coordinate[None, :]) ** 2
+    neighbors = distance <= eps * eps
+    core = neighbors.sum(axis=1) >= min_samples
+    labels = np.full(n, -1, dtype=int)
+    if core.any():
+        _, components = connected_components(neighbors[np.ix_(core, core)], directed=False)
+        labels[core] = components
+        # Shared border points belong to the first core cluster in input order.
+        border = np.where(neighbors[np.ix_(~core, core)], components, n).min(axis=1)
+        labels[~core] = np.where(border == n, -1, border)
+    return labels
 
 
 @stage('Clustering')
@@ -505,30 +500,22 @@ def cluster_grains(experiment: HedmExperiment, plane_data: PlaneData,
     if n > 25000 and algorithm in (Algo.SPH_DBSCAN, Algo.FCLUSTERDATA):
         algorithm = Algo.ORT_DBSCAN
 
-
     if algorithm is Algo.FCLUSTERDATA:
         from scipy.cluster.hierarchy import fcluster, linkage
         distances = native._quatDistances(keep.T, qsym.T)
         labels = fcluster(linkage(distances), np.radians(radius), criterion='distance')
+    elif algorithm is Algo.SPH_DBSCAN:
+        from sklearn.cluster import dbscan
+        from scipy.spatial.distance import squareform
+        distances = squareform(native._quatDistances(keep.T, qsym.T))
+        _, labels = dbscan(distances, eps=np.radians(radius),
+                           min_samples=min_samples, metric='precomputed')
+        labels = labels + 1
     else:
-        if algorithm is Algo.SPH_DBSCAN:
-            from sklearn.cluster import dbscan
-            from scipy.spatial.distance import squareform
-            pdist = squareform(native._quatDistances(keep.T, qsym.T))
-            _, labels = dbscan(pdist, eps=np.radians(radius),
-                               min_samples=min_samples, metric='precomputed')
-        else:
-            if algorithm is Algo.ORT_DBSCAN:
-                pts, eps = keep[1:, :].T, 0.25 * np.radians(radius)
-            else:
-                pts, eps = keep.T, 0.5 * np.radians(radius)
-            labels = _dbscan(pts, eps, min_samples)
-
-        # relabel: clusters 1..N, noise -1
-        labels = np.asarray(labels, dtype=int)
-        noise = labels == -1
-        labels += 1
-        labels[noise] = -1
+        ortho = algorithm is Algo.ORT_DBSCAN
+        points = keep[1:].T if ortho else keep.T
+        eps = (0.25 if ortho else 0.5) * np.radians(radius)
+        labels = _dbscan(points, eps, min_samples) + 1
 
     qbar = _cluster_means(keep, labels, qsym)
     # the euclidean algorithms can split one orientation across clusters;

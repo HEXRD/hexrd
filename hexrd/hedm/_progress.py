@@ -206,15 +206,11 @@ class Dashboard(logging.Handler):
     def supported(stream: TextIO) -> bool:
         return stream.isatty() and os.environ.get('TERM') != 'dumb'
 
-    def __init__(self, *, fitting: bool = False, realtime: bool = False) -> None:
+    def __init__(self, *, fitting: bool = False) -> None:
         super().__init__()
         self.fitting = fitting
-        self.realtime = realtime
-        stages = ('Configuration', 'Acquisition', 'Rolling fit') if realtime else (FIT_STAGES if fitting else STAGES)
-        self.stages = {name: _Stage() for name in stages}
+        self.stages = {name: _Stage() for name in (FIT_STAGES if fitting else STAGES)}
         self.analysis = ''
-        self.fit_window = ''
-        self.ring_intensities: tuple[tuple[tuple[int, int, int], float], ...] = ()
         self.recent: deque[tuple[int, float, float]] = deque(maxlen=12)
         self.message = ''
         self.diagnostics: dict[str, str] = {}

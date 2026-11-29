@@ -24,9 +24,9 @@ __all__ = ['HedmExperiment', 'index', 'refine']
 logger = logging.getLogger('hexrd.hedm')
 
 
-def _as_experiment(source: HedmExperiment | str | Path, *, load_images: bool = True) -> HedmExperiment:
+def _as_experiment(source: HedmExperiment | str | Path) -> HedmExperiment:
     if isinstance(source, (str, Path)):
-        return HedmExperiment(str(source), load_images=load_images)
+        return HedmExperiment(str(source))
     return source
 
 

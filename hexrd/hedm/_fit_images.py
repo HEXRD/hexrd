@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 import os
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence, overload
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence, overload
 
 import numpy as np
 from scipy.sparse import csr_array
@@ -21,7 +21,7 @@ from hexrd.core.utils.concurrent import map_buffered
 from hexrd.core.imageseries.baseclass import ImageSeries, unwrap_image_series
 from hexrd.core.imageseries.imageseriesabc import RegionType
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _readonly_frame, read_fch5_frame
-from hexrd.core.imageseries.load._fch5 import ColumnReader, _column, foreground_reader
+from hexrd.core.imageseries.load._fch5 import CSRFrame, ColumnReader, _column, foreground_reader
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm._progress import activity, check_cancelled
 from hexrd.hedm.experiment import HedmExperiment, ImageCache, _AdapterImageSeries, _FCH5_PARALLEL_MIN_PIXELS
@@ -31,11 +31,13 @@ if TYPE_CHECKING:
     from hexrd.hedm.xrdutil.utils import Patch
 
 
-class SparseImageSeries(ImageSeries):
-    """Expose CSR frames and dense pixel selections through the ImageSeries interface."""
+class _FitImageSeries(ImageSeries):
+    """Read sparse frames without materializing a registered cache's dense images.
 
-    def _frame(self, index: int) -> csr_array:
-        raise NotImplementedError
+    Lazy FCH5 frames share a byte-bounded LRU. Dataset handles are process-local
+    and excluded from pickle state; borrowed groups remain caller-owned.
+    Patch reads decode only the requested row span, caching row offsets.
+    """
 
     def __iter__(self) -> Iterator[csr_array]:
         return (self._frame(i) for i in range(len(self)))
@@ -58,20 +60,8 @@ class SparseImageSeries(ImageSeries):
             return self._pixels(key)
         return self._frame(key)
 
-    def _pixels(self, key: tuple) -> np.ndarray:
-        return sample_pixels(self._frame(key[0]), key[1:])
-
     def get_region(self, index: int, region: RegionType) -> np.ndarray:
         return self._frame(index)[slice(*region[0]), slice(*region[1])].toarray()
-
-
-class _FitImageSeries(SparseImageSeries):
-    """Read sparse frames without materializing a registered cache's dense images.
-
-    Lazy FCH5 frames share a byte-bounded LRU. Dataset handles are process-local
-    and excluded from pickle state; borrowed groups remain caller-owned.
-    Patch reads decode only the requested row span, caching row offsets.
-    """
 
     def __init__(self, source: Any, cache_size_mb: float | None = None) -> None:
         while isinstance(source, OmegaImageSeries):
@@ -80,10 +70,8 @@ class _FitImageSeries(SparseImageSeries):
             source = source._series
         super().__init__(source)
         self.frame_cache = unwrap_image_series(source)
-        self._budget = None
-        if (cache_size_mb is not None and isinstance(self.frame_cache, FrameCacheImageSeriesAdapter)
-                and self.frame_cache._style == 'fch5'):
-            self._budget = int(cache_size_mb * 1024**2)
+        lazy = isinstance(self.frame_cache, FrameCacheImageSeriesAdapter) and self.frame_cache._style == 'fch5'
+        self._budget = int(cache_size_mb * 1024**2) if lazy and cache_size_mb is not None else None
         self._region_columns: tuple[ColumnReader, ColumnReader] | None = None
         self._frames: OrderedDict[int | tuple, csr_array | np.ndarray] = OrderedDict()
         self._bytes = 0
@@ -138,11 +126,9 @@ class _FitImageSeries(SparseImageSeries):
 
     @staticmethod
     def _size(frame: csr_array | np.ndarray) -> int:
-        return (
-            frame.nbytes
-            if isinstance(frame, np.ndarray)
-            else frame.data.nbytes + frame.indices.nbytes + frame.indptr.nbytes
-        )
+        if isinstance(frame, np.ndarray):
+            return frame.nbytes
+        return frame.data.nbytes + frame.indices.nbytes + frame.indptr.nbytes
 
     def _remember(self, key: int | tuple, frame: csr_array | np.ndarray) -> None:
         size = self._size(frame)
@@ -203,7 +189,7 @@ class _FitImageSeries(SparseImageSeries):
             except (IndexError, KeyError, OSError, MemoryError, RuntimeError, TypeError, ValueError):
                 return  # The regular read handles failures at the point of use.
 
-    def _frame(self, index: int, rows: np.ndarray | None = None) -> csr_array:
+    def _frame(self, index: int, row_span: tuple[int, int] | None = None) -> csr_array:
         index = range(len(self))[index]
         source = self.frame_cache
         if self._budget is None:
@@ -214,45 +200,46 @@ class _FitImageSeries(SparseImageSeries):
             if isinstance(cached, csr_array):
                 self._frames.move_to_end(index)
                 return cached
-            if rows is not None and not rows.size:
+            if row_span == (0, 0):
                 return csr_array(tuple(self.shape), dtype=self.dtype)
-            full_frame = True
             group = self._datasets()
-            start, stop = map(int, group['frame_ids'][2 * index : 2 * index + 2])
-            if rows is not None:
-                key = (index, 'rows')
-                offsets = self._frames.get(key)
-                if offsets is None:
+            key = (index, 'rows')
+            offsets = self._frames.get(key) if row_span is not None else None
+            if offsets is None:
+                start, stop = map(int, group['frame_ids'][2 * index : 2 * index + 2])
+                if row_span is not None:
                     offsets = self._row_offsets(group['indices'][start:stop, 0], start)
-                    if offsets is not None:
-                        self._remember(key, offsets)
-                else:
-                    self._frames.move_to_end(key)
-                if isinstance(offsets, np.ndarray):
-                    full_frame = False
-                    start, stop = offsets[rows.min()], offsets[rows.max() + 1]
-                    if self._region_columns is not None:
-                        values, indices = self._region_columns
-                        return _readonly_frame(values(start, stop, 0), indices(start, stop, 0),
-                                               indices(start, stop, 1), self.shape, self.dtype)
-            frame = read_fch5_frame(group['data'], group['indices'], start, stop, self.shape, self.dtype)
-            if full_frame:
-                self._remember(index, frame)
-            return frame
+                if offsets is None:
+                    frame = read_fch5_frame(group['data'], group['indices'], start, stop, self.shape, self.dtype)
+                    self._remember(index, frame)
+                    return frame
+                self._remember(key, offsets)
+            else:
+                self._frames.move_to_end(key)
+            assert isinstance(offsets, np.ndarray) and row_span is not None
+            start, stop = offsets[row_span[0]], offsets[row_span[1]]
+            if self._region_columns is None:
+                return read_fch5_frame(group['data'], group['indices'], start, stop, self.shape, self.dtype)
+            values, indices = self._region_columns
+            return _readonly_frame(values(start, stop, 0), indices(start, stop, 0),
+                                   indices(start, stop, 1), self.shape, self.dtype)
 
     def _pixels(self, key: tuple) -> np.ndarray:
         cached = isinstance(self.frame_cache, FrameCacheImageSeriesAdapter)
-        rows = None
-        if (
-            len(key) == 3
-            and isinstance(key[1], np.ndarray)
-            and key[1].dtype.kind in 'iu'
-        ):
+        row_span = None
+        if len(key) == 3 and isinstance(key[1], np.ndarray) and key[1].dtype.kind in 'iu':
             rows = key[1]
-            if np.any(rows < -self.shape[0]) or np.any(rows >= self.shape[0]):
-                raise IndexError('pixel index out of range')
-            rows = rows.astype(np.int64) % self.shape[0]
-        result = sample_pixels(self._frame(key[0], rows), key[1:], flatten=cached)
+            row_span = (0, 0)
+            if rows.size:
+                height = int(self.shape[0])
+                first, last = int(rows.min()), int(rows.max())
+                if first < -height or last >= height:
+                    raise IndexError('pixel index out of range')
+                if first < 0:
+                    rows = rows.astype(np.int64) % height
+                    first, last = int(rows.min()), int(rows.max())
+                row_span = first, last + 1
+        result = sample_pixels(self._frame(key[0], row_span), key[1:], flatten=cached)
         # The historical experiment view accumulates sparse values into dense zeros.
         return result + np.zeros((), dtype=self.dtype) if cached else result
 
@@ -280,22 +267,6 @@ def sample_pixels(frame: csr_array, key: tuple, *, flatten: bool = False) -> np.
     if not flatten:
         dense += np.zeros((), dtype=dense.dtype)
     return dense.reshape(shape)
-
-
-CSRFrame = tuple[np.ndarray, np.ndarray, np.ndarray]
-
-
-def store_frames(directory: Path, frames: Iterable[CSRFrame]) -> np.ndarray:
-    """Write canonical CSR buffers in frame order, returning their pixel offsets."""
-    offsets = [0]
-    with ExitStack() as stack:
-        files = [stack.enter_context((directory / key).open('wb'))
-                 for key in ('values', 'columns', 'pointers')]
-        for frame in frames:
-            for part, stream, dtype in zip(frame, files, (np.float64, np.int32, np.int32)):
-                stream.write(np.ascontiguousarray(part, dtype=dtype).data)
-            offsets.append(offsets[-1] + len(frame[0]))
-    return np.asarray(offsets, dtype=np.int64)
 
 
 class SpotImageSeries(ImageSeries):
@@ -419,28 +390,31 @@ def _build_foreground(
             return None
 
         read = eager
-    probe = read(len(view) // 2)
+    middle = len(view) // 2
+    probe = read(middle)
     if (probe is None or len(probe[0]) * 8 > pixels
             or (12 * len(probe[0]) + 4 * (int(view.shape[0]) + 1)) * len(view)
             > disk_usage(directory.parent).free // 2):
         return None
     directory.mkdir()
-    with ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 1)) as pool:
-        def frames_to_store() -> Iterator[CSRFrame]:
-            frames = map_buffered(pool, read, range(len(view)), limit=24)
-            for i, frame in enumerate(frames):
-                if canceled and canceled():
-                    raise _FitCanceled
-                if frame is None:
-                    return
-                if detector is not None and i % 24 == 0:
-                    activity(f'{detector} · indexing frame {i + 1:,} of {len(view):,}')
-                yield frame
-
-        offsets = store_frames(directory, frames_to_store())
-    if len(offsets) != len(view) + 1:
-        return None
-    series = SpotImageSeries(view, str(directory), offsets)
+    offsets = [0]
+    with ExitStack() as stack:
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 1)))
+        files = [stack.enter_context((directory / key).open('wb'))
+                 for key in ('values', 'columns', 'pointers')]
+        frames = map_buffered(pool, lambda i: probe if i == middle else read(i),
+                              range(len(view)), limit=24)
+        for i, frame in enumerate(frames):
+            if canceled and canceled():
+                raise _FitCanceled
+            if frame is None:
+                return None
+            if detector is not None and i % 24 == 0:
+                activity(f'{detector} · indexing frame {i + 1:,} of {len(view):,}')
+            for part, stream, dtype in zip(frame, files, (np.float64, np.int32, np.int32)):
+                stream.write(np.ascontiguousarray(part, dtype=dtype).data)
+            offsets.append(offsets[-1] + len(frame[0]))
+    series = SpotImageSeries(view, str(directory), np.asarray(offsets, dtype=np.int64))
     if not view.can_index:
         series.integer_dtype = view.dtype
     return series

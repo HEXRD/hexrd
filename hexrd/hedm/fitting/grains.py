@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import field
 from functools import cached_property, lru_cache
-from typing import Any, Mapping, NamedTuple
+from typing import Any, Mapping, NamedTuple, Sequence
 
 import numpy as np
 from pydantic.dataclasses import dataclass
@@ -239,7 +239,7 @@ def matchOmegas(
     vInv: np.ndarray | None = vInv_ref,
     beamVec: np.ndarray = bVec_ref,
     etaVec: np.ndarray = eta_ref,
-    omePeriod: np.ndarray | list[float] | None = None,
+    omePeriod: np.ndarray | Sequence[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Match each measured omega to the nearer oscillation-angle solution."""
     first, second = native._grainOmegaSolutions(

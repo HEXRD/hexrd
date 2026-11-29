@@ -1,14 +1,12 @@
 import pytest
 from unittest.mock import MagicMock, patch
+from collections.abc import Callable
 import numpy as np
 
 from hexrd.hedm.fitting.calibration.grain import (
     GrainCalibrator,
     sxcal_obj_func,
 )
-
-# --- Fixtures ---
-
 
 @pytest.fixture
 def mock_instr():
@@ -54,9 +52,6 @@ def calibrator(mock_instr, mock_material, grain_params):
     )
 
 
-# --- GrainCalibrator Tests ---
-
-
 def test_initialization(calibrator, mock_material):
     assert calibrator.ome_period == [0, 360]
     assert calibrator.index == 1
@@ -82,174 +77,53 @@ def test_evaluate(calibrator):
     np.testing.assert_array_equal(xys_dict['det1'][0][0], [10, 10, 0.1])
 
 
+@pytest.mark.parametrize(('method', 'simulate'), [('residual', False), ('model', True)])
 @patch('hexrd.hedm.fitting.calibration.grain.sxcal_obj_func')
-def test_residual(mock_obj, calibrator):
+def test_calibrator_calls_objective(mock_obj, calibrator, method, simulate):
     calibrator.data_dict = {
         'pick_xys': {'det1': [[10, 10, 0]]},
         'hkls': {'det1': [[1, 1, 1]]},
     }
-    calibrator.residual()
-
+    getattr(calibrator, method)()
     mock_obj.assert_called_once()
-    assert mock_obj.call_args[1].get('sim_only', False) is False
+    assert mock_obj.call_args.kwargs.get('sim_only', False) is simulate
 
 
-@patch('hexrd.hedm.fitting.calibration.grain.sxcal_obj_func')
-def test_model(mock_obj, calibrator):
-    calibrator.data_dict = {
-        'pick_xys': {'det1': [[10, 10, 0]]},
-        'hkls': {'det1': [[1, 1, 1]]},
-    }
-    calibrator.model()
+@pytest.fixture
+def objective(monkeypatch, mock_instr, grain_params) -> Callable:
+    from hexrd.hedm.fitting.calibration import grain
 
-    mock_obj.assert_called_once()
-    assert mock_obj.call_args[1].get('sim_only') is True
+    xyo = {'det1': [np.array([[10, 10, 0.1], [20, 20, 0.2]])]}
+    hkls = {'det1': [np.array([[1, 1, 1], [2, 0, 0]])]}
+    omega = np.array([0.15, 0.25])
+    monkeypatch.setattr(grain.grainutil, 'matchOmegas', lambda *a, **kw: (None, omega))
 
+    def evaluate(xy: np.ndarray, simulate: bool = False):
+        monkeypatch.setattr(grain.xfcapi, 'gvec_to_xy', lambda *a, **kw: xy)
+        return sxcal_obj_func([grain_params], mock_instr, xyo, hkls, np.eye(3), None, simulate)
 
-# --- Objective Function Tests ---
-
-
-@patch('hexrd.hedm.fitting.calibration.grain.angularDifference')
-@patch('hexrd.hedm.fitting.calibration.grain.xfcapi')
-@patch('hexrd.hedm.fitting.calibration.grain.grainutil')
-@patch('hexrd.hedm.fitting.calibration.grain.xrdutil')
-@patch('hexrd.hedm.fitting.calibration.grain.mutil')
-def test_sxcal_obj_func_residual_mode(
-    mock_mutil, mock_xrd, mock_gutil, mock_xfc, mock_ang, mock_instr
-):
-    grain_params = [np.zeros(12)]
-    xyo_det = {'det1': [np.array([[10, 10, 0.1], [20, 20, 0.2]])]}
-    hkls_idx = {'det1': [np.array([[1, 1, 1], [2, 0, 0]])]}
-
-    mock_xfc.make_rmat_of_expmap.return_value = np.eye(3)
-    mock_mutil.vecMVToSymm.return_value = np.eye(3)
-    mock_mutil.unitVector.side_effect = lambda x: x
-    mock_xrd.apply_correction_to_wavelength.return_value = 0.5
-
-    mock_gutil.matchOmegas.return_value = (
-        [0, 1],
-        np.array([0.15, 0.25]),
-    )  # d_ome = 0.05
-    mock_xfc.make_sample_rmat.return_value = np.zeros((2, 3, 3))
-    mock_xfc.gvec_to_xy.return_value = np.array(
-        [[11, 11], [21, 21]]
-    )  # dx, dy = 1.0
-    mock_ang.return_value = np.array([0.05, 0.05])
-
-    result = sxcal_obj_func(
-        grain_params,
-        mock_instr,
-        xyo_det,
-        hkls_idx,
-        np.eye(3),
-        [0, 360],
-        sim_only=False,
-    )
-
-    assert result.shape == (6,)
-    np.testing.assert_allclose(result[0::3], 1.0)
-    np.testing.assert_allclose(result[1::3], 1.0)
-    np.testing.assert_allclose(result[2::3], 0.05)
+    return evaluate
 
 
-@patch('hexrd.hedm.fitting.calibration.grain.xfcapi')
-@patch('hexrd.hedm.fitting.calibration.grain.grainutil')
-@patch('hexrd.hedm.fitting.calibration.grain.xrdutil')
-@patch('hexrd.hedm.fitting.calibration.grain.mutil')
-def test_sxcal_obj_func_sim_mode(
-    mock_mutil, mock_xrd, mock_gutil, mock_xfc, mock_instr
-):
-    grain_params = [np.zeros(12)]
-    xyo_det = {'det1': [np.array([[10, 10, 0.1]])]}
-    hkls_idx = {'det1': [np.array([[1, 1, 1]])]}
-
-    mock_xfc.make_rmat_of_expmap.return_value = np.eye(3)
-    mock_mutil.vecMVToSymm.return_value = np.eye(3)
-    mock_mutil.unitVector.side_effect = lambda x: x
-    mock_xrd.apply_correction_to_wavelength.return_value = 0.5
-
-    mock_gutil.matchOmegas.return_value = ([0], np.array([0.5]))
-    mock_xfc.gvec_to_xy.return_value = np.array([[100, 100]])
-
-    retval = sxcal_obj_func(
-        grain_params,
-        mock_instr,
-        xyo_det,
-        hkls_idx,
-        np.eye(3),
-        [0, 360],
-        sim_only=True,
-    )
-
-    assert np.array_equal(retval['det1'][0][0], [100, 100, 0.5])
+def test_objective_residual(objective):
+    result = objective(np.array([[11, 11], [21, 21]]))
+    np.testing.assert_allclose(result, [1, 1, 0.05, 1, 1, 0.05])
 
 
-@patch('hexrd.hedm.fitting.calibration.grain.logger')
-@patch('hexrd.hedm.fitting.calibration.grain.xfcapi')
-@patch('hexrd.hedm.fitting.calibration.grain.grainutil')
-@patch('hexrd.hedm.fitting.calibration.grain.xrdutil')
-@patch('hexrd.hedm.fitting.calibration.grain.mutil')
-def test_sxcal_obj_func_infeasible_warning(
-    mock_mutil, mock_xrd, mock_gutil, mock_xfc, mock_log, mock_instr
-):
-    mock_xfc.make_rmat_of_expmap.return_value = np.eye(3)
-    mock_mutil.vecMVToSymm.return_value = np.eye(3)
-    mock_mutil.unitVector.side_effect = lambda x: x
-    mock_gutil.matchOmegas.return_value = ([0], np.array([0.5]))
-    mock_xfc.gvec_to_xy.return_value = np.array([[np.nan, np.nan]])
-
-    xyo = {'det1': [np.array([[10, 10, 0.1]])]}
-    hkl = {'det1': [np.array([[1, 1, 1]])]}
-
-    sxcal_obj_func(
-        [np.zeros(12)],
-        mock_instr,
-        xyo,
-        hkl,
-        np.eye(3),
-        [0, 360],
-        sim_only=True,
-    )
-
-    mock_log.warning.assert_called()
-    assert "infeasible parameters" in mock_log.warning.call_args[0][0]
+def test_objective_model(objective):
+    model = objective(np.array([[100, 100], [21, 21]]), simulate=True)
+    np.testing.assert_array_equal(model['det1'][0], [[100, 100, 0.15], [21, 21, 0.25]])
 
 
-@patch('hexrd.hedm.fitting.calibration.grain.xfcapi')
-@patch('hexrd.hedm.fitting.calibration.grain.grainutil')
-@patch('hexrd.hedm.fitting.calibration.grain.xrdutil')
-@patch('hexrd.hedm.fitting.calibration.grain.mutil')
-def test_sxcal_obj_func_with_distortion(
-    mock_mutil, mock_xrd, mock_gutil, mock_xfc, mock_instr
-):
-    distortion_mock = MagicMock()
-    distortion_mock.apply.side_effect = lambda xy: xy + 1.0
-    mock_instr.detectors['det1'].distortion = distortion_mock
+def test_objective_infeasible_warning(objective, caplog):
+    objective(np.full((2, 2), np.nan), simulate=True)
+    assert 'infeasible parameters' in caplog.text
 
-    mock_xfc.make_rmat_of_expmap.return_value = np.eye(3)
-    mock_mutil.vecMVToSymm.return_value = np.eye(3)
-    mock_mutil.unitVector.side_effect = lambda x: x
-    mock_gutil.matchOmegas.return_value = ([0], np.array([0.5]))
-    mock_xfc.gvec_to_xy.return_value = np.array([[100, 100]])
 
-    xyo = {'det1': [np.array([[10, 10, 0.1]])]}
-    hkl = {'det1': [np.array([[1, 1, 1]])]}
-
-    with patch(
-        'hexrd.hedm.fitting.calibration.grain.angularDifference',
-        return_value=np.array([0]),
-    ):
-        sxcal_obj_func(
-            [np.zeros(12)],
-            mock_instr,
-            xyo,
-            hkl,
-            np.eye(3),
-            [0, 360],
-            sim_only=False,
-        )
-
-    distortion_mock.apply.assert_called()
-    np.testing.assert_array_equal(
-        distortion_mock.apply.call_args[0][0], [[10, 10]]
-    )
+def test_objective_distortion(objective, mock_instr):
+    distortion = MagicMock()
+    distortion.apply.side_effect = lambda xy: xy + 1.0
+    mock_instr.detectors['det1'].distortion = distortion
+    result = objective(np.array([[11, 11], [21, 21]]))
+    np.testing.assert_array_equal(distortion.apply.call_args.args[0], [[10, 10], [20, 20]])
+    np.testing.assert_allclose(result, [0, 0, 0.05, 0, 0, 0.05])

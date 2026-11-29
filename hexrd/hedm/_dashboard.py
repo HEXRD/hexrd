@@ -88,7 +88,7 @@ class WorkflowDashboard(App):
         self._startup_lock = mp.get_context('spawn').RLock()
         self.dashboard = dashboard
         if dashboard.fitting:
-            self.sub_title = 'REALTIME FIT GRAINS' if dashboard.realtime else 'FIT GRAINS'
+            self.sub_title = 'FIT GRAINS'
         self.workflow = workflow
         self.config = config
         self.finished = threading.Event()
@@ -195,14 +195,10 @@ class WorkflowDashboard(App):
             peaks = dict(self.dashboard.peaks)
             recent = tuple(self.dashboard.recent)
             analysis = self.dashboard.analysis
-            rings = self.dashboard.ring_intensities
-            fit_window = self.dashboard.fit_window
         if self.dashboard.fitting:
             self.query_one('#config', Static).update(f'{analysis}   {self.config}' if analysis else self.config)
             if recent != self.recent_grains:
                 grains = self.query_one('#grains', DataTable)
-                if fit_window:
-                    grains.border_title = f'GRAINS · FRAMES {fit_window}'
                 grains.clear()
                 for grain_id, completeness, chisq in recent:
                     grains.add_row(str(grain_id), f'{completeness:.1%}', f'{chisq:.4g}')
@@ -230,8 +226,6 @@ class WorkflowDashboard(App):
         elapsed = now - item.started if item.status == 'running' else item.elapsed
         summary = finished and self.failure is None and self.selected is None
         detail = item.detail or item.status.capitalize()
-        if name == 'Acquisition' and rings:
-            detail += '\nRolling ring intensity\n' + '\n'.join(f'({h} {k} {l})  {v:,.0f}' for (h, k, l), v in rings)
         if summary:
             detail = '\n'.join(f'{key}: {value}' for key, value in diagnostics.items())
             detail = detail or self.dashboard.message or 'Workflow complete'

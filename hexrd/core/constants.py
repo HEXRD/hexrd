@@ -142,79 +142,17 @@ c_erf = np.array(
 >> @DATE:       11/28/2022 SS 1.0 original
 >> @DETAILS:    constants for rodrigues FZ
 """
-FZtypeArray = np.array(
-    [
-        0,
-        0,
-        1,
-        1,
-        1,
-        2,
-        2,
-        2,
-        1,
-        1,
-        1,
-        2,
-        2,
-        2,
-        2,
-        1,
-        1,
-        2,
-        2,
-        2,
-        1,
-        1,
-        1,
-        2,
-        2,
-        2,
-        2,
-        3,
-        3,
-        4,
-        3,
-        4,
-    ]
+# (Rodrigues fundamental-zone type, rotational order) in point-group order.
+_fundamental_zones = (
+    [(0, 0)] * 2                       # triclinic
+    + [(1, 2)] * 3                     # monoclinic
+    + [(2, 2)] * 3                     # orthorhombic
+    + [(1, 4)] * 3 + [(2, 4)] * 4      # tetragonal
+    + [(1, 3)] * 2 + [(2, 3)] * 3      # trigonal
+    + [(1, 6)] * 3 + [(2, 6)] * 4      # hexagonal
+    + [(3, 0), (3, 0), (4, 0), (3, 0), (4, 0)]  # cubic
 )
-
-FZorderArray = np.array(
-    [
-        0,
-        0,
-        2,
-        2,
-        2,
-        2,
-        2,
-        2,
-        4,
-        4,
-        4,
-        4,
-        4,
-        4,
-        4,
-        3,
-        3,
-        3,
-        3,
-        3,
-        6,
-        6,
-        6,
-        6,
-        6,
-        6,
-        6,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ]
-)
+FZtypeArray, FZorderArray = (np.array(column) for column in zip(*_fundamental_zones))
 
 '''
 >> @AUTHOR:     Saransh Singh,

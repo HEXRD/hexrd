@@ -2,7 +2,7 @@ import logging
 import os
 import time
 from functools import cached_property
-from typing import Any, Optional, Union, Sequence
+from typing import Any, Sequence
 
 import h5py
 from numpy.typing import NDArray
@@ -22,20 +22,20 @@ logger = logging.getLogger(__name__)
 
 
 class PP_Base:
-    PROCFMT: Optional[str] = None
+    PROCFMT: str | None = None
 
     def __init__(
         self,
         fname: str,
         omw: OmegaWedges,
-        panel_opts: list,
+        panel_opts: list | None,
         frame_start: int = 0,
         style: str = "npz",
         **kwargs: Any,
     ) -> None:
         self.fname = fname
         self.omwedges = omw
-        self.panel_opts = panel_opts
+        self.panel_opts = [] if panel_opts is None else panel_opts
         self.frame_start = frame_start
         self.style = style
         self.use_frame_list = False
@@ -74,31 +74,22 @@ class PP_Base:
         metadata["omega"] = self.omegas
 
     def save_processed(
-        self, name: str, threshold: int, output_dir: Optional[str] = None
+        self, name: str, threshold: int, output_dir: str | None = None
     ) -> None:
         if output_dir is None:
             output_dir = os.getcwd()
         else:
             os.mkdir(output_dir)
 
-        # add omegas
         pims = self.processed()
         self._attach_metadata(pims.metadata)
-        cache = f"{name}-cachefile." + f"{self.style}"
-        imageseries.write(
-            pims,
-            "dummy",
-            self.PROCFMT,
-            style=self.style,
-            threshold=threshold,
-            cache_file=cache,
-        )
+        cache = f"{name}-cachefile.{self.style}"
+        imageseries.write(pims, "dummy", self.PROCFMT, style=self.style,
+                          threshold=threshold, cache_file=cache)
         logger.info(f"Frame cache saved to {os.path.join(output_dir, cache)}.")
 
 
 class PP_Eiger(PP_Base):
-    """PP_Eiger"""
-
     PROCFMT = "frame-cache"
 
     def __init__(
@@ -111,26 +102,16 @@ class PP_Eiger(PP_Base):
         eiger_stream_v2_threshold: str = "threshold_1",
         eiger_stream_v2_multiplier: float = 1.0,
     ) -> None:
-        super().__init__(
-            fname=fname,
-            omw=omw,
-            panel_opts=[] if panel_opts is None else panel_opts,
-            frame_start=frame_start,
-            style=style,
-        )
+        super().__init__(fname, omw, panel_opts, frame_start, style)
         self._open_raw(self.rawfmt)
         self.eiger_stream_v2_threshold = eiger_stream_v2_threshold
         self.eiger_stream_v2_multiplier = eiger_stream_v2_multiplier
 
         if self.is_eiger_stream_v2:
-            logger.info(
-                "Eiger stream v2 file format detected. Threshold setting is: "
-                + self.eiger_stream_v2_threshold
-            )
+            logger.info("Eiger stream v2 file format detected. Threshold setting is: %s",
+                        self.eiger_stream_v2_threshold)
             if self.eiger_stream_v2_threshold == "man_diff":
-                logger.info(
-                    f"Eiger stream v2 multiplier is: {self.eiger_stream_v2_multiplier}"
-                )
+                logger.info("Eiger stream v2 multiplier is: %s", self.eiger_stream_v2_multiplier)
 
             self.raw.set_option('threshold_setting', self.eiger_stream_v2_threshold)
             self.raw.set_option('multiplier', self.eiger_stream_v2_multiplier)
@@ -147,10 +128,7 @@ class PP_Eiger(PP_Base):
 
 
 class PP_Dexela(PP_Base):
-    """PP_Dexela"""
-
     PROCFMT = "frame-cache"
-
     RAWPATH = "/imageseries"
     DARKPCTILE = 50
 
@@ -165,14 +143,7 @@ class PP_Dexela(PP_Base):
         raw_format: str = "hdf5",
         dark: NDArray | float32 | None = None,
     ) -> None:
-        super().__init__(
-            fname=fname,
-            omw=omw,
-            panel_opts=panel_opts,
-            frame_start=frame_start,
-            style=style,
-        )
-
+        super().__init__(fname, omw, panel_opts, frame_start, style)
         self.rawfmt = "hdf5"
 
         self._panel_id = panel_id
@@ -193,7 +164,7 @@ class PP_Dexela(PP_Base):
         return [('dark', self.dark)] + self.panel_opts
 
     @property
-    def dark(self, nframes: int = 100) -> Union[NDArray, float32]:
+    def dark(self, nframes: int = 100) -> NDArray | float32:
         """Build and return dark image"""
         if self._dark is None:
             usenframes = min(nframes, self.nframes)

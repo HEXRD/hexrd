@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from hexrd.core.experiment import ImageSeries, _pixel_chunks
+from hexrd.core.experiment import ImageSeries, _csr_chunks, _frame_pixels, _pixel_chunks
 
 if TYPE_CHECKING:
     from scipy.sparse import csr_array
@@ -19,19 +19,7 @@ _FCH5_PARALLEL_MIN_PIXELS = 128 * 1024**2
 
 def _fch5_pixels(row: np.ndarray, col: np.ndarray, data: np.ndarray,
                  shape: tuple[int, int], threshold: float | None) -> tuple[np.ndarray, np.ndarray]:
-    from scipy.sparse import csr_array
-
-    canonical = row.dtype.kind in 'iu'
-    if canonical:
-        if (np.any(row < 0) or np.any(col < 0)
-                or np.any(row >= shape[0]) or np.any(col >= shape[1])):
-            raise ValueError('frame-cache pixel index is out of bounds')
-        ids = np.multiply(row, shape[1], dtype=np.int64)
-        ids += col
-        canonical = bool(np.all(ids[1:] > ids[:-1]))
-    if not canonical:
-        frame = csr_array((data, (row, col)), shape=shape, dtype=data.dtype).tocoo()
-        ids, data = frame.row.astype(np.int64) * shape[1] + frame.col, frame.data
+    ids, data = _frame_pixels(row, col, data, shape)
     if threshold is not None:
         data = data.astype(np.float64, copy=False)
         keep = ~(data < threshold)
@@ -145,7 +133,6 @@ class _AdapterImageSeries(ImageSeries):
         from hexrd.core.imageseries.imageseriesabc import ImageSeriesABC
         from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
         from hexrd.core.imageseries.process import ProcessedImageSeries
-        from hexrd.core.extensions import transforms as native
         from hexrd.hedm._progress import check_cancelled
 
         if isinstance(self._series, ImageSeries):
@@ -171,15 +158,12 @@ class _AdapterImageSeries(ImageSeries):
             read = getattr(series, 'sparse_frame', None)
             return read(i) if callable(read) else csr_array(series[i])
 
-        def pixels() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+        def frames() -> Iterator[csr_array]:
             for i in range(len(self)):
                 check_cancelled()
-                frame = sparse_frame(self._series, i)
-                ids = np.empty(frame.nnz, dtype=np.int64)
-                native._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
-                yield ids, frame.data
+                yield sparse_frame(self._series, i)
 
-        yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
+        yield from _csr_chunks(frames(), row_of_frame, max_pixels)
 
     def _read_frame(self, i: int) -> csr_array:
         from scipy.sparse import csr_array

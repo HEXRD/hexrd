@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 import logging
 
 import numpy as np
@@ -22,15 +22,36 @@ def numbered_images(
         yield imgio.imread(folder + stem + str(number).zfill(digits) + extension)
 
 
+def gen_nf_dark(
+    data_folder: str, img_nums: Sequence[int], num_for_dark: int, nrows: int, ncols: int,
+    dark_type: str = 'median', stem: str = 'nf_', num_digits: int = 5, ext: str = '.tif',
+) -> np.ndarray:
+    """Reduce the requested calibration frames to one floating-point image."""
+    numbers = (img_nums[i] for i in range(num_for_dark))
+    frames = numbered_images(data_folder, numbers, stem, num_digits, ext)
+    if dark_type == 'min':
+        if num_for_dark <= 0:
+            raise ValueError('A minimum dark image requires at least one frame')
+        minimum = np.empty((nrows, ncols))
+        minimum[:] = next(frames)
+        for frame in frames:
+            np.minimum(minimum, frame, out=minimum, dtype=float, casting='unsafe')
+        return minimum
+    if dark_type != 'median':
+        raise ValueError(f'Unknown dark image reduction {dark_type!r}')
+    stack = np.empty((num_for_dark, nrows, ncols))
+    for slot, frame in zip(stack, frames):
+        slot[:] = frame
+    return np.median(stack, axis=0, overwrite_input=True)
+
+
 def gen_median_image(
     data_folder: str, img_start: int, num_imgs: int, nrows: int, ncols: int,
     stem: str = 'nf_', num_digits: int = 5, ext: str = '.tif',
 ) -> np.ndarray:
     numbers = range(img_start, img_start + num_imgs)
-    stack = np.empty((num_imgs, nrows, ncols))
-    for slot, frame in zip(stack, numbered_images(data_folder, numbers, stem, num_digits, ext)):
-        slot[:] = frame
-    return np.median(stack, axis=0, overwrite_input=True)
+    return gen_nf_dark(data_folder, numbers, num_imgs, nrows, ncols,
+                       stem=stem, num_digits=num_digits, ext=ext)
 
 
 def gen_bright_field(

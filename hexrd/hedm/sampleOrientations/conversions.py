@@ -20,35 +20,25 @@ def getPyramid(xyz: np.ndarray) -> int | None:
 
 @njit(cache=True, nogil=True)
 def cu2ro(cu: np.ndarray) -> np.ndarray:
-    ho = cu2ho(cu)
-    return ho2ro(ho)
+    return ho2ro(cu2ho(cu))
 
 
 @njit(cache=True, nogil=True)
 def cu2ho(cu: np.ndarray) -> np.ndarray:
-    ma = np.max(np.abs(cu))
-    assert ma <= ap_2, "point outside cubochoric grid"
-    pyd = getPyramid(cu)
-
-    if pyd == 1 or pyd == 2:
-        sXYZ = cu
-    elif pyd == 3 or pyd == 4:
-        sXYZ = np.array([cu[1], cu[2], cu[0]])
-    else:  # Finite in-cube points belong to one of the six pyramids.
-        sXYZ = np.array([cu[2], cu[0], cu[1]])
-
-    xyz = sXYZ * sc
-    ma = abs(xyz[2])
-    if ma < 1e-8:
-        return np.array([0.0, 0.0, 0.0])
-
-    ma2 = max(abs(xyz[0]), abs(xyz[1]))
-    if ma2 < 1e-8:
-        LamXYZ = np.array([0.0, 0.0, constants.pref * xyz[2]])
-
+    assert np.max(np.abs(cu)) <= ap_2, "point outside cubochoric grid"
+    pyramid = getPyramid(cu)
+    # Rotate the dominant axis to Z for the Lambert projection.
+    iz = 2 if pyramid in (1, 2) else 0 if pyramid in (3, 4) else 1
+    ix, iy = (iz + 1) % 3, (iz + 2) % 3
+    x, y, z = cu[ix] * sc, cu[iy] * sc, cu[iz] * sc
+    result = np.zeros(3)
+    if abs(z) < 1e-8:
+        return result
+    if max(abs(x), abs(y)) < 1e-8:
+        result[iz] = constants.pref * z
     else:
-        swap = abs(xyz[1]) > abs(xyz[0])
-        major, minor = (xyz[1], xyz[0]) if swap else (xyz[0], xyz[1])
+        swap = abs(y) > abs(x)
+        major, minor = (y, x) if swap else (x, y)
         angle = (np.pi / 12.0) * minor / major
         c, s = np.cos(angle), np.sin(angle)
         q = constants.prek * major / np.sqrt(np.sqrt(2.0) - c)
@@ -56,23 +46,15 @@ def cu2ho(cu: np.ndarray) -> np.ndarray:
         if swap:
             T1, T2 = T2, T1
         c = T1**2 + T2**2
-        s = np.pi * c / (24.0 * xyz[2] ** 2)
-        c = np.sqrt(np.pi) * c / np.sqrt(24.0) / xyz[2]
+        s = np.pi * c / (24.0 * z ** 2)
+        c = np.sqrt(np.pi) * c / np.sqrt(24.0) / z
         q = np.sqrt(1.0 - s)
-        LamXYZ = np.array([T1 * q, T2 * q, constants.pref * xyz[2] - c])
-
-    if pyd == 1 or pyd == 2:
-        return LamXYZ
-    elif pyd == 3 or pyd == 4:
-        return np.array([LamXYZ[2], LamXYZ[0], LamXYZ[1]])
-    else:
-        return np.array([LamXYZ[1], LamXYZ[2], LamXYZ[0]])
-
+        result[ix], result[iy], result[iz] = T1 * q, T2 * q, constants.pref * z - c
+    return result
 
 @njit(cache=True, nogil=True)
 def ho2ro(ho: np.ndarray) -> np.ndarray:
-    ax = ho2ax(ho)
-    return ax2ro(ax)
+    return ax2ro(ho2ax(ho))
 
 
 @njit(cache=True, nogil=True)
@@ -87,11 +69,7 @@ def ho2ax(ho: np.ndarray) -> np.ndarray:
         hm = hm * hmag
         s = s + constants.tfit[ii] * hm
     s = 2.0 * np.arccos(s)
-    diff = np.abs(s - np.pi)
-    if diff < 1e-8:
-        return np.array([hn[0], hn[1], hn[2], np.pi])
-    else:
-        return np.array([hn[0], hn[1], hn[2], s])
+    return np.array([hn[0], hn[1], hn[2], np.pi if abs(s - np.pi) < 1e-8 else s])
 
 
 @njit(cache=True, nogil=True)
@@ -99,17 +77,13 @@ def ax2ro(ax: np.ndarray) -> np.ndarray:
     if np.abs(ax[3]) < 1e-8:
         return np.array([0.0, 0.0, 1.0, 0.0])
 
-    elif np.abs(ax[3] - np.pi) < 1e-8:
-        return np.array([ax[0], ax[1], ax[2], np.inf])
-
-    else:
-        return np.array([ax[0], ax[1], ax[2], np.tan(ax[3] * 0.5)])
+    tangent = np.inf if abs(ax[3] - np.pi) < 1e-8 else np.tan(ax[3] * 0.5)
+    return np.array([ax[0], ax[1], ax[2], tangent])
 
 
 @njit(cache=True, nogil=True)
 def ro2qu(ro: np.ndarray) -> np.ndarray:
-    ax = ro2ax(ro)
-    return ax2qu(ax)
+    return ax2qu(ro2ax(ro))
 
 
 @njit(cache=True, nogil=True)

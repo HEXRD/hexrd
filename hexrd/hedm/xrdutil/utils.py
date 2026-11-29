@@ -87,52 +87,15 @@ def zproject_sph_angles(
     invert_z: bool = False,
     rmat: Optional[np.ndarray] = None,
 ) -> Union[np.ndarray, tuple[np.ndarray, np.ndarray]]:
-    """
-    Projects spherical angles to 2-d mapping.
+    """Project vectors to the XY plane using stereographic or equal-area projection.
 
-    Parameters
-    ----------
-    invec : array_like
-        The (n, 3) array of input points, interpreted via the 'source' kwarg.
-    chi : scalar, optional
-        The inclination angle of the sample frame. The default is 0..
-    method : str, optional
-        Mapping type spec, either 'stereographic' or 'equal-area'.
-        The default is 'stereographic'.
-    source : str, optional
-        The type specifier of the input vectors, either 'd', 'q', or 'g'.
-            'd' signifies unit diffraction vectors as (2theta, eta, omega),
-            'q' specifies unit scattering vectors as (2theta, eta, omega),
-            'g' specifies unit vectors in the sample frame as (x, y, z).
-        The default is 'd'.
-    use_mask : bool, optional
-        If True, trim points not on the +z hemishpere (polar angles > 90).
-        The default is False.
-    invert_z : bool, optional
-        If True, invert the Z-coordinates of the unit vectors calculated from
-        the input angles. The default is False.
-    rmat : numpy.ndarry, shape=(3, 3), optional
-        Array representing a change of basis (rotation) to appy to the
-        calculated unit vectors. The default is None.
+    Each input row is (two-theta, eta, omega) in radians for diffraction
+    vectors (source='d') or scattering vectors ('q'), or a sample-frame unit
+    vector (x, y, z) for 'g'. Incline the sample by chi (radians) for angular
+    inputs. Apply the optional 3-by-3 rotation, then optionally reverse Z.
 
-    Raises
-    ------
-    RuntimeError
-        If method not in ('stereographic', 'equal-area').
-
-    Returns
-    -------
-    numpy.ndarray or tuple
-        If use_mask = False, then the array of n mapped input points with shape
-        (n, 2).  If use_mask = True, then the first element is the ndarray of
-        mapped points with shape (<=n, 2), and the second is a bool array with
-        shape (n,) marking the point that fell on the upper hemishpere.
-        .
-
-    Notes
-    -----
-    CAVEAT: +Z axis projections only!!!
-    TODO: check mask application.
+    Return an (n, 2) array. With use_mask, retain only vectors with z <= 0
+    and return the projected points and a boolean mask over the input rows.
     """
     assert isinstance(source, str), "source kwarg must be a string"
 
@@ -150,57 +113,37 @@ def zproject_sph_angles(
     if invert_z:
         spts_s[:, 2] = -spts_s[:, 2]
 
-    # filter based on hemisphere
     if use_mask:
-        pzi = spts_s[:, 2] <= 0
-        spts_s = spts_s[pzi, :]
+        mask = spts_s[:, 2] <= 0
+        spts_s = spts_s[mask]
 
     if method.lower() == 'stereographic':
-        ppts = np.vstack(
-            [
-                spts_s[:, 0] / (1.0 - spts_s[:, 2]),
-                spts_s[:, 1] / (1.0 - spts_s[:, 2]),
-            ]
-        ).T
+        projected = spts_s[:, :2] / (1.0 - spts_s[:, 2:3])
     elif method.lower() == 'equal-area':
-        chords = spts_s + np.tile([0, 0, 1], (len(spts_s), 1))
-        scl = np.tile(mutil.rowNorm(chords), (2, 1)).T
-        ucrd = mutil.unitVector(
-            np.hstack([chords[:, :2], np.zeros((len(spts_s), 1))]).T
-        )
-
-        ppts = ucrd[:2, :].T * scl
+        chords = spts_s + [0, 0, 1]
+        xy = chords[:, :2].astype(np.result_type(chords.dtype, float), copy=False)
+        projected = mutil.unitVector(xy.T).T * mutil.rowNorm(chords)[:, None]
     else:
         raise RuntimeError(f"method '{method}' not recognized")
-
-    if use_mask:
-        return ppts, pzi
-    else:
-        return ppts
+    return (projected, mask) if use_mask else projected
 
 
 def make_polar_net(
     ndiv: int = 24, projection: str = 'stereographic', max_angle: float = 120.0
 ) -> np.ndarray:
-    """
-    TODO: options for generating net boundaries; fixed to Z proj.
-    """
+    """Project a polar net of meridians and constant-two-theta arcs about Z."""
     ndiv_tth = int(np.floor(0.5 * ndiv)) + 1
-    wtths = np.radians(np.linspace(0, 1, num=ndiv_tth, endpoint=True) * max_angle)
-    wetas = np.radians(np.linspace(-1, 1, num=ndiv + 1, endpoint=True) * 180.0)
-    weta_gen = np.radians(np.linspace(-1, 1, num=181, endpoint=True) * 180.0)
-    pts = []
-    for eta in wetas:
-        net_ang = np.vstack([[wtths[0], wtths[-1]], np.tile(eta, 2), np.zeros(2)]).T
-        pts.append(zproject_sph_angles(net_ang, method=projection, source='d'))
-        pts.append(np.nan * np.ones((1, 2)))
-    for tth in wtths[1:]:
-        net_ang = np.vstack(
-            [tth * np.ones_like(weta_gen), weta_gen, np.zeros_like(weta_gen)]
-        ).T
-        pts.append(zproject_sph_angles(net_ang, method=projection, source='d'))
-        pts.append(nans_1x2)
+    wtths = np.radians(np.linspace(0, 1, ndiv_tth) * max_angle)
+    wetas = np.radians(np.linspace(-1, 1, ndiv + 1) * 180.0)
+    weta_gen = np.radians(np.linspace(-1, 1, 181) * 180.0)
 
+    def arc(tth: np.ndarray | float, eta: np.ndarray | float) -> np.ndarray:
+        angles = np.column_stack(np.broadcast_arrays(tth, eta, 0.0))
+        return zproject_sph_angles(angles, method=projection)
+
+    arcs = [arc(wtths[[0, -1]], eta) for eta in wetas]
+    arcs.extend(arc(tth, weta_gen) for tth in wtths[1:])
+    pts = [part for points in arcs for part in (points, nans_1x2)]
     return np.vstack(pts)
 
 
@@ -414,19 +357,12 @@ def simulateGVecs(
 def _expand_pixels(
     original: np.ndarray, w: float, h: float, result: np.ndarray
 ) -> np.ndarray:
-    hw = 0.5 * w
-    hh = 0.5 * h
-    for el in range(len(original)):
-        x, y = original[el, 0], original[el, 1]
-        result[el * 4 + 0, 0] = x - hw
-        result[el * 4 + 0, 1] = y - hh
-        result[el * 4 + 1, 0] = x + hw
-        result[el * 4 + 1, 1] = y - hh
-        result[el * 4 + 2, 0] = x + hw
-        result[el * 4 + 2, 1] = y + hh
-        result[el * 4 + 3, 0] = x - hw
-        result[el * 4 + 3, 1] = y + hh
-
+    hw, hh = 0.5 * w, 0.5 * h
+    for i in range(len(original)):
+        x, y = original[i, 0], original[i, 1]
+        for j, (dx, dy) in enumerate(((-hw, -hh), (hw, -hh), (hw, hh), (-hw, hh))):
+            result[4 * i + j, 0] = x + dx
+            result[4 * i + j, 1] = y + dy
     return result
 
 
@@ -458,48 +394,20 @@ def angularPixelSize(
     beamVec: Optional[np.ndarray] = None,
     etaVec: Optional[np.ndarray] = None,
 ) -> np.ndarray:
-    """
-    Calculate angular pixel sizes on a detector.
-
-    * choices to beam vector and eta vector specs have been supressed
-    * assumes xy_det in UNWARPED configuration
-    """
+    """Return two-theta and eta widths (radians) of pixels centered at unwarped XY."""
     xy_det = np.atleast_2d(xy_det)
-    if distortion is not None:  # !!! check this logic
+    if distortion is not None:
         xy_det = distortion.apply(xy_det)
-    if beamVec is None:
-        beamVec = constants.beam_vec
-    if etaVec is None:
-        etaVec = constants.eta_vec
-
-    # Verify that rMat_s is only 2D (a single matrix).
-    # Arrays of matrices were previously provided, which `xy_to_gvec`
-    # cannot currently handle.
     if rMat_s.ndim != 2:
-        msg = (
-            f'rMat_s should have 2 dimensions, but has {rMat_s.ndim} '
-            'dimensions instead'
-        )
-        raise ValueError(msg)
+        raise ValueError(f'rMat_s should have 2 dimensions, but has {rMat_s.ndim} dimensions instead')
 
-    xy_expanded = np.empty((len(xy_det) * 4, 2), dtype=xy_det.dtype)
-    xy_expanded = _expand_pixels(
-        xy_det, xy_pixelPitch[0], xy_pixelPitch[1], xy_expanded
-    )
-
-    rmat_b = xfcapi.make_beam_rmat(beamVec, etaVec)
-
-    gvec_space, _ = xfcapi.xy_to_gvec(
-        xy_expanded,
-        rMat_d,
-        rMat_s,
-        tVec_d,
-        tVec_s,
-        tVec_c,
-        rmat_b=rmat_b,
-    )
-    result = np.empty_like(xy_det)
-    return _compute_max(gvec_space[0], gvec_space[1], result)
+    expanded = np.empty((len(xy_det) * 4, 2), dtype=xy_det.dtype)
+    _expand_pixels(xy_det, xy_pixelPitch[0], xy_pixelPitch[1], expanded)
+    rmat_b = xfcapi.make_beam_rmat(constants.beam_vec if beamVec is None else beamVec,
+                                  constants.eta_vec if etaVec is None else etaVec)
+    (tth, eta), _ = xfcapi.xy_to_gvec(expanded, rMat_d, rMat_s, tVec_d, tVec_s, tVec_c,
+                                      rmat_b=rmat_b)
+    return _compute_max(tth, eta, np.empty_like(xy_det))
 
 
 Patch = tuple[

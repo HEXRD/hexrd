@@ -1308,54 +1308,59 @@ def toFundamentalRegion(q, crysSym='Oh', sampSym=None):
     return qr
 
 
-def ltypeOfLaueGroup(tag):
-    """
-    Yield lattice type of input tag.
+def _laue_groups() -> dict[str, tuple[str, np.ndarray]]:
+    """Proper rotations, in HEXRD operator order and Nye's crystal basis."""
+    x, y, z = (1, 0, 0), (0, 1, 0), (0, 0, 1)
+    identity = [(0., *x)]
 
-    Parameters
-    ----------
-    tag : TYPE
-        DESCRIPTION.
+    def rotations(order: int, *axes: tuple[float, float, float]) -> list[tuple]:
+        step = 2 * np.pi / order
+        return [(i * step, *axis) for axis in axes for i in range(1, order)]
 
-    Raises
-    ------
-    RuntimeError
-        DESCRIPTION.
+    orthorhombic = rotations(2, x, y, z)
+    tetragonal = rotations(4, z)
+    trigonal = rotations(3, z)
+    hexagonal = rotations(6, z)
+    basal = rotations(2, x, (-0.5, sq3by2, 0), (-0.5, -sq3by2, 0))
+    face_axes = ((1, 1, 0), (-1, 1, 0), (1, 0, 1), (0, 1, 1), (-1, 0, 1), (0, -1, 1))
+    body_diagonals = rotations(3, (1, 1, 1), (-1, 1, 1), (-1, -1, 1), (1, -1, 1))
+    groups = {
+        'ci': ('triclinic', []),
+        'c2h': ('monoclinic', rotations(2, y)),
+        'd2h': ('orthorhombic', orthorhombic),
+        'c4h': ('tetragonal', tetragonal),
+        'd4h': ('tetragonal', tetragonal + rotations(2, x, y, *face_axes[:2])),
+        'c3i': ('trigonal', trigonal),
+        'd3d': ('trigonal', trigonal + basal),
+        'c6h': ('hexagonal', hexagonal),
+        'd6h': ('hexagonal', hexagonal + basal + rotations(2, (sq3by2, 0.5, 0), y, (-sq3by2, 0.5, 0))),
+        'th': ('cubic', orthorhombic + body_diagonals),
+        'oh': ('cubic', rotations(4, x, y, z) + body_diagonals + rotations(2, *face_axes)),
+    }
+    return {tag: (lattice, np.array(identity + operators).T.copy())
+            for tag, (lattice, operators) in groups.items()}
 
-    Returns
-    -------
-    ltype : TYPE
-        DESCRIPTION.
 
-    """
+_LAUE_GROUPS = _laue_groups()
+_LAUE_ALIASES = {'s2': 'ci', 'vh': 'd2h', 's6': 'c3i'}
+
+
+def _laue_group(tag: str) -> tuple[str, np.ndarray]:
     if not isinstance(tag, str):
         raise RuntimeError("entered flag is not a string!")
-
-    if tag.lower() == 'ci' or tag.lower() == 's2':
-        ltype = 'triclinic'
-    elif tag.lower() == 'c2h':
-        ltype = 'monoclinic'
-    elif tag.lower() == 'd2h' or tag.lower() == 'vh':
-        ltype = 'orthorhombic'
-    elif tag.lower() == 'c4h' or tag.lower() == 'd4h':
-        ltype = 'tetragonal'
-    elif tag.lower() == 'c3i' or tag.lower() == 's6' or tag.lower() == 'd3d':
-        ltype = 'trigonal'
-    elif tag.lower() == 'c6h' or tag.lower() == 'd6h':
-        ltype = 'hexagonal'
-    elif tag.lower() == 'th' or tag.lower() == 'oh':
-        ltype = 'cubic'
-    else:
-        raise RuntimeError(
-            "unrecognized symmetry group.  "
-            + "See ''help(quatOfLaueGroup)'' for a list of valid options.  "
-            + "Oh, and have a great day ;-)"
-        )
-
-    return ltype
+    tag = tag.lower()
+    try:
+        return _LAUE_GROUPS[_LAUE_ALIASES.get(tag, tag)]
+    except KeyError:
+        raise RuntimeError(f"unrecognized symmetry group {tag!r}; see quatOfLaueGroup") from None
 
 
-def quatOfLaueGroup(tag):
+def ltypeOfLaueGroup(tag: str) -> str:
+    """Return the lattice type for a Schoenflies Laue group symbol."""
+    return _laue_group(tag)[0]
+
+
+def quatOfLaueGroup(tag: str) -> NDArray[np.float64]:
     """
     Return quaternion representation of requested symmetry group.
 
@@ -1401,145 +1406,5 @@ def quatOfLaueGroup(tag):
     Representation by Tensors and Matrices'', Oxford University Press,
     1985. ISBN 0198511655
     """
-    if not isinstance(tag, str):
-        raise RuntimeError("entered flag is not a string!")
-
-    if tag.lower() == 'ci' or tag.lower() == 's2':
-        # TRICLINIC
-        angleAxis = np.vstack([0.0, 1.0, 0.0, 0.0])  # identity
-    elif tag.lower() == 'c2h':
-        # MONOCLINIC
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [np.pi, 0, 1, 0],  # twofold about 010 (x2)
-        ]
-    elif tag.lower() == 'd2h' or tag.lower() == 'vh':
-        # ORTHORHOMBIC
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [np.pi, 1, 0, 0],  # twofold about 100
-            [np.pi, 0, 1, 0],  # twofold about 010
-            [np.pi, 0, 0, 1],  # twofold about 001
-        ]
-    elif tag.lower() == 'c4h':
-        # TETRAGONAL (LOW)
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [piby2, 0, 0, 1],  # fourfold about 001 (x3)
-            [np.pi, 0, 0, 1],  #
-            [piby2 * 3, 0, 0, 1],  #
-        ]
-    elif tag.lower() == 'd4h':
-        # TETRAGONAL (HIGH)
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [piby2, 0, 0, 1],  # fourfold about 0  0  1 (x3)
-            [np.pi, 0, 0, 1],  #
-            [piby2 * 3, 0, 0, 1],  #
-            [np.pi, 1, 0, 0],  # twofold about  1  0  0 (x1)
-            [np.pi, 0, 1, 0],  # twofold about  0  1  0 (x2)
-            [np.pi, 1, 1, 0],  # twofold about  1  1  0
-            [np.pi, -1, 1, 0],  # twofold about -1  1  0
-        ]
-    elif tag.lower() == 'c3i' or tag.lower() == 's6':
-        # TRIGONAL (LOW)
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [piby3 * 2, 0, 0, 1],  # threefold about 0001 (x3,c)
-            [piby3 * 4, 0, 0, 1],  #
-        ]
-    elif tag.lower() == 'd3d':
-        # TRIGONAL (HIGH)
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [piby3 * 2, 0, 0, 1],  # threefold about 0001 (x3,c)
-            [piby3 * 4, 0, 0, 1],  #
-            [np.pi, 1, 0, 0],  # twofold about  2 -1 -1  0 (x1,a1)
-            [np.pi, -0.5, sq3by2, 0],  # twofold about -1  2 -1  0 (a2)
-            [np.pi, -0.5, -sq3by2, 0],  # twofold about -1 -1  2  0 (a3)
-        ]
-    elif tag.lower() == 'c6h':
-        # HEXAGONAL (LOW)
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [piby3, 0, 0, 1],  # sixfold about 0001 (x3,c)
-            [piby3 * 2, 0, 0, 1],  #
-            [np.pi, 0, 0, 1],  #
-            [piby3 * 4, 0, 0, 1],  #
-            [piby3 * 5, 0, 0, 1],  #
-        ]
-    elif tag.lower() == 'd6h':
-        # HEXAGONAL (HIGH)
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [piby3, 0, 0, 1],  # sixfold about  0  0  1 (x3,c)
-            [piby3 * 2, 0, 0, 1],  #
-            [np.pi, 0, 0, 1],  #
-            [piby3 * 4, 0, 0, 1],  #
-            [piby3 * 5, 0, 0, 1],  #
-            [np.pi, 1, 0, 0],  # twofold about  2 -1  0 (x1,a1)
-            [np.pi, -0.5, sq3by2, 0],  # twofold about -1  2  0 (a2)
-            [np.pi, -0.5, -sq3by2, 0],  # twofold about -1 -1  0 (a3)
-            [np.pi, sq3by2, 0.5, 0],  # twofold about  1  0  0
-            [np.pi, 0, 1, 0],  # twofold about -1  1  0 (x2)
-            [np.pi, -sq3by2, 0.5, 0],  # twofold about  0 -1  0
-        ]
-    elif tag.lower() == 'th':
-        # CUBIC (LOW)
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [np.pi, 1, 0, 0],  # twofold about    1  0  0 (x1)
-            [np.pi, 0, 1, 0],  # twofold about    0  1  0 (x2)
-            [np.pi, 0, 0, 1],  # twofold about    0  0  1 (x3)
-            [piby3 * 2, 1, 1, 1],  # threefold about  1  1  1
-            [piby3 * 4, 1, 1, 1],  #
-            [piby3 * 2, -1, 1, 1],  # threefold about -1  1  1
-            [piby3 * 4, -1, 1, 1],  #
-            [piby3 * 2, -1, -1, 1],  # threefold about -1 -1  1
-            [piby3 * 4, -1, -1, 1],  #
-            [piby3 * 2, 1, -1, 1],  # threefold about  1 -1  1
-            [piby3 * 4, 1, -1, 1],  #
-        ]
-    elif tag.lower() == 'oh':
-        # CUBIC (HIGH)
-        angleAxis = np.c_[
-            [0.0, 1, 0, 0],  # identity
-            [piby2, 1, 0, 0],  # fourfold about   1  0  0 (x1)
-            [np.pi, 1, 0, 0],  #
-            [piby2 * 3, 1, 0, 0],  #
-            [piby2, 0, 1, 0],  # fourfold about   0  1  0 (x2)
-            [np.pi, 0, 1, 0],  #
-            [piby2 * 3, 0, 1, 0],  #
-            [piby2, 0, 0, 1],  # fourfold about   0  0  1 (x3)
-            [np.pi, 0, 0, 1],  #
-            [piby2 * 3, 0, 0, 1],  #
-            [piby3 * 2, 1, 1, 1],  # threefold about  1  1  1
-            [piby3 * 4, 1, 1, 1],  #
-            [piby3 * 2, -1, 1, 1],  # threefold about -1  1  1
-            [piby3 * 4, -1, 1, 1],  #
-            [piby3 * 2, -1, -1, 1],  # threefold about -1 -1  1
-            [piby3 * 4, -1, -1, 1],  #
-            [piby3 * 2, 1, -1, 1],  # threefold about  1 -1  1
-            [piby3 * 4, 1, -1, 1],  #
-            [np.pi, 1, 1, 0],  # twofold about    1  1  0
-            [np.pi, -1, 1, 0],  # twofold about   -1  1  0
-            [np.pi, 1, 0, 1],  # twofold about    1  0  1
-            [np.pi, 0, 1, 1],  # twofold about    0  1  1
-            [np.pi, -1, 0, 1],  # twofold about   -1  0  1
-            [np.pi, 0, -1, 1],  # twofold about    0 -1  1
-        ]
-    else:
-        raise RuntimeError(
-            "unrecognized symmetry group.  "
-            + "See ``help(quatOfLaueGroup)'' for a list of valid options.  "
-            + "Oh, and have a great day ;-)"
-        )
-
-    angle = angleAxis[0,]
-    axis = angleAxis[1:,]
-
-    #  Note: Axis does not need to be normalized in call to quatOfAngleAxis
-    #  05/01/2014 JVB -- made output a contiguous C-ordered array
-    qsym = np.array(quatOfAngleAxis(angle, axis).T, order='C').T
-
-    return qsym
+    _, angle_axis = _laue_group(tag)
+    return np.array(quatOfAngleAxis(angle_axis[0], angle_axis[1:]).T, order='C').T

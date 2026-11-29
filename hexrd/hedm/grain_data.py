@@ -5,9 +5,8 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import fields
 from functools import cached_property
-from io import IOBase
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Sequence
 
 import numpy as np
 from pydantic.dataclasses import dataclass
@@ -104,17 +103,6 @@ class GrainData:
         return type(self)(**{f.name: getattr(self, f.name)[keep] for f in fields(self)})
 
 
-def write_fit_table(path: Path | IOBase, fits: Iterable[GrainFit], count: int) -> GrainData:
-    """Publish each fit as it arrives and retain the same rows for NPZ output."""
-    table = np.empty((count, 21))
-    with closing(GrainDataWriter(path)) as writer:
-        for target, fit in zip(table, fits, strict=True):
-            row = writer.grain_row(*fit)
-            writer.dump_row(row)
-            target[:] = row
-    return GrainData.from_array(table)
-
-
 def write_results(
     fit_results: Sequence[GrainFit],
     experiment: HedmExperiment,
@@ -126,7 +114,13 @@ def write_results(
     directory.mkdir(parents=True, exist_ok=True)
     for name in experiment.instrument.detectors:
         (directory / name).mkdir(exist_ok=True)
-    data = write_fit_table(directory / grains_filename, fit_results, len(fit_results))
+    table = np.empty((len(fit_results), 21))
+    with closing(GrainDataWriter(directory / grains_filename)) as writer:
+        for target, fit in zip(table, fit_results, strict=True):
+            row = writer.grain_row(*fit)
+            writer.dump_row(row)
+            target[:] = row
+    data = GrainData.from_array(table)
     data.save(directory / grains_npz)
     return data
 

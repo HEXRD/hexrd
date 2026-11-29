@@ -3,47 +3,33 @@
 import logging
 import os
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 from hexrd.core.config.config import Config
-from hexrd.core.config.utils import get_exclusion_parameters, null
+from hexrd.core.config.utils import get_exclusion_parameters
+from hexrd.hedm.config._section import Section, Setting, setting, subsection
 
 logger = logging.getLogger('hexrd.config')
 
 
-def _setting(
-    name: str,
-    default: Any = null,
-    *,
-    pair: bool = False,
-    valid: Callable[[Any], bool] | None = None,
-    requirement: str = '',
-) -> property:
-    def read(config: Config) -> Any:
-        key = 'fit_grains:' + name
-        value = config._cfg.get(key, default)
-        if valid is not None and not valid(value):
-            raise RuntimeError(f'"{key}" {requirement}, got "{value}"')
-        return [value, value] if pair and isinstance(value, (int, float)) else value
-
-    return property(read)
+def _flag(name: str) -> Setting[bool]:
+    return setting(name, False, valid=lambda v: v in (True, False), requirement='must be true or false')
 
 
-def _flag(name: str) -> property:
-    return _setting(name, False, valid=lambda v: v in (True, False), requirement='must be true or false')
+class ToleranceConfig(Section):
+    prefix = 'fit_grains:tolerance'
+    eta: Setting[list[float]] = setting('eta', pair=True)
+    omega: Setting[list[float]] = setting('omega', pair=True)
+    tth: Setting[list[float]] = setting('tth', pair=True)
 
 
-class ToleranceConfig(Config):
-    eta = _setting('tolerance:eta', pair=True)
-    omega = _setting('tolerance:omega', pair=True)
-    tth = _setting('tolerance:tth', pair=True)
-
-
-class FitGrainsConfig(Config):
-    do_fit = _setting('do_fit', True)
-    npdiv = _setting('npdiv', 2)
-    threshold = _setting('threshold')
-    refit = _setting(
+class FitGrainsConfig(Section):
+    prefix = 'fit_grains'
+    tolerance = subsection(ToleranceConfig)
+    do_fit: Setting[bool] = setting('do_fit', True)
+    npdiv: Setting[int] = setting('npdiv', 2)
+    threshold: Setting[float] = setting('threshold')
+    refit: Setting[list[float] | None] = setting(
         'refit',
         None,
         pair=True,
@@ -52,7 +38,7 @@ class FitGrainsConfig(Config):
     )
     skip_on_estimate = _flag('skip_on_estimate')
     fit_only = _flag('fit_only')
-    tth_max = _setting(
+    tth_max: Setting[float | bool] = setting(
         'tth_max',
         True,
         valid=lambda v: isinstance(v, bool) or (isinstance(v, (int, float)) and v > 0),
@@ -66,12 +52,12 @@ class FitGrainsConfig(Config):
         )
 
     @property
-    def logfile(self) -> Path:
-        return self.parent.analysis_dir / 'fit-grains.log'
+    def grains_file(self) -> Path:
+        return self._cfg.analysis_dir / 'grains.out'
 
     @property
-    def grains_file(self) -> Path:
-        return self.parent.analysis_dir / 'grains.out'
+    def logfile(self) -> Path:
+        return self.parent.analysis_dir / 'fit-grains.log'
 
     @property
     def reset_exclusions(self) -> bool:
@@ -91,7 +77,3 @@ class FitGrainsConfig(Config):
                 return path
             logger.warning('"fit_grains:estimate": "%s" does not exist', path)
         return None
-
-    @property
-    def tolerance(self) -> ToleranceConfig:
-        return ToleranceConfig(self._cfg)

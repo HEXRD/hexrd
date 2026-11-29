@@ -92,3 +92,17 @@ def test_color_symmetry_invariance() -> None:
                     atol=1e-6,
                     err_msg=f'sgnum {sgnum}, laue {laue}',
                 )
+
+
+def test_spherical_patch_handles_iterable_and_empty_directions() -> None:
+    from hexrd.hedm.ipfcolor.sphere_sector import sector
+
+    patch = sector('oh', 'oh', 'oh', 'oh')
+    vertices = patch.vertices['pg']
+    directions = [[0., 0., 1.], [0., 0., -1.]]
+    for rows in (directions, iter(directions)):
+        np.testing.assert_array_equal(patch.inside_sphericalpatch(vertices, rows), [True, False])
+    empty = np.empty((0, 3))
+    mask = patch.inside_sphericalpatch(vertices, empty)
+    assert mask.shape == (0,) and mask.dtype == np.float64
+    assert patch.fillet_region(empty, 'pg').shape == (0,)

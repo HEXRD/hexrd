@@ -1,9 +1,10 @@
-import os
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 
 from hexrd.core.config.root import RootConfig
+from hexrd.hedm.config.findorientations import FindOrientationsConfig
 
 from .common import TestConfig, test_data
 
@@ -61,7 +62,7 @@ find_orientations:
   omega:
     period: [-60, 60]
 ---
-new_file_placemnt: on
+new_file_placement: on
 find_orientations:
   orientation_maps:
     file: null
@@ -73,232 +74,125 @@ find_orientations:
 class TestFindOrientationsConfig(TestConfig):
 
     @classmethod
-    def get_reference_data(cls):
+    def get_reference_data(cls) -> str:
         return reference_data
 
-    def test_gvecs(self):
-        self.assertFalse(
-            self.cfgs[0].find_orientations.extract_measured_g_vectors
-        )
-        self.assertTrue(
-            self.cfgs[1].find_orientations.extract_measured_g_vectors
-        )
-        self.assertTrue(
-            self.cfgs[2].find_orientations.extract_measured_g_vectors
-        )
+    def setUp(self) -> None:
+        super().setUp()
+        self.search: list[FindOrientationsConfig] = [cfg.find_orientations for cfg in self.cfgs]
 
-    def test_threshold(self):
-        self.assertEqual(self.cfgs[0].find_orientations.threshold, 1)
-        self.assertEqual(self.cfgs[1].find_orientations.threshold, 5)
-        self.assertEqual(self.cfgs[2].find_orientations.threshold, 5)
+    def test_gvecs(self) -> None:
+        self.assertFalse(self.search[0].extract_measured_g_vectors)
+        self.assertTrue(self.search[1].extract_measured_g_vectors)
+        self.assertTrue(self.search[2].extract_measured_g_vectors)
 
-    def test_use_quaternion_grid(self):
-        self.assertEqual(
-            self.cfgs[0].find_orientations.use_quaternion_grid, None
-        )
-        self.assertRaises(
-            IOError,
-            getattr,
-            self.cfgs[1].find_orientations,
-            'use_quaternion_grid',
-        )
-        self.assertEqual(
-            self.cfgs[2].find_orientations.use_quaternion_grid,
-            test_data['existing_file'],
-        )
+    def test_threshold(self) -> None:
+        self.assertEqual(self.search[0].threshold, 1)
+        self.assertEqual(self.search[1].threshold, 5)
+        self.assertEqual(self.search[2].threshold, 5)
 
+    def test_use_quaternion_grid(self) -> None:
+        self.assertIsNone(self.search[0].use_quaternion_grid)
+        with self.assertRaises(IOError):
+            _ = self.search[1].use_quaternion_grid
+        self.assertEqual(self.search[2].use_quaternion_grid, test_data['existing_file'])
 
-class TestClusteringConfig(TestConfig):
+    def test_clustering_algorithm(self) -> None:
+        self.assertEqual(self.search[0].clustering.algorithm, 'dbscan')
+        self.assertEqual(self.search[1].clustering.algorithm, 'sph-dbscan')
+        self.assertEqual(self.search[2].clustering.algorithm, 'fclusterdata')
+        with self.assertRaises(RuntimeError):
+            _ = self.search[3].clustering.algorithm
 
-    @classmethod
-    def get_reference_data(cls):
-        return reference_data
+    def test_clustering_completeness(self) -> None:
+        with self.assertRaises(RuntimeError):
+            _ = self.search[0].clustering.completeness
+        self.assertEqual(self.search[1].clustering.completeness, 0.35)
 
-    def test_algorithm(self):
-        self.assertEqual(
-            self.cfgs[0].find_orientations.clustering.algorithm, 'dbscan'
-        )
-        self.assertEqual(
-            self.cfgs[1].find_orientations.clustering.algorithm, 'sph-dbscan'
-        )
-        self.assertEqual(
-            self.cfgs[2].find_orientations.clustering.algorithm, 'fclusterdata'
-        )
-        self.assertRaises(
-            RuntimeError,
-            getattr,
-            self.cfgs[3].find_orientations.clustering,
-            'algorithm',
-        )
+    def test_clustering_radius(self) -> None:
+        with self.assertRaises(RuntimeError):
+            _ = self.search[0].clustering.radius
+        self.assertEqual(self.search[1].clustering.radius, 1.0)
 
-    def test_completeness(self):
-        self.assertRaises(
-            RuntimeError,
-            getattr,
-            self.cfgs[0].find_orientations.clustering,
-            'completeness',
-        )
-        self.assertEqual(
-            self.cfgs[1].find_orientations.clustering.completeness, 0.35
-        )
+    def test_omega_period(self) -> None:
+        self.assertEqual(self.search[0].omega.period, [-180, 180])
+        self.assertEqual(self.search[1].omega.period, [0, 360])
+        with self.assertRaises(RuntimeError):
+            _ = self.search[3].omega.period
 
-    def test_radius(self):
-        self.assertRaises(
-            RuntimeError,
-            getattr,
-            self.cfgs[0].find_orientations.clustering,
-            'radius',
-        )
-        self.assertEqual(self.cfgs[1].find_orientations.clustering.radius, 1.0)
+    @staticmethod
+    def _read_period(value: Sequence[float] | np.ndarray) -> list[float] | np.ndarray:
+        # RootConfig takes a parsed YAML mapping despite Config's constructor annotation.
+        cfg = RootConfig({'find_orientations': {'omega': {'period': value}}})  # type: ignore[arg-type]
+        return cfg.find_orientations.omega.period
 
-
-class TestOmegaConfig(TestConfig):
-
-    @classmethod
-    def get_reference_data(cls):
-        return reference_data
-
-    def test_period(self):
-        self.assertEqual(
-            self.cfgs[0].find_orientations.omega.period, [-180, 180]
-        )
-        self.assertEqual(self.cfgs[1].find_orientations.omega.period, [0, 360])
-        ## Do we allow ranges going backwards?
-        # self.assertEqual(
-        #    self.cfgs[2].find_orientations.omega.period,
-        #    [0, -360]
-        #    )
-        self.assertRaises(
-            RuntimeError,
-            getattr,
-            self.cfgs[3].find_orientations.omega,
-            'period',
-        )
-
-    def test_period_roundoff(self):
+    def test_omega_period_roundoff(self) -> None:
         # HEDM calibration converts the overlay period back to degrees.
         period = np.degrees(np.radians([-0.125, 359.875]))
-        for value in (period, period[::-1], [-0.125, np.nextafter(359.875, -np.inf)]):
+        for value in (period, period[::-1], [0, -360], [-0.125, np.nextafter(359.875, -np.inf)]):
             with self.subTest(period=value):
-                cfg = RootConfig({'find_orientations': {'omega': {'period': value}}})
-                np.testing.assert_array_equal(cfg.find_orientations.omega.period, value)
+                np.testing.assert_array_equal(self._read_period(value), value)
 
-    def test_period_invalid(self):
+    def test_omega_period_invalid(self) -> None:
         for end in (359.999, 360.001, np.nan, np.inf):
             with self.subTest(end=end):
-                cfg = RootConfig({'find_orientations': {'omega': {'period': [0, end]}}})
                 with self.assertRaises(RuntimeError):
-                    cfg.find_orientations.omega.period
+                    self._read_period([0., end])
 
-    def test_tolerance(self):
-        self.assertEqual(self.cfgs[0].find_orientations.omega.tolerance, 0.5)
-        self.assertEqual(self.cfgs[1].find_orientations.omega.tolerance, 1.0)
-        self.assertEqual(self.cfgs[2].find_orientations.omega.tolerance, 3.0)
+    def test_omega_tolerance(self) -> None:
+        self.assertEqual(self.search[0].omega.tolerance, 0.5)
+        self.assertEqual(self.search[1].omega.tolerance, 1.0)
+        self.assertEqual(self.search[2].omega.tolerance, 3.0)
 
+    def test_eta_tolerance(self) -> None:
+        self.assertEqual(self.search[0].eta.tolerance, 0.5)
+        self.assertEqual(self.search[1].eta.tolerance, 2.0)
 
-class TestEtaConfig(TestConfig):
+    def test_eta_mask(self) -> None:
+        self.assertEqual(self.search[0].eta.mask, 5)
+        self.assertEqual(self.search[1].eta.mask, 10)
+        self.assertEqual(self.search[2].eta.mask, 10)
 
-    @classmethod
-    def get_reference_data(cls):
-        return reference_data
+    def test_eta_range(self) -> None:
+        np.testing.assert_array_equal(self.search[0].eta.range, [[-85, 85], [95, 265]])
+        np.testing.assert_array_equal(self.search[1].eta.range, [[-80, 80], [100, 260]])
 
-    def test_tolerance(self):
-        self.assertEqual(self.cfgs[0].find_orientations.eta.tolerance, 0.5)
-        self.assertEqual(self.cfgs[1].find_orientations.eta.tolerance, 2.0)
+    def test_hkl_seeds(self) -> None:
+        with self.assertRaises(RuntimeError):
+            _ = self.search[0].seed_search.hkl_seeds
+        self.assertEqual(self.search[2].seed_search.hkl_seeds, [1])
+        self.assertEqual(self.search[3].seed_search.hkl_seeds, [1, 2])
 
-    def test_mask(self):
-        self.assertEqual(self.cfgs[0].find_orientations.eta.mask, 5)
-        self.assertEqual(self.cfgs[1].find_orientations.eta.mask, 10)
-        self.assertEqual(self.cfgs[2].find_orientations.eta.mask, 10)
+    def test_fiber_step(self) -> None:
+        self.assertEqual(self.search[0].seed_search.fiber_step, 0.5)
+        self.assertEqual(self.search[1].seed_search.fiber_step, 1.0)
+        self.assertEqual(self.search[2].seed_search.fiber_step, 2.0)
 
-    def test_range(self):
+    def test_active_hkls(self) -> None:
+        self.assertIsNone(self.search[0].orientation_maps.active_hkls)
+        self.assertEqual(self.search[1].orientation_maps.active_hkls, [1])
+        self.assertEqual(self.search[2].orientation_maps.active_hkls, [1, 2])
 
-        eta = self.cfgs[0].find_orientations.eta
-        self.assertTrue(np.array_equal(eta.range, [[-85, 85], [95, 265]]))
+    def test_bin_frames(self) -> None:
+        self.assertEqual(self.search[0].orientation_maps.bin_frames, 1)
+        self.assertEqual(self.search[1].orientation_maps.bin_frames, 2)
 
-        eta = self.cfgs[1].find_orientations.eta
-        self.assertTrue(np.array_equal(eta.range, [[-80, 80], [100, 260]]))
+    def test_maps_file(self) -> None:
+        working_dir = Path(test_data['tempdir'])
+        self.assertEqual(self.search[0].orientation_maps.file,
+                         working_dir / 'analysis_actmat_eta-ome_maps.npz')
+        self.assertEqual(self.search[1].orientation_maps.file,
+                         working_dir / test_data['nonexistent_file'])
+        self.assertEqual(str(self.search[2].orientation_maps.file), test_data['existing_file'])
 
+    def test_output_placement(self) -> None:
+        working_dir = Path(test_data['tempdir'])
+        self.assertEqual(self.search[0].accepted_orientations_file,
+                         working_dir / 'accepted_orientations_analysis_actmat.dat')
+        self.assertEqual(self.search[4].accepted_orientations_file,
+                         working_dir / 'analysis' / 'accepted-orientations-actmat.dat')
 
-class TestSeedSearchConfig(TestConfig):
-
-    @classmethod
-    def get_reference_data(cls):
-        return reference_data
-
-    def test_hkl_seeds(self):
-        self.assertRaises(
-            RuntimeError,
-            getattr,
-            self.cfgs[0].find_orientations.seed_search,
-            'hkl_seeds',
-        )
-        self.assertEqual(
-            self.cfgs[2].find_orientations.seed_search.hkl_seeds, [1]
-        )
-        self.assertEqual(
-            self.cfgs[3].find_orientations.seed_search.hkl_seeds, [1, 2]
-        )
-
-    def test_fiber_step(self):
-        self.assertEqual(
-            self.cfgs[0].find_orientations.seed_search.fiber_step, 0.5
-        )
-        self.assertEqual(
-            self.cfgs[1].find_orientations.seed_search.fiber_step, 1.0
-        )
-
-        self.assertEqual(
-            self.cfgs[2].find_orientations.seed_search.fiber_step, 2.0
-        )
-
-
-class TestOrientationMapsConfig(TestConfig):
-
-    @classmethod
-    def get_reference_data(cls):
-        return reference_data
-
-    def test_active_hkls(self):
-        self.assertEqual(
-            self.cfgs[0].find_orientations.orientation_maps.active_hkls, None
-        )
-        self.assertEqual(
-            self.cfgs[1].find_orientations.orientation_maps.active_hkls, [1]
-        )
-        self.assertEqual(
-            self.cfgs[2].find_orientations.orientation_maps.active_hkls, [1, 2]
-        )
-
-    def test_bin_frames(self):
-        self.assertEqual(
-            self.cfgs[0].find_orientations.orientation_maps.bin_frames, 1
-        )
-        self.assertEqual(
-            self.cfgs[1].find_orientations.orientation_maps.bin_frames, 2
-        )
-
-    def test_file(self):
-        self.assertEqual(
-            self.cfgs[0].find_orientations.orientation_maps.file,
-            Path(test_data['tempdir']) / "analysis_actmat_eta-ome_maps.npz",
-        )
-        self.assertEqual(
-            self.cfgs[1].find_orientations.orientation_maps.file,
-            Path(test_data['tempdir']) / test_data['nonexistent_file'],
-        )
-        self.assertEqual(
-            str(self.cfgs[2].find_orientations.orientation_maps.file),
-            test_data['existing_file'],
-        )
-
-    def test_threshold(self):
-        self.assertRaises(
-            RuntimeError,
-            getattr,
-            self.cfgs[0].find_orientations.orientation_maps,
-            'threshold',
-        )
-        self.assertEqual(
-            self.cfgs[1].find_orientations.orientation_maps.threshold, 100
-        )
+    def test_maps_threshold(self) -> None:
+        with self.assertRaises(RuntimeError):
+            _ = self.search[0].orientation_maps.threshold
+        self.assertEqual(self.search[1].orientation_maps.threshold, 100)

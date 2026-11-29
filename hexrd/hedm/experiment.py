@@ -114,8 +114,8 @@ class HedmExperiment(Experiment):
     ) -> Self:
         """Use new panel images with the same instrument, material, and analysis settings.
 
-        Used for indexing rolling windows. The returned experiment owns its panel
-        mapping and can write to a separate analysis directory.
+        The returned experiment owns its panel mapping and can write to a
+        separate analysis directory.
         """
         result = copy(self)
         result._set_image_series(image_series)

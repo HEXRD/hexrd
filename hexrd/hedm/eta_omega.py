@@ -11,7 +11,7 @@ import numpy as np
 from pydantic.dataclasses import dataclass
 
 from hexrd.core import constants as const, distortion as distortion_pkg, matrixutil as mutil, rotations
-from hexrd.core.experiment import Detector, ImageSeries, RoiImageSeries
+from hexrd.core.experiment import Detector, ImageSeries, RoiImageSeries, _csr_chunks as _pixel_chunks
 from hexrd.core.extensions import transforms_c_api, transforms as native
 from hexrd.core.material.material_data import PlaneData, load_plane_data_cached
 from hexrd.core.utils.concurrent import map_buffered
@@ -21,7 +21,6 @@ from hexrd.hedm._progress import activity, check_cancelled, progress_bar, report
 
 if TYPE_CHECKING:
     from _typeshed import ReadableBuffer
-    from scipy.sparse import csr_array
     from hexrd.core.instrument.detector import Detector as InstrumentPanel
 
 Image = ImageSeries | RoiImageSeries
@@ -316,24 +315,6 @@ def _iter_panel_bins(experiment: HedmExperiment, active: list[Image], two_theta_
     else:
         with ThreadPoolExecutor(1) as pool:
             yield from zip(active, map_buffered(pool, load, active, 2))
-
-
-def _pixel_chunks(frames: Iterable[csr_array], row_of_frame: np.ndarray,
-                  max_pixels: int = 8_000_000) -> Iterator[tuple[np.ndarray, ...]]:
-    """Pack CSR frames as pixel IDs, float64 weights, offsets, and map rows.
-
-    Batches are bounded by max_pixels, except that a single frame may exceed it.
-    """
-
-    from hexrd.core.experiment import _pixel_chunks as chunk_pixels
-
-    def pixels() -> Iterator[tuple[np.ndarray, np.ndarray]]:
-        for frame in frames:
-            ids = np.empty(frame.nnz, dtype=np.int64)
-            native._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
-            yield ids, frame.data
-
-    yield from chunk_pixels(pixels(), row_of_frame, max_pixels)
 
 
 _bin_pixels = native._binPixels

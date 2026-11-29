@@ -32,141 +32,57 @@ from hexrd.core import constants
 eps = constants.sqrt_epsf
 
 
-def hsl2rgb(hsl):
-    '''
-    >> @AUTHOR:     Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-    >> @DATE:       10/29/2020 SS 1.0 original
-    >> @DETAILS:    routines to convert between hsl to rgb representations, the
-                    input and output will have all components in the range [0,1]
-    '''
+# Channel order for each 60-degree hue sector, indexed into (low, mid, high).
+_RGB_ORDER = np.array([
+    (2, 1, 0), (1, 2, 0), (0, 2, 1), (0, 1, 2), (1, 0, 2), (2, 0, 1),
+])
 
-    '''
-    first check the shape of the hsl array. it has to be nx3 array
-    it is assumed that the hsl array has values in [0,1] for the 
-    different components
-    '''
+
+def hsl2rgb(hsl: np.ndarray) -> np.ndarray:
+    """Convert one HSL triple or an N × 3 array of triples in [0, 1] to RGB."""
     hsl = np.atleast_2d(hsl)
     if hsl.ndim != 2 or hsl.shape[1] != 3:
-        raise RuntimeError(
-            f"hsl2rgb: hsl must be an n x 3 array, got shape {hsl.shape}"
-        )
+        raise RuntimeError(f"hsl2rgb: hsl must be an n x 3 array, got shape {hsl.shape}")
     hsl[np.abs(hsl) < eps] = 0.0
-    hsl[np.abs(hsl - np.ones(hsl.shape)) < eps] = 1.0
-
-    if (hsl.min() < 0.0) or (hsl.max() > 1.0):
+    hsl[np.abs(hsl - 1.) < eps] = 1.0
+    if hsl.min() < 0.0 or hsl.max() > 1.0:
         raise RuntimeError("value of not in range [0,1].")
 
+    hue, saturation, lightness = hsl.T
+    chroma = (1.0 - np.abs(2.0 * lightness - 1.0)) * saturation
+    mid = (1.0 - np.abs(np.mod(6 * hue, 2) - 1.0)) * chroma
+    low = lightness - chroma / 2.0
+    levels = np.column_stack((low, mid + low, chroma + low))
+    sector = np.floor(6.0 * hue).astype(np.int32)
+    valid = (sector >= 0) & (sector <= 6)
     rgb = np.zeros(hsl.shape)
-
-    '''
-    calculate the different factors needed for the conversion
-    '''
-    H = hsl[:, 0]
-    S = hsl[:, 1]
-    L = hsl[:, 2]
-
-    C = (1.0 - np.abs(2.0 * L - 1.0)) * S
-    X = (1.0 - np.abs(np.mod(6 * H, 2) - 1.0)) * C
-    m = L - C / 2.0
-
-    case = np.floor(6.0 * H).astype(np.int32)
-
-    '''
-    depending on the range of H, the rgb definition changes. see
-    https://www.rapidtables.com/convert/color/hsl-to-rgb.html
-    for the detailed formula
-    '''
-    Cp = np.atleast_2d(C + m).T
-    Xp = np.atleast_2d(X + m).T
-    Zp = np.atleast_2d(m).T
-
-    mask = np.logical_or((case == 0), (case == 6))
-    rgb[mask, :] = np.hstack((Cp[mask, :], Xp[mask, :], Zp[mask, :]))
-
-    mask = case == 1
-    rgb[mask, :] = np.hstack((Xp[mask, :], Cp[mask, :], Zp[mask, :]))
-
-    mask = case == 2
-    rgb[mask, :] = np.hstack((Zp[mask, :], Cp[mask, :], Xp[mask, :]))
-
-    mask = case == 3
-    rgb[mask, :] = np.hstack((Zp[mask, :], Xp[mask, :], Cp[mask, :]))
-
-    mask = case == 4
-    rgb[mask, :] = np.hstack((Xp[mask, :], Zp[mask, :], Cp[mask, :]))
-
-    mask = case == 5
-    rgb[mask, :] = np.hstack((Cp[mask, :], Zp[mask, :], Xp[mask, :]))
-
-    '''
-        catch all cases where rgb values are out of [0,1] bounds
-    '''
-    rgb[rgb < 0.0] = 0.0
-    rgb[rgb > 1.0] = 1.0
-    return rgb
+    rgb[valid] = np.take_along_axis(levels[valid], _RGB_ORDER[sector[valid] % 6], axis=1)
+    return np.clip(rgb, 0., 1.)
 
 
-def rgb2hsl(rgb):
-    '''
-    >> @AUTHOR:     Saransh Singh, Lawrence Livermore National Lab, saransh1@llnl.gov
-    >> @DATE:       10/29/2020 SS 1.0 original
-    >> @DETAILS:    routines to convert between rgb to hsl representations, the
-                    input and output will have all components in the range [0,1]
-    '''
-    '''
-    first check the shape of the rgb array. it has to be nx3 array
-    it is assumed that the hsl array has values in [0,1] for the 
-    different components
-    '''
+def rgb2hsl(rgb: np.ndarray) -> np.ndarray:
+    """Convert RGB rows in [0, 1] to hue, saturation, and lightness."""
     rgb = np.atleast_2d(rgb)
     if rgb.ndim != 2:
         raise RuntimeError("hsl_rgb: shape of hsl array is invalid.")
-
-    if (rgb.min() < 0.0) or (rgb.max() > 1.0):
+    if rgb.min() < 0.0 or rgb.max() > 1.0:
         raise RuntimeError("value of not in range [0,1].")
+
+    red, green, blue = rgb[:, 0], rgb[:, 1], rgb[:, 2]
+    maximum = np.maximum(np.maximum(red, green), blue)
+    minimum = np.minimum(np.minimum(red, green), blue)
+    # Legacy inputs with extra channels use all channels for lightness.
+    for channel in rgb[:, 3:].T:
+        maximum = np.maximum(maximum, channel)
+        minimum = np.minimum(minimum, channel)
+    delta = maximum - minimum
+    lightness = 0.5 * (maximum + minimum)
+    chromatic = ~(np.abs(delta) < eps)
     hsl = np.zeros(rgb.shape)
-
-    '''
-    calculate different factors needed for the conversion
-    '''
-    Cmax = rgb.max(axis=1)
-    Cmin = rgb.min(axis=1)
-    delta = Cmax - Cmin
-
-    L = 0.5 * (Cmax + Cmin)
-
-    # catching cases where delta is close to zero
-    zmask = np.abs(delta) < eps
-    hsl[zmask, 1] = 0.0
-
-    # depending on whether r,g or b is maximum, the hue is
-    # assigned different values, we will deal with those cases here
-
-    rmask = rgb[:, 0] == Cmax
-    rmask = np.logical_and(rmask, np.logical_not(zmask))
-    hsl[rmask, 0] = np.mod((rgb[rmask, 1] - rgb[rmask, 2]) / delta[rmask], 6) / 6.0
-
-    gmask = rgb[:, 1] == Cmax
-    gmask = np.logical_and(gmask, np.logical_not(zmask))
-    hsl[gmask, 0] = (
-        np.mod((rgb[gmask, 2] - rgb[gmask, 0]) / delta[gmask] + 2.0, 6) / 6.0
-    )
-
-    bmask = rgb[:, 2] == Cmax
-    bmask = np.logical_and(bmask, np.logical_not(zmask))
-    hsl[bmask, 0] = (
-        np.mod((rgb[bmask, 0] - rgb[bmask, 1]) / delta[bmask] + 4.0, 6) / 6.0
-    )
-
-    hsl[np.logical_not(zmask), 1] = delta[np.logical_not(zmask)] / (
-        1.0 - np.abs(2 * L[np.logical_not(zmask)] - 1.0)
-    )
-
-    hsl[:, 2] = L
-
-    '''
-        catch cases where hsl is out of [0,1] bounds
-    '''
-    hsl[hsl < 0.0] = 0.0
-    hsl[hsl > 1.0] = 1.0
-    return hsl
+    hsl[:, 2] = lightness
+    hsl[chromatic, 1] = delta[chromatic] / (1.0 - np.abs(2 * lightness[chromatic] - 1.0))
+    for i in range(3):
+        mask = chromatic & (rgb[:, i] == maximum)
+        component = (rgb[mask, (i + 1) % 3] - rgb[mask, (i + 2) % 3]) / delta[mask]
+        hsl[mask, 0] = np.mod(component + 2.0 * i, 6) / 6.0
+    return np.clip(hsl, 0., 1.)

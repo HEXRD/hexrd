@@ -27,6 +27,15 @@ from hexrd.hedm.find_orientations import (
 LAUE_GROUPS = ('Ci', 'C2h', 'D2h', 'C4h', 'D4h', 'C3i', 'D3d', 'C6h', 'D6h', 'Th', 'Oh')
 
 
+def test_dbscan_shared_border_uses_first_core_cluster() -> None:
+    from hexrd.hedm.find_orientations import _dbscan
+
+    points = np.array([0., 1., -1., 1.9, -1.9, 1.9, -1.9, 1.9, -1.9, 5.])
+    # Zero touches both clusters but lacks enough neighbors to connect them.
+    labels = _dbscan(points[:, None], eps=1., min_samples=4)
+    np.testing.assert_array_equal(labels, [0, 0, 1, 0, 1, 0, 1, 0, 1, -1])
+
+
 def test_result_validation_preserves_array_storage():
     from dataclasses import replace
     from pydantic import ValidationError

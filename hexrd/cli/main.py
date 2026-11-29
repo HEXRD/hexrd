@@ -19,7 +19,6 @@ COMMAND_MODULES = (
     'hexrd.cli.documentation',
     'hexrd.hedm.cli.find_orientations',
     'hexrd.hedm.cli.fit_grains',
-    'hexrd.hedm.cli.eiger_replay',
     'hexrd.hedm.cli.preprocess',
     'hexrd.powder.cli.cake_data',
 )

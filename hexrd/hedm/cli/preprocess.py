@@ -33,7 +33,7 @@ def execute(args: argparse.Namespace, _: argparse.ArgumentParser) -> None:
     else:
         profile_type = ArgumentClassesFactory.get_args(args.profile)
         kwargs = {f.name: getattr(args, f.name) for f in fields(profile_type)}
-        profile = HexrdPPScript_Arguments.create_args(args.profile, **kwargs)
+        profile = profile_type(**kwargs)
     profile.validate_arguments()
     preprocess(profile)
 

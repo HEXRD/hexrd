@@ -36,30 +36,11 @@ def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
     p = analysis_parser(sub_parsers, 'fit-grains', descr,
                         clean_help='overwrites existing analysis, uses initial orientations')
     p.add_argument('-g', '--grains', help='comma-separated list of IDs to refine, defaults to all')
-    p.add_argument('--realtime', metavar='ENDPOINT', help='fit rolling windows from an EIGER ZeroMQ stream')
-    p.add_argument('--channel', help='Stream2 threshold channel (automatic for a single channel)')
-    p.add_argument('--window', type=int, default=360, metavar='FRAMES', help='frames per rolling fit (default 360)')
-    p.add_argument('--stride', type=int, default=100, metavar='FRAMES', help='minimum frames between rolling fits')
     p.set_defaults(func=execute)
 
 
 def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) -> None:
-    if getattr(args, 'realtime', None):
-        run_cli(args, _stream, fitting=True)
-    else:
-        run_cli(args, _execute, fitting=True)
-
-
-def _grain_ids(args: argparse.Namespace) -> list[int] | None:
-    return None if args.grains is None else list(map(int, args.grains.split(',')))
-
-
-def _stream(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
-    from hexrd.hedm.realtime import RealtimeOptions, stream
-
-    experiment = HedmExperiment(args.yml, working_dir=os.getcwd(), load_images=False)
-    stream(experiment, RealtimeOptions.model_validate(vars(args)), grain_ids=_grain_ids(args),
-           force=args.force, clean=args.clean, profile=args.profile, dashboard=dashboard)
+    run_cli(args, _execute, fitting=True)
 
 
 def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
@@ -71,7 +52,7 @@ def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
             HedmExperiment(args.yml, study=i, working_dir=os.getcwd())
             for i in range(len(base.studies))
         ]
-        ids = _grain_ids(args)
+        ids = None if args.grains is None else list(map(int, args.grains.split(',')))
     orientations = None
     for i, experiment in enumerate(experiments, 1):
         directory = Path(experiment.analysis_dir)
