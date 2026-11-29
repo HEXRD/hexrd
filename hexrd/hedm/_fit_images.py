@@ -2,15 +2,20 @@
 
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from copy import copy
 from functools import cached_property, partial
+import logging
+import multiprocessing as mp
+from multiprocessing.connection import Connection
 from shutil import disk_usage
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 import os
 from threading import Lock
+from time import monotonic
+import traceback
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Sequence, overload
 
 import numpy as np
@@ -21,7 +26,7 @@ from hexrd.core.utils.concurrent import map_buffered
 from hexrd.core.imageseries.baseclass import ImageSeries, unwrap_image_series
 from hexrd.core.imageseries.imageseriesabc import RegionType
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _readonly_frame, read_fch5_frame
-from hexrd.core.imageseries.load._fch5 import CSRFrame, ColumnReader, _column, foreground_reader
+from hexrd.core.imageseries.load._fch5 import CSRFrame, ColumnReader, _can_map_chunks, _column, foreground_reader
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm._progress import activity, check_cancelled
 from hexrd.hedm.experiment import HedmExperiment, ImageCache, _AdapterImageSeries, _FCH5_PARALLEL_MIN_PIXELS
@@ -29,6 +34,11 @@ from hexrd.hedm.experiment import HedmExperiment, ImageCache, _AdapterImageSerie
 
 if TYPE_CHECKING:
     from hexrd.hedm.xrdutil.utils import Patch
+
+
+logger = logging.getLogger(__name__)
+_ImageProgress = Callable[[str | int], None]
+_Scratch = Callable[[Path | None], Path]
 
 
 class _FitImageSeries(ImageSeries):
@@ -371,15 +381,30 @@ def _build_foreground(
     directory: Path,
     threshold: float,
     canceled: Callable[[], bool | None] | None,
-    detector: str | None = None,
+    report: _ImageProgress | None = None,
 ) -> SpotImageSeries | None:
     if not len(view) or max(view.shape) > np.iinfo(np.int32).max:
         return None
+    workers = min(12, os.cpu_count() or 1)
+    middle = len(view) // 2
     if view.can_index:
-        reader = foreground_reader(view._datasets(), len(view), view.shape, threshold)
+        if report:
+            report('Opening the frame cache and reading frame boundaries')
+        group = view._datasets()
+        map_file = all(_can_map_chunks(group[key].file) for key in ('data', 'indices'))
+        if report:
+            report('Reading local chunk directories' if map_file else 'Streaming HDF5 chunks by frame')
+        reader = foreground_reader(group, len(view), view.shape, threshold)
         if reader is None:
             return None
-        read, pixels = reader
+        read, lengths = reader
+        pixels = int(lengths[middle])
+        if not map_file:
+            import psutil
+
+            # Streaming holds decoded columns for each in-flight frame.
+            workers = min(workers, max(1, psutil.virtual_memory().available //
+                                       (64 * int(lengths.max(initial=1)))))
     else:
         # Eager integer caches already contain CSR. Every 32-bit count is
         # represented exactly in the shared double-precision measurement kernel.
@@ -400,7 +425,8 @@ def _build_foreground(
             return None
 
         read = eager
-    middle = len(view) // 2
+    if report:
+        report(f'Sampling frame {middle + 1:,} of {len(view):,} to size the index')
     probe = read(middle)
     if (probe is None or len(probe[0]) * 8 > pixels
             or (12 * len(probe[0]) + 4 * (int(view.shape[0]) + 1)) * len(view)
@@ -408,22 +434,25 @@ def _build_foreground(
         return None
     directory.mkdir()
     offsets = [0]
+    if report:
+        report(f'Indexing {len(view):,} detector frames')
+        report(0)
     with ExitStack() as stack:
-        pool = stack.enter_context(ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 1)))
+        pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
         files = [stack.enter_context((directory / key).open('wb'))
                  for key in ('values', 'columns', 'pointers')]
         frames = map_buffered(pool, lambda i: probe if i == middle else read(i),
-                              range(len(view)), limit=24)
+                              range(len(view)), limit=2 * workers)
         for i, frame in enumerate(frames):
             if canceled and canceled():
                 raise _FitCanceled
             if frame is None:
                 return None
-            if detector is not None and i % 24 == 0:
-                activity(f'{detector} · indexing frame {i + 1:,} of {len(view):,}')
             for part, stream, dtype in zip(frame, files, (np.float64, np.int32, np.int32)):
                 stream.write(np.ascontiguousarray(part, dtype=dtype).data)
             offsets.append(offsets[-1] + len(frame[0]))
+            if report and (i % 24 == 0 or i + 1 == len(view)):
+                report(i + 1)
     series = SpotImageSeries(view, str(directory), np.asarray(offsets, dtype=np.int64))
     if not view.can_index:
         series.integer_dtype = view.dtype
@@ -486,26 +515,118 @@ def indexed_frames(experiment: HedmExperiment, series: _AdapterImageSeries, rows
     yield from series.pixel_chunks(rows, max_pixels=chunk_size, threshold=threshold)
 
 
-def _claim_index(omega: OmegaImageSeries, adapter: FrameCacheImageSeriesAdapter,
-                 threshold: float, stack: ExitStack) -> SpotImageSeries | None:
+def _claim_index(view: _FitImageSeries, threshold: float, scratch: _Scratch) -> SpotImageSeries | None:
+    adapter = view.frame_cache
     if not isinstance(adapter._fname, (str, os.PathLike)):
         return None
     try:
         slot, token = _exchange(adapter, threshold)
         if slot.is_dir():
-            path = Path(stack.enter_context(TemporaryDirectory(dir=slot.parent))) / 'pixels'
+            path = scratch(slot.parent) / 'pixels'
             slot.rename(path)  # Each fit owns its snapshot until all workers finish.
             with np.load(path / 'index.npz') as stored:
                 offsets = stored['offsets']
-                if (str(stored['token']) == token and offsets.dtype == np.int64 and offsets.shape == (len(omega) + 1,)
+                if (str(stored['token']) == token and offsets.dtype == np.int64 and offsets.shape == (len(view) + 1,)
                         and offsets[0] == 0 and np.all(offsets[1:] >= offsets[:-1])
                         and (path / 'values').stat().st_size == 8 * int(offsets[-1])
                         and (path / 'columns').stat().st_size == 4 * int(offsets[-1])
-                        and (path / 'pointers').stat().st_size == 4 * len(omega) * (omega.shape[0] + 1)):
-                    return SpotImageSeries(omega, str(path), offsets)
+                        and (path / 'pointers').stat().st_size == 4 * len(view) * (view.shape[0] + 1)):
+                    return SpotImageSeries(view, str(path), offsets)
     except (OSError, ValueError, KeyError, BadZipFile):
         pass
     return None
+
+
+def _prepare_index(
+    view: _FitImageSeries, threshold: float, enabled: bool, scratch: _Scratch,
+    report: _ImageProgress, canceled: Callable[[], bool] | None,
+) -> SpotImageSeries | None:
+    if view.can_index:
+        report('Checking for a saved detector index')
+        cached = _claim_index(view, threshold, scratch)
+        if cached is not None:
+            report(len(view))
+            report(f'Reused foreground index for {len(view):,} frames')
+            return cached
+    if enabled:
+        return _build_foreground(view, scratch(None) / 'pixels', threshold, canceled, report)
+    return None
+
+
+def _read_detector(
+    filename: str, shape: tuple[int, ...], cache_mb: float, threshold: float,
+    enabled: bool, channel: Connection,
+) -> None:
+    def report(value: str | int) -> None:
+        channel.send(('progress', value))
+
+    def scratch(parent: Path | None) -> Path:
+        channel.send(('scratch', parent))
+        path = channel.recv()
+        if isinstance(path, OSError):
+            raise path
+        return path
+
+    with channel:
+        try:
+            report(f'Opening detector frame cache (reader PID {os.getpid()})')
+            source = FrameCacheImageSeriesAdapter(filename, style='fch5')
+            if (len(source), *source.shape) != shape or source.dtype != np.float64:
+                raise ValueError(f'Detector shape or dtype changed when reopening {filename}')
+            with closing(_FitImageSeries(source, cache_mb)) as view:
+                index = _prepare_index(view, threshold, enabled, scratch, report, None)
+            channel.send(('ready', (index.path, index.offsets) if index is not None else None))
+        except BaseException as exc:
+            exc.add_note(traceback.format_exc())
+            channel.send(('error', exc))
+
+
+def _interruptible_index(
+    omega: OmegaImageSeries, threshold: float, enabled: bool, scratch: _Scratch,
+    report: _ImageProgress, canceled: Callable[[], bool],
+) -> SpotImageSeries | None:
+    """Keep native HDF5 calls in a stoppable reader. The caller owns its scratch."""
+    ctx = mp.get_context('spawn')
+    parent, child = ctx.Pipe()
+    view = omega._adapter
+    assert isinstance(view, _FitImageSeries) and view._budget is not None
+    process = ctx.Process(target=_read_detector, args=(
+        os.fspath(view.frame_cache._fname), (len(omega), *omega.shape), view._budget / 1024**2,
+        threshold, enabled, child,
+    ))
+    with parent, child:
+        process.start()
+        child.close()
+        try:
+            while not canceled():
+                if not parent.poll(0.1):
+                    continue
+                try:
+                    kind, value = parent.recv()
+                except EOFError:
+                    process.join()
+                    raise RuntimeError(f'Detector reader exited with code {process.exitcode}') from None
+                if kind == 'progress':
+                    report(value)
+                elif kind == 'scratch':
+                    try:
+                        path = scratch(value)
+                    except OSError as exc:
+                        parent.send(exc)
+                    else:
+                        parent.send(path)
+                elif kind == 'error':
+                    raise value
+                else:
+                    return SpotImageSeries(omega, *value) if value is not None else None
+            raise _FitCanceled
+        except BaseException:
+            if process.is_alive():
+                process.kill()
+            raise
+        finally:
+            process.join()
+            process.close()
 
 
 @contextmanager
@@ -517,9 +638,12 @@ def foreground_cache(
 ) -> Iterator[dict[str, OmegaImageSeries] | None]:
     """Share sparse pixels across the workers measuring nearest-neighbor spots."""
     with ExitStack() as stack:
+        def scratch(parent: Path | None) -> Path:
+            return Path(stack.enter_context(TemporaryDirectory(dir=parent, prefix='hexrd-fit-')))
+
         result = series.copy()
         for name, omega in series.items():
-            activity(f'{name} · {len(omega):,} frames')
+            activity(f'{name} · {len(omega):,} frames', progress=(0, 0, ''))
             view = getattr(omega, '_adapter', None)
             if not (threshold >= 0 and isinstance(view, _FitImageSeries)):
                 continue
@@ -528,26 +652,42 @@ def foreground_cache(
                              and view.dtype.itemsize <= 4)
             if not (view.can_index or enabled and eager_integer):
                 continue
+            next_log = 0.
+
+            def report(value: str | int) -> None:
+                nonlocal next_log
+                if isinstance(value, str):
+                    logger.info('%s · %s', name, value)
+                    activity(f'{name} · {value}')
+                else:
+                    message = f'{name} · Indexed {value:,} of {len(omega):,} frames'
+                    activity(message, progress=(value, len(omega), 'frame'))
+                    if value and (value == len(omega) or monotonic() >= next_log):
+                        logger.info('%s', message)
+                        next_log = monotonic() + 30
+
             try:
                 if canceled and canceled():
                     raise _FitCanceled
-                cached = _claim_index(omega, view.frame_cache, threshold, stack) if view.can_index else None
-                if cached is None:
-                    if not enabled:
-                        continue
-                    scratch = Path(stack.enter_context(TemporaryDirectory(prefix='hexrd-fit-')))
-                    cached = _build_foreground(view, scratch / 'pixels', threshold, canceled, name)
+                if (canceled is not None and view.can_index
+                        and type(view.frame_cache) is FrameCacheImageSeriesAdapter
+                        and isinstance(view.frame_cache._fname, (str, os.PathLike))):
+                    report('Starting detector reader')
+                    cached = _interruptible_index(omega, threshold, enabled, scratch, report, canceled)
                 else:
-                    activity(f'{name} · reused foreground index for {len(omega):,} frames')
+                    cached = _prepare_index(view, threshold, enabled, scratch, report, canceled)
             except _FitCanceled:
                 yield None
                 return
-            except OSError:
+            except OSError as exc:
                 # The raw reader remains usable if temporary storage is unavailable.
-                continue
+                logger.info('%s · Using original detector frames: %s', name, exc)
+                cached = None
             finally:
                 view.close()
             if cached is not None:
                 result[name] = OmegaImageSeries(cached)
                 stack.callback(cached.close)
+            else:
+                activity(f'{name} · Using original detector frames', progress=(0, 0, ''))
         yield result

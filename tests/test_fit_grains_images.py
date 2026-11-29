@@ -2,12 +2,18 @@
 
 import contextlib
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 import multiprocessing as mp
+from multiprocessing.connection import Connection
+import os
 from pathlib import Path
 import pickle
+import sys
+import tempfile
 from threading import Lock
 from types import SimpleNamespace
 from typing import Any, Callable
+from unittest.mock import Mock
 
 import h5py
 import numpy as np
@@ -28,6 +34,25 @@ def _fit_with_lock(rows: np.ndarray) -> list[fg.GrainFitResult]:
     assert _parent_lock.acquire(timeout=2), 'fit worker inherited a locked parent mutex'
     _parent_lock.release()
     return [fg.GrainFitResult(int(row[0]), 1.0, 0.0, row[3:15]) for row in rows]
+
+
+def _stall_native_read(filename: str, shape: tuple[int, ...], cache_mb: float, threshold: float,
+                       enabled: bool, channel: Connection, *, crash: bool = False) -> None:
+    """Run the detector worker with a native read that holds its interpreter lock."""
+    import ctypes
+
+    marker = Path(filename).with_suffix('.reading')
+
+    def blocked(*args: Any, **kwargs: Any) -> None:
+        if crash:
+            os._exit(23)
+        marker.write_text(str(os.getpid()))
+        ctypes.PyDLL(None).sleep(8)
+        marker.with_suffix('.returned').touch()
+        raise AssertionError('Cancellation waited for the native read to return')
+
+    backend.foreground_reader = blocked
+    backend._read_detector(filename, shape, cache_mb, threshold, enabled, channel)
 
 
 def reader(
@@ -73,6 +98,77 @@ def test_lazy_cache_budget_is_shared_by_panels_and_workers(cache_file) -> None:
     views = backend.fit_image_series(experiment, workers=16)
     assert backend.lazy_file_images(views)
     assert [v._adapter._budget for v in views.values()] == [256 * 1024**2] * 2
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='Uses POSIX sleep with the GIL held')
+def test_dashboard_can_cancel_a_stalled_detector_read(cache_file, tmp_path, monkeypatch) -> None:
+    import asyncio
+    from textual.widgets import RichLog
+    from hexrd.hedm._dashboard import WorkflowDashboard
+    from hexrd.hedm._progress import Dashboard, stage
+
+    path = cache_file(np.ones((2, 4, 4)))
+    series = {'eiger': backend.OmegaImageSeries(reader(str(path), cache_size_mb=1))}
+    marker = path.with_suffix('.reading')
+    monkeypatch.setattr(backend, '_read_detector', _stall_native_read)
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    dashboard = Dashboard(fitting=True)
+
+    def workflow() -> None:
+        dashboard.start()
+        try:
+            with stage('Detector images'), backend.foreground_cache(
+                series, 1., True, dashboard.cancelled.is_set,
+            ) as prepared:
+                assert prepared is None
+        finally:
+            dashboard.close()
+
+    app = WorkflowDashboard(dashboard, workflow, 'sven.yml')
+
+    async def interact() -> None:
+        async with app.run_test() as pilot, asyncio.timeout(20):
+            while not marker.exists() and not app.finished.is_set():
+                await asyncio.sleep(.02)
+            assert marker.exists(), app.failure
+            log = app.query_one(RichLog)
+            initial = log.display
+            await pilot.press('l', 'ctrl+c')
+            assert log.display != initial
+            while not app.finished.is_set():
+                await asyncio.sleep(.02)
+            assert isinstance(app.failure, KeyboardInterrupt)
+            await pilot.press('q')
+
+    children = {p.pid for p in mp.active_children()}
+    asyncio.run(interact())
+    assert not marker.with_suffix('.returned').exists()
+    assert {p.pid for p in mp.active_children()} == children
+    assert not list(tmp_path.glob('hexrd-fit-*'))
+
+
+def test_detector_reader_death_releases_scratch(cache_file, tmp_path, monkeypatch) -> None:
+    path = cache_file(np.ones((2, 4, 4)))
+    series = {'eiger': backend.OmegaImageSeries(reader(str(path), cache_size_mb=1))}
+    monkeypatch.setattr(backend, '_read_detector', partial(_stall_native_read, crash=True))
+    monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
+    children = {p.pid for p in mp.active_children()}
+    with pytest.raises(RuntimeError, match='Detector reader exited with code 23'):
+        with backend.foreground_cache(series, 1., True, lambda: False):
+            pytest.fail('An incomplete detector index was returned')
+    assert {p.pid for p in mp.active_children()} == children
+    assert not list(tmp_path.glob('hexrd-fit-*'))
+
+
+def test_detector_reader_rejects_replaced_geometry(cache_file) -> None:
+    path = cache_file(np.ones((2, 4, 4)))
+    raw = backend.OmegaImageSeries(reader(str(path), cache_size_mb=1))
+    with h5py.File(path, 'r+') as file:
+        file['shape'][...] = [4, 8]
+    with pytest.raises(ValueError, match='shape or dtype changed'), backend.foreground_cache(
+        {'eiger': raw}, 1., True, lambda: False,
+    ):
+        pytest.fail('Accepted an index with different detector geometry')
 
 
 @pytest.mark.parametrize('with_shared_handle', [False, True])
@@ -334,9 +430,25 @@ def test_spot_kernel_rejects_invalid_buffers() -> None:
 
 
 def test_empty_foreground_stays_sparse(cache_file) -> None:
+    from hexrd.hedm._progress import Dashboard, stage
+
     frames = np.ones((2, 40, 60), dtype=float)
-    raw = backend.OmegaImageSeries(reader(str(cache_file(frames)), cache_size_mb=1))
-    with backend.foreground_cache({'det': raw}, 10., True) as series:
+    path = cache_file(frames)
+    # Applications can supply rotation metadata independently of the pixel file.
+    with h5py.File(path, 'r+') as file:
+        del file['metadata/omega']
+    source = reader(str(path), cache_size_mb=1)
+    source.metadata['omega'] = np.array([[10., 11.], [11., 12.]])
+    raw = backend.OmegaImageSeries(source)
+    dashboard = Dashboard(fitting=True)
+    with contextlib.ExitStack() as stack:
+        dashboard.start()
+        stack.callback(dashboard.close)
+        stack.enter_context(stage('Detector images'))
+        series = stack.enter_context(backend.foreground_cache({'det': raw}, 10., True, lambda: False))
+        item = dashboard.stages['Detector images']
+        assert (item.count, item.total, item.unit) == (2, 2, 'frame')
+        np.testing.assert_array_equal(series['det'].omega, raw.omega)
         view = series['det']._adapter
         assert isinstance(view, backend.SpotImageSeries)
         values, columns, pointers, offsets = view.arrays
@@ -387,7 +499,8 @@ def test_eager_integer_foreground(tmp_path: Path, source_kind: str, dtype: type)
 
 
 @pytest.mark.parametrize('stale', [False, True])
-def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool) -> None:
+@pytest.mark.parametrize('interruptible', [False, True])
+def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool, interruptible: bool) -> None:
     from types import SimpleNamespace
     from hexrd.hedm.experiment import _AdapterImageSeries
     from hexrd.hedm._fit_images import _exchange, indexed_frames
@@ -412,11 +525,38 @@ def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool) -> Non
         with h5py.File(path, 'r+') as file:
             file.attrs['revision'] = 2
     raw = backend.OmegaImageSeries(view)
-    with backend.foreground_cache({'panel': raw}, 9., enabled=False) as result:
+    with backend.foreground_cache({'panel': raw}, 9., enabled=False,
+                                  canceled=(lambda: False) if interruptible else None) as result:
         assert (result['panel'] is raw) == stale
         assert not slot.exists()
         if not stale:
             np.testing.assert_array_equal(result['panel']._adapter.arrays[0], np.tile([10, 11, 12], 3))
+
+
+@pytest.mark.skipif(sys.platform != 'linux', reason='Exercises Linux non-block-backed storage')
+def test_streaming_column_never_enumerates_all_chunks(tmp_path: Path, monkeypatch) -> None:
+    import hdf5plugin
+    from hexrd.core.imageseries.load._fch5 import _can_map_chunks, _column
+
+    values = np.arange(3000, dtype=np.float64)
+    path = tmp_path / 'chunks.h5'
+    with h5py.File(path, 'w') as file:
+        file.create_dataset('data', data=values[:, None], chunks=(500, 1), **hdf5plugin.Blosc())
+    with h5py.File(path) as file:
+        # An NFS mount has an st_dev, but no matching Linux block device.
+        exists = Path.exists
+        monkeypatch.setattr(Path, 'exists', lambda p: p.parent != Path('/sys/dev/block') and exists(p))
+        assert not _can_map_chunks(file)
+        data = file['data']
+        ident = Mock(wraps=data.id)
+        ident.get_num_chunks = Mock(side_effect=AssertionError('counted every chunk'))
+        ident.chunk_iter = Mock(side_effect=AssertionError('walked the entire chunk directory'))
+        column = SimpleNamespace(id=ident, file=file, chunks=data.chunks,
+                                 shape=data.shape, ndim=data.ndim, dtype=data.dtype)
+        read, mapped = _column(column)
+        assert mapped is None
+        np.testing.assert_array_equal(read(512, 1038, 0), values[512:1038])
+        assert [c.args for c in ident.read_direct_chunk.call_args_list] == [((500, 0),), ((1000, 0),)]
 
 
 @pytest.mark.parametrize('codec', ['lz4', 'zstd', 'zlib'])

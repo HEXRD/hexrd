@@ -2,7 +2,9 @@
 from ctypes import CDLL, c_void_p, c_size_t, c_int
 from functools import lru_cache, partial
 import mmap
+import os
 from pathlib import Path
+import sys
 from typing import Any, Callable, NamedTuple
 
 import h5py
@@ -66,6 +68,21 @@ class _ChunkMap(NamedTuple):
     size: int
 
 
+def _can_map_chunks(file: h5py.File) -> bool:
+    """Use whole-file chunk maps only on suitable read-only files."""
+    if file.driver != 'sec2' or file.mode != 'r' or file.swmr_mode or file.userblock_size:
+        return False
+    if sys.platform != 'linux':
+        return True
+    # NFS and other network mounts have no block device in sysfs. Stream
+    # those files through HDF5 without faulting in a giant mapping over NFS.
+    try:
+        device = os.fstat(file.id.get_vfd_handle()).st_dev
+        return Path(f'/sys/dev/block/{os.major(device)}:{os.minor(device)}').exists()
+    except (OSError, ValueError):
+        return False
+
+
 def _column(dataset: Any) -> tuple[ColumnReader, _ChunkMap | None]:
     """Read compressed columns concurrently, with HDF5 handling other layouts."""
     def ordinary(first: int, last: int, column: int) -> np.ndarray:
@@ -84,8 +101,7 @@ def _column(dataset: Any) -> tuple[ColumnReader, _ChunkMap | None]:
     nchunks = (nrows + size - 1) // size
     mapped = locations = None
     file = dataset.file
-    if (file.driver == 'sec2' and file.mode == 'r' and not file.swmr_mode
-            and not file.userblock_size and hasattr(dataset.id, 'chunk_iter')
+    if (_can_map_chunks(file) and hasattr(dataset.id, 'chunk_iter')
             and nchunks * ncols <= 2 * dataset.id.get_num_chunks()):
         try:
             mapped = np.frombuffer(mmap.mmap(file.id.get_vfd_handle(), 0, access=mmap.ACCESS_READ), np.uint8)
@@ -146,8 +162,8 @@ def frame_reader(group: Any) -> Callable[[np.ndarray], CSRFrame]:
 
 def foreground_reader(
     group: Any, nframes: int, shape: tuple[int, int], threshold: float,
-) -> tuple[Callable[[int], CSRFrame | None], int] | None:
-    """Validate frame intervals and resolve a compacting reader once per scan."""
+) -> tuple[Callable[[int], CSRFrame | None], np.ndarray] | None:
+    """Return a compacting reader and the number of stored pixels in each frame."""
     data, indices, frames = (group[k] for k in ('data', 'indices', 'frame_ids'))
     if (data.dtype != np.float64 or data.ndim != 2 or data.shape[1] < 1 or
             indices.dtype.kind not in 'iu' or not indices.dtype.isnative or
@@ -172,7 +188,7 @@ def foreground_reader(
                 return result
         return compact_frame(*_read_frame(read_data, read_indices, interval), *shape, threshold)
 
-    return read, int(lengths[nframes // 2])
+    return read, lengths
 
 
 @njit(cache=True, nogil=True)

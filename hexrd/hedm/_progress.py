@@ -145,13 +145,15 @@ def check_cancelled() -> None:
         dashboard.check_cancelled()
 
 
-def activity(message: str) -> None:
+def activity(message: str, *, progress: tuple[int, int, str] | None = None) -> None:
     dashboard = _dashboard.get()
     if dashboard:
         dashboard.check_cancelled()
         with dashboard.lock:
             if (item := _active.get()) is not None:
                 item.detail = message
+                if progress is not None:
+                    item.count, item.total, item.unit = progress
 
 
 def report_hkls(role: str, indices: Iterable[Iterable[int]]) -> None:
