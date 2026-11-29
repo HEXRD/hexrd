@@ -78,8 +78,8 @@ class _FitImageSeries(ImageSeries):
         self._lock = Lock()
 
     @classmethod
-    def configured(cls, source: Any, cache: ImageCache) -> '_FitImageSeries':
-        return cls(source, cache.max_size_mb if cache.mode == 'lazy' else None)
+    def configured(cls, source: Any, cache: ImageCache, readers: int = 1) -> '_FitImageSeries':
+        return cls(source, cache.max_size_mb / readers if cache.mode == 'lazy' else None)
 
     @property
     def can_index(self) -> bool:
@@ -244,10 +244,20 @@ class _FitImageSeries(ImageSeries):
         return result + np.zeros((), dtype=self.dtype) if cached else result
 
 
-def fit_image_series(experiment: HedmExperiment) -> dict[str, OmegaImageSeries]:
+def fit_image_series(experiment: HedmExperiment, workers: int = 1) -> dict[str, OmegaImageSeries]:
+    if workers < 1:
+        raise ValueError('workers must be positive')
     cache = experiment.fit_grains.image_cache
-    return {name: OmegaImageSeries(_FitImageSeries.configured(series, cache))
-            for name, series in experiment.image_series.items()}
+    sources = experiment.image_series
+    return {name: OmegaImageSeries(_FitImageSeries.configured(series, cache, workers * len(sources)))
+            for name, series in sources.items()}
+
+
+def lazy_file_images(series: dict[str, OmegaImageSeries]) -> bool:
+    """These readers can reopen their files independently in a fresh process."""
+    return all(isinstance(view := getattr(omega, '_adapter', None), _FitImageSeries)
+               and view._budget is not None and isinstance(view.frame_cache._fname, (str, os.PathLike))
+               for omega in series.values())
 
 
 def sample_pixels(frame: csr_array, key: tuple, *, flatten: bool = False) -> np.ndarray:

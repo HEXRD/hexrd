@@ -92,6 +92,7 @@ class WorkflowDashboard(App):
         self.workflow = workflow
         self.config = config
         self.finished = threading.Event()
+        self._memory_sampler: threading.Thread | None = None
         self.failure: BaseException | None = None
         self.selected: str | None = None
         self.ended: float | None = None
@@ -166,10 +167,27 @@ class WorkflowDashboard(App):
         self.run_worker(self.run_workflow, thread=True, exit_on_error=False)
 
     def refresh_memory(self) -> None:
-        used, total = _memory_usage()
+        # Reading the page tables of every fit worker can take seconds on Linux.
+        if self._memory_sampler is not None and self._memory_sampler.is_alive():
+            return
+
+        def sample() -> None:
+            try:
+                self.call_later(self._show_memory, *_memory_usage())
+            except (psutil.Error, OSError):
+                pass  # Retry at the next interval.
+
+        self._memory_sampler = threading.Thread(target=sample, daemon=True)
+        self._memory_sampler.start()
+
+    def _show_memory(self, used: int, total: int) -> None:
         self.query_one('#memory-label', Static).update(
             f'HEXRD RAM  {used / 1024**3:.2f} / {total / 1024**3:.1f} GiB')
         self.query_one('#memory-bar', ProgressBar).update(total=total, progress=used)
+
+    def on_unmount(self) -> None:
+        if not self.finished.is_set():
+            self.dashboard.cancelled.set()
 
     def run_workflow(self) -> None:
         try:

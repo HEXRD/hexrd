@@ -1,8 +1,12 @@
 """Fit-only image access; shared adapters retain master's behavior."""
 
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
+import multiprocessing as mp
 from pathlib import Path
 import pickle
+from threading import Lock
+from types import SimpleNamespace
 from typing import Any, Callable
 
 import h5py
@@ -14,6 +18,16 @@ from hexrd.core import imageseries
 from hexrd.core.imageseries.load._fch5 import _column_reader
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
 from hexrd.hedm import _fit_images as backend
+from hexrd.hedm import fitgrains as fg
+
+
+_parent_lock = Lock()
+
+
+def _fit_with_lock(rows: np.ndarray) -> list[fg.GrainFitResult]:
+    assert _parent_lock.acquire(timeout=2), 'fit worker inherited a locked parent mutex'
+    _parent_lock.release()
+    return [fg.GrainFitResult(int(row[0]), 1.0, 0.0, row[3:15]) for row in rows]
 
 
 def reader(
@@ -49,6 +63,38 @@ def cache_file(tmp_path: Path) -> Callable[..., Path]:
     return write
 
 
+def test_lazy_cache_budget_is_shared_by_panels_and_workers(cache_file) -> None:
+    path = cache_file(np.ones((2, 4, 4)))
+    source = imageseries.open(str(path), 'frame-cache', style='fch5')
+    experiment = SimpleNamespace(
+        image_series={'first': source, 'second': source},
+        fit_grains=SimpleNamespace(image_cache=backend.ImageCache(max_size_mb=8192)),
+    )
+    views = backend.fit_image_series(experiment, workers=16)
+    assert backend.lazy_file_images(views)
+    assert [v._adapter._budget for v in views.values()] == [256 * 1024**2] * 2
+
+
+@pytest.mark.parametrize('with_shared_handle', [False, True])
+def test_lazy_file_fit_from_dashboard_thread_starts_fresh_workers(
+    cache_file, example_repo_path: Path, tmp_path: Path, monkeypatch, with_shared_handle: bool,
+) -> None:
+    from hexrd.hedm.experiment import HedmExperiment
+
+    config = example_repo_path / 'NIST_ruby/single_GE/include/ruby_config.yml'
+    source = imageseries.open(str(cache_file(np.ones((2, 4, 4)))), 'frame-cache', style='fch5')
+    experiment = HedmExperiment(str(config)).with_images({'GE': source}, analysis_dir=tmp_path)
+    experiment.max_workers = 2
+    if with_shared_handle:
+        # Such handles can only be serialized during multiprocessing's spawn.
+        experiment.instrument.reader_lock = mp.get_context('spawn').Lock()
+    table = np.c_[[7, 3], np.zeros((2, 14))]
+    monkeypatch.setattr(fg, '_fit_batch', _fit_with_lock)
+    with _parent_lock, ThreadPoolExecutor(1) as dashboard:
+        fits = dashboard.submit(fg.fit_grains, experiment, table).result(30)
+    assert [row[0] for row in fits] == [7, 3]
+
+
 @pytest.mark.parametrize('borrowed', [False, True])
 @pytest.mark.parametrize('budget', [0.0, 95000 / 1024**2, 1.0])
 def test_cache_access_lifecycle(
@@ -59,6 +105,7 @@ def test_cache_access_lifecycle(
     path = cache_file(frames, borrowed)
     with h5py.File(path) if borrowed else contextlib.nullcontext(str(path)) as source:
         view = reader(source, path='det' if borrowed else None, cache_size_mb=budget)
+        assert backend.lazy_file_images({'det': backend.OmegaImageSeries(view)}) is (not borrowed)
         rows = cols = np.array([[0, -1]], dtype=np.int8)
         np.testing.assert_array_equal(view[0, rows, cols], frames[0, rows, cols])
         for i in (0, 1, 0, 2, 3, -1):

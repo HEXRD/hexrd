@@ -23,6 +23,42 @@ def test_memory_usage_counts_only_hexrd_process_tree(monkeypatch):
     process.children.assert_called_once_with(recursive=True)
 
 
+def test_slow_worker_memory_sample_leaves_keyboard_responsive(monkeypatch) -> None:
+    import asyncio
+    from threading import Event
+    from textual.widgets import RichLog
+    from hexrd.hedm import _dashboard as ui
+    from hexrd.hedm._progress import Dashboard
+
+    release = Event()
+    sampling = Event()
+
+    def slow_sample() -> tuple[int, int]:
+        sampling.set()
+        release.wait(10)
+        return 10, 100
+
+    sample = Mock(side_effect=slow_sample)
+    monkeypatch.setattr(ui, '_memory_usage', sample)
+    dashboard = Dashboard(fitting=True)
+    app = ui.WorkflowDashboard(dashboard, lambda: dashboard.cancelled.wait(10), 'study.yml')
+
+    async def interact() -> None:
+        try:
+            async with app.run_test() as pilot:
+                assert await asyncio.to_thread(sampling.wait, 2)
+                app.refresh_memory()
+                log = app.query_one(RichLog)
+                initial = log.display
+                await pilot.press('l', 'ctrl+c')
+                assert log.display != initial and dashboard.cancelled.is_set()
+                assert sample.call_count == 1
+        finally:
+            release.set()
+
+    asyncio.run(interact())
+
+
 @pytest.mark.parametrize('start_method', ['default', 'spawn'])
 def test_first_dashboard_run_initializes_multiprocessing(start_method):
     # An existing resource tracker hides the startup bug, so each case must

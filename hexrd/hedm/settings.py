@@ -250,7 +250,7 @@ class FitGrainsTolerance:
 
 @dataclass(frozen=True, config={'allow_inf_nan': False})
 class ImageCache:
-    """FCH5 access for fitting; the lazy budget is per image series and process."""
+    """FCH5 access for fitting, with a total lazy frame-cache budget in MiB."""
     mode: Literal['lazy', 'eager'] = 'lazy'
     max_size_mb: NonNegativeFloat = 1024.
 

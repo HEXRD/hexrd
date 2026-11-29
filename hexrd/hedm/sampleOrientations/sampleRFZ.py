@@ -76,7 +76,16 @@ def _sample(pgnum: int, N: int, delta: float, shift: float, ap_2: float,
                 slabs.append(values[i, :count].copy())
                 if paired and first+i:
                     slabs.appendleft(mirror[i, :count].copy())
-    return np.concatenate(slabs) if slabs else np.empty((0, 4))
+        del values, mirror
+    # Release slabs as their rows enter the final grid. Holding both complete
+    # copies costs another 2.38 GiB for a 0.25-degree cubic search.
+    result = np.empty((sum(len(slab) for slab in slabs), 4))
+    offset = 0
+    while slabs:
+        slab = slabs.popleft()
+        result[offset:offset + len(slab)] = slab
+        offset += len(slab)
+    return result
 
 
 class sampleRFZ:

@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor, wait
 from contextlib import ExitStack, closing
+from ctypes import Array, c_ubyte
 from dataclasses import replace
 
 import logging
 from functools import lru_cache, partial
 from io import BytesIO
-from itertools import compress
-from multiprocessing import TimeoutError
+from itertools import compress, islice
+import multiprocessing as mp
+from multiprocessing.context import BaseContext
 from pathlib import Path
+import pickle
+import sys
 from time import perf_counter
 from typing import Callable, Generator, Iterator, Mapping, Sequence, cast
 import warnings
@@ -21,7 +27,7 @@ from pydantic.dataclasses import dataclass
 from hexrd.core import constants, rotations
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm._progress import activity, progress_bar, report_fit, stage
-from hexrd.hedm._fit_images import fit_image_series, foreground_cache
+from hexrd.hedm._fit_images import fit_image_series, foreground_cache, lazy_file_images
 from hexrd.core.instrument import HEDMInstrument
 from hexrd.core.instrument.hedm_instrument import _standard_pull_spots
 from hexrd.core.material.crystallography import PlaneData
@@ -141,6 +147,7 @@ def prepare_fit_grains(
     experiment: HedmExperiment,
     material: Material | None = None,
     *,
+    workers: int = 1,
     write_spots_files: bool = True,
     return_pull_spots_data: bool = False,
 ) -> FitGrainsContext:
@@ -148,7 +155,7 @@ def prepare_fit_grains(
     settings = experiment.fit_grains
     settings.tolerance.iterations()  # Validate required settings before loading data.
     settings.require_threshold()
-    series = fit_image_series(experiment)
+    series = fit_image_series(experiment, workers)
     if not series:
         raise ValueError('fit-grains requires at least one image series')
     omega_start = next(iter(series.values())).omega[0, 0]
@@ -354,44 +361,75 @@ def refine_valid_reflections(
 _worker_context: FitGrainsContext | None = None
 
 
-def _initialize_worker(context: FitGrainsContext) -> None:
+def _initialize_worker(state: FitGrainsContext | Array[c_ubyte]) -> None:
     global _worker_context
-    _worker_context = context
+    _worker_context = pickle.loads(memoryview(state)) if isinstance(state, Array) else state
 
 
-def _fit_worker(row: np.ndarray) -> GrainFitResult:
+def _spawn_state(context: FitGrainsContext, processes: BaseContext) -> FitGrainsContext | Array[c_ubyte]:
+    """Serialize fit inputs once and send each worker a shared-memory handle."""
+    try:
+        payload = pickle.dumps(context, protocol=pickle.HIGHEST_PROTOCOL)
+        shared = processes.RawArray(c_ubyte, len(payload))
+        memoryview(shared).cast('B')[:] = payload
+        return shared
+    except (pickle.PicklingError, TypeError, AttributeError, RuntimeError, OSError, MemoryError):
+        # Custom readers can carry handles which only multiprocessing can transfer.
+        return context
+
+
+def _fit_batch(rows: np.ndarray) -> list[GrainFitResult]:
     assert _worker_context is not None
-    return fit_grain(int(row[0]), row[3:15], _worker_context)
+    return [fit_grain(int(row[0]), row[3:15], _worker_context) for row in rows]
 
 
 def _fit_rows(
     table: np.ndarray, context: FitGrainsContext, workers: int,
-    canceled: Callable[[], bool] | None,
+    canceled: Callable[[], bool] | None, mp_context: BaseContext,
 ) -> Generator[GrainFitResult, None, None]:
     """Fit in table order. Poll in-flight work only when cancellation is enabled."""
     if workers == 1 and canceled is None:
         for row in table:
             yield fit_grain(int(row[0]), row[3:15], context)
         return
-    if constants.mp_context.get_start_method() == 'fork':
+    state: FitGrainsContext | Array[c_ubyte] = context
+    if mp_context.get_start_method() == 'fork':
         for series in context.image_series.values():
             adapter = getattr(series, '_adapter', None)
             if getattr(adapter, '_budget', 0) is None:
                 series[0]  # Share eager frames through copy-on-write.
-    with constants.mp_context.Pool(workers, _initialize_worker, (context,)) as pool:
-        if canceled is None:
-            chunksize = max(1, min(4, len(table) // (4 * workers)))
-            yield from pool.imap(_fit_worker, table, chunksize)
-            return
-        pending = pool.imap(_fit_worker, table)
-        remaining = len(table)
-        while remaining and not canceled():
-            try:
-                result = pending.next(0.25)
-            except TimeoutError:
-                continue
-            yield result
-            remaining -= 1
+    elif workers > 1:
+        state = _spawn_state(context, mp_context)
+
+    logger.info('Starting %d fit workers (%s)', workers, mp_context.get_start_method())
+    size = 1 if canceled else max(1, min(4, len(table) // (4 * workers)))
+    batches = (table[i:i + size] for i in range(0, len(table), size))
+    with ProcessPoolExecutor(workers, mp_context=mp_context, initializer=_initialize_worker,
+                             initargs=(state,)) as pool:
+        completed = False
+        try:
+            pending: deque[Future[list[GrainFitResult]]] = deque()
+            for batch in islice(batches, 2 * workers):
+                if canceled and canceled():
+                    return
+                pending.append(pool.submit(_fit_batch, batch))
+            while pending:
+                if canceled:
+                    if canceled():
+                        return
+                    if not wait([pending[0]], timeout=0.1).done:
+                        continue
+                yield from pending[0].result()
+                pending.popleft()
+                if (next_batch := next(batches, None)) is not None:
+                    pending.append(pool.submit(_fit_batch, next_batch))
+            completed = True
+        finally:
+            if not completed:
+                # Signal active fits, then let the executor join before unmapping images.
+                # terminate_workers() on 3.14 shuts down with wait=False.
+                for process in tuple(pool._processes.values()):
+                    process.terminate()
 
 
 def fit_grains(
@@ -417,12 +455,18 @@ def fit_grains(
                 activity('No grains selected')
         return ([], {}) if return_pull_spots_data else []
     started = perf_counter()
+    workers = min(experiment.max_workers, len(table))
+    if sys.platform == 'win32':
+        workers = min(workers, 61)  # ProcessPoolExecutor's Windows wait-handle limit.
     with ExitStack() as stack:
         with stage('Detector images'):
             context = prepare_fit_grains(
-                experiment, material, write_spots_files=write_spots_files,
+                experiment, material, workers=workers, write_spots_files=write_spots_files,
                 return_pull_spots_data=return_pull_spots_data,
             )
+            # A fork from the TUI can inherit a native lock owned by another thread.
+            mp_context = (mp.get_context('spawn') if lazy_file_images(context.image_series)
+                          else constants.mp_context)
             images = stack.enter_context(foreground_cache(
                 context.image_series, context.settings.require_threshold(),
                 len(table) >= 16, check_if_canceled_func,
@@ -431,10 +475,9 @@ def fit_grains(
                 logger.info('Fit grains canceled.')
                 return None
             context = replace(context, image_series=images)
-        workers = min(experiment.max_workers, len(table))
         with (
             stage('Fit grains'),
-            closing(_fit_rows(table, context, workers, check_if_canceled_func)) as rows,
+            closing(_fit_rows(table, context, workers, check_if_canceled_func, mp_context)) as rows,
             progress_bar(total=len(table), unit='grain', disable=not show_progress) as bar,
         ):
             activity(f'Workers: {workers} · Tolerance passes: {len(context.settings.tolerance.iterations())}')

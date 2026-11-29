@@ -7,8 +7,10 @@ import os
 from importlib import import_module
 from importlib.metadata import version, PackageNotFoundError
 
-if 'find-orientations' in sys.argv:
-    os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+if 'find-orientations' in sys.argv or 'fit-grains' in sys.argv:
+    # HEDM schedules its own parallel work. Apply before importing NumPy/SciPy.
+    for variable in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'BLIS_NUM_THREADS'):
+        os.environ.setdefault(variable, '1')
 
 from hexrd.core.utils import profiler
 
@@ -23,6 +25,7 @@ COMMAND_MODULES = (
     'hexrd.powder.cli.cake_data',
 )
 
+_version: str | None
 try:
     _version = version("hexrd")
 except PackageNotFoundError:

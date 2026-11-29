@@ -1,9 +1,13 @@
 """Behavioral checks for the public fitting stages and execution boundaries."""
 
 from contextlib import nullcontext
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import replace
 import multiprocessing as mp
+import os
 from pathlib import Path
+import signal
+from time import sleep
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -293,6 +297,40 @@ def test_failure_and_cancellation_cleanup(
         assert result is None
     assert {p.pid for p in mp.active_children()} == children
     assert fg._worker_context is None
+
+
+@pytest.mark.skipif('fork' not in mp.get_all_start_methods(), reason='Test uses an inherited instrument')
+@pytest.mark.parametrize('mode', ['headless', 'dashboard', 'cancel'])
+def test_inflight_worker_loss_or_cancellation(context, monkeypatch, mode: str) -> None:
+    processes = mp.get_context('fork')
+    started = processes.Event()
+    children = {p.pid for p in mp.active_children()}
+
+    def pull(*args, **kwargs) -> None:
+        if mode == 'cancel':
+            started.set()
+            sleep(15)  # The coordinator must terminate this active fit.
+        else:
+            os._exit(27)
+
+    def timed_out(*args) -> None:
+        pytest.fail('Coordinator hung waiting for a worker')
+
+    context.instrument.pull_spots.side_effect = pull
+    monkeypatch.setattr(fg, 'prepare_fit_grains', lambda *a, **k: context)
+    monkeypatch.setattr(fg.constants, 'mp_context', processes)
+    previous = signal.signal(signal.SIGALRM, timed_out)
+    signal.alarm(10)
+    try:
+        with nullcontext() if mode == 'cancel' else pytest.raises(BrokenProcessPool):
+            assert fg.fit_grains(
+                SimpleNamespace(max_workers=2), np.c_[[1, 2], np.zeros((2, 14))],
+                check_if_canceled_func=started.is_set if mode != 'headless' else None,
+            ) is None
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+    assert {p.pid for p in mp.active_children()} == children
 
 
 def test_columnar_spots_match_records_and_text(context: fg.FitGrainsContext, tmp_path: Path) -> None:
