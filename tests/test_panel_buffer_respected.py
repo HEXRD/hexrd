@@ -187,3 +187,18 @@ def test_clipped_scan_windows_preserve_spot_ids(monkeypatch: pytest.MonkeyPatch)
     assert len(ids) > 3
     assert ids == [i for i in range(ids[-1] + 1) if i % 3]
     assert ids == [record[2] for record in spots[panel]]
+
+
+def test_custom_bulk_mask_applies_to_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    instrument, panel, detector, material = make_instrument()
+    detector.panel_buffer = None
+    scan = make_omega_imageseries(np.broadcast_to(np.uint16(10), (4, *detector.shape)), delta_omega=90)
+
+    def mask_all(patches: list, frames: np.ndarray, mask: np.ndarray, threshold: float) -> None:
+        assert mask.shape == detector.shape
+        mask.fill(False)
+
+    monkeypatch.setattr(scan._adapter, 'get_peaks', mask_all, raising=False)
+    grain = np.r_[np.zeros(6), np.ones(3), np.zeros(3)]
+    flags, _ = instrument.pull_spots(material, grain, {panel: scan}, threshold=0)
+    assert flags and not any(flags)

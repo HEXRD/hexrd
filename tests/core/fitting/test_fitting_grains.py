@@ -37,7 +37,7 @@ def env() -> dict:
 
 @pytest.fixture
 def problem(env: dict, monkeypatch: pytest.MonkeyPatch) -> GrainFitProblem:
-    monkeypatch.setattr(grains.native, '_grainResidual', lambda *args: None)
+    monkeypatch.setattr(grains.native, '_GrainResidual', lambda *args: None)
     monkeypatch.setattr(
         grains, 'matchOmegas', lambda *a, **k: (None, np.array([0.1, -0.03]))
     )
@@ -241,7 +241,7 @@ def test_omega_matches_full_diffraction_solution(origin: float | None, singleton
     # A triclinic reciprocal basis, tilted beam and nonzero chi exercise the
     # general geometry; a shifted full turn can change ties at a branch cut.
     bmat = np.array([[0.3, -0.1, 0.14], [0.0, 0.25, 0.05], [0.0, 0.0, 0.4]])
-    hkls = np.array([[2, 1, -1, 2], [-1, 0, 1, 0], [2, -1, 0, 1]])
+    hkls = np.array([[2., 1, -1, 2], [-1, 0, 1, -1], [2, -1, 0, 2]])
     beam, eta = np.array([0.12, -0.04, -0.99]), np.array([1., 0., 0.])
     rotation = grains.xfcapi.make_rmat_of_expmap([1., 0.3, -0.1])
     period = None if origin is None else [origin, origin + 2*np.pi]
@@ -286,14 +286,19 @@ def test_unmapped_residual_matches_panel_predictions(env: dict, dtype: type) -> 
     instrument.tvec = np.array([[0.2], [0.3], [0.4]])
     instrument.detectors = {k: MagicMock(distortion=None, rmat=np.eye(3), tvec=np.array([x, 2., -800.]))
                             for x, k in enumerate(('panel', 'second'))}
-    hkls = np.array([[2, 1, -1, 2], [-1, 0, 1, 0], [2, -1, 0, 1]])
+    hkls = np.array([[2, 1, -1, 2], [-1, 0, 1, -1], [2, -1, 0, 2]])
     measured = np.arange(12.).reshape(4, 3) / 7
+    measured[-1, 2] = measured[0, 2] + np.pi
     data = {'panel': ReflectionData(hkls, measured), 'second': ReflectionData(hkls, measured.astype(dtype))}
     basis = np.array([[0.3, -0.1, 0.14], [0., 0.25, 0.05], [0., 0., 0.4]])
     problem = GrainFitProblem(instrument, data, basis, 0.35)
     parameters = np.array([1., 0.3, -0.1, 0.2, -0.1, 0.5, 1., 1.01, 0.97, 0.05, -0.02, 0.01])
-    expected = np.vstack(list(problem.predict(parameters).values()))
     reference = np.vstack([d.xyo for d in data.values()])
-    expected[:, :2] -= reference[:, :2]
-    expected[:, 2] = rotations.angularDifference(expected[:, 2], reference[:, 2])
-    np.testing.assert_array_equal(problem.residual(parameters), expected.ravel())
+    for perturbation in (0, 1):
+        # Measure both branches of one HKL, then edit the caller-owned observations.
+        hkls[0, -1] += perturbation
+        expected = np.vstack(list(problem.predict(parameters).values()))
+        assert expected[0, 2] != expected[3, 2]
+        expected[:, :2] -= reference[:, :2]
+        expected[:, 2] = rotations.angularDifference(expected[:, 2], reference[:, 2])
+        np.testing.assert_array_equal(problem.residual(parameters), expected.ravel())

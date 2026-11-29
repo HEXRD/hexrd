@@ -245,6 +245,8 @@ def test_spot_text_format_preserves_precision_and_special_values() -> None:
         for inten in [np.uint16(14), Decimal('1.2345678'), 3. + 2.j]:
             row = writer.dump_patch(-1, 7, hkl, inten, 9., p, m, px, mx)
             assert row == fmt.format(-1, 7, 4, 2, -1, inten, 9., *values.tolist())
-        row = writer.dump_patch(-1, 7, hkl, 1., 9., p, None, px, None)
-        assert row == fmt.format(-1, 7, 4, 2, -1, np.nan, np.nan,
+        row = writer.dump_patch(2**72, 7, hkl, 1., 9., p, None, px, None)
+        assert row == fmt.format(2**72, 7, 4, 2, -1, np.nan, np.nan,
                                  *p, *([np.nan] * 3), *px, np.nan, np.nan)
+    with pytest.raises(OverflowError):
+        writer.dump_patch(-1, 7, hkl, 10**500, 9., p, m, px, mx)

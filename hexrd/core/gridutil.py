@@ -25,108 +25,72 @@
 # the Free Software Foundation, Inc., 59 Temple Place, Suite 330,
 # Boston, MA 02111-1307 USA or visit <http://www.gnu.org/licenses/>.
 # =============================================================================
+from collections.abc import Sequence
+
 import numpy as np
-from numpy.linalg import det
+from numpy.linalg import det as det
+from numpy.typing import ArrayLike
 import numba
 
 from hexrd.core.constants import sqrt_epsf
 
 
-def cellIndices(edges, points_1d):
+def cellIndices(edges: Sequence[float] | np.ndarray, points_1d: ArrayLike | slice | tuple) -> np.ndarray:
+    """Index points on a regularly spaced grid, including its final edge.
+
+    An increasing grid uses the bin to the right of each interior edge. A
+    decreasing grid uses the bin to the left. NaN maps to -1. For circular
+    coordinates the caller must map points and edges to the same branch cut.
     """
-    get indices in a 1-d regular grid.
-
-    edges are just that:
-
-    point:            x (2.5)
-                      |
-    edges:   |1    |2    |3    |4    |5
-             -------------------------
-    indices: |  0  |  1  |  2  |  3  |
-             -------------------------
-
-    above the deltas are + and the index for the point is 1
-
-    point:                  x (2.5)
-                            |
-    edges:   |5    |4    |3    |2    |1
-             -------------------------
-    indices: |  0  |  1  |  2  |  3  |
-             -------------------------
-
-    here the deltas are - and the index for the point is 2
-
-    * can handle grids with +/- deltas
-    * be careful when using with a cyclical angular array!  edges and points
-      must be mapped to the same branch cut, and
-      abs(edges[0] - edges[-1]) = 2*pi
-    """
-    ztol = sqrt_epsf
-
     assert len(edges) >= 2, "must have at least 2 edges"
-
-    points_1d = np.r_[points_1d].flatten()
+    # np.r_ also accepts scalars, slices and concatenation tuples. An ordinary
+    # array already has the intended dtype and requires only one writable copy.
+    array = points_1d if type(points_1d) is np.ndarray and points_1d.dtype.isnative else np.r_[points_1d]
+    points = array.flatten()
     delta = float(edges[1] - edges[0])
-
     if delta > 0:
-        on_last_rhs = points_1d >= edges[-1] - ztol
-        points_1d[on_last_rhs] = points_1d[on_last_rhs] - ztol
-        idx = np.floor((points_1d - edges[0]) / delta)
+        mask = points >= edges[-1] - sqrt_epsf
+        points[mask] = points[mask] - sqrt_epsf
+        indices = np.floor((points - edges[0]) / delta)
     elif delta < 0:
-        on_last_rhs = points_1d <= edges[-1] + ztol
-        points_1d[on_last_rhs] = points_1d[on_last_rhs] + ztol
-        idx = np.ceil((points_1d - edges[0]) / delta) - 1
+        mask = points <= edges[-1] + sqrt_epsf
+        points[mask] = points[mask] + sqrt_epsf
+        indices = np.ceil((points - edges[0]) / delta) - 1
     else:
         raise RuntimeError("edges array gives delta of 0")
-
-    # # mark points outside range with NaN
-    # off_lo = idx < 0
-    # off_hi = idx >= len(edges) - 1
-    # if np.any(off_lo):
-    #     idx[off_lo] = np.nan
-    # if np.any(off_hi):
-    #     idx[off_hi] = np.nan
-    idx[np.isnan(idx)] = -1
-    return idx.astype(int)
+    indices[np.isnan(indices)] = -1
+    return indices.astype(int)
 
 
 @numba.njit(nogil=True, cache=True)
-def _fill_connectivity(out, m, n, p):
+def _fill_connectivity(out: np.ndarray, m: int, n: int, p: int, hexahedra: bool = False) -> None:
+    vertices_per_layer = (n + 1) * (m + 1)
     i_con = 0
     for k in range(p):
-        extra = k * (n + 1) * (m + 1)
+        extra = k * vertices_per_layer
         for j in range(m):
             for i in range(n):
-                out[i_con, 0] = i + j * (n + 1) + 1 + extra
-                out[i_con, 1] = i + j * (n + 1) + extra
-                out[i_con, 2] = i + j + n * (j + 1) + 1 + extra
-                out[i_con, 3] = i + j + n * (j + 1) + 2 + extra
+                base = extra + j * (n + 1) + i
+                out[i_con, 0] = base + 1
+                out[i_con, 1] = base
+                out[i_con, 2] = base + n + 1
+                out[i_con, 3] = base + n + 2
+                if hexahedra:
+                    for v in range(4):
+                        out[i_con, 4 + v] = out[i_con, v] + vertices_per_layer
                 i_con += 1
 
 
-def cellConnectivity(m, n, p=1, origin='ul'):
+def cellConnectivity(m: int, n: int, p: int = 1, origin: str = 'ul') -> np.ndarray:
+    """Connect quadrilateral cells on a grid of p layers, m rows and n columns.
+
+    Adjacent layers form eight-node cells. A lower-left origin reverses the
+    vertex order.
     """
-    p x m x n (layers x rows x cols)
-
-    origin can be upper left -- 'ul' <default> or lower left -- 'll'
-
-    choice will affect handedness (cw or ccw)
-    """
-    nele = p * m * n
-    con = np.empty((nele, 4), dtype=int)
-
-    _fill_connectivity(con, m, n, p)
-
-    if p > 1:
-        nele = m * n * (p - 1)
-        tmp_con3 = con.reshape((p, m * n, 4))
-        hex_con = []
-        for layer in range(p - 1):
-            hex_con.append(np.hstack([tmp_con3[layer], tmp_con3[layer + 1]]))
-        con = np.vstack(hex_con)
-    if origin.lower().strip() == 'll':
-        con = con[:, ::-1]
-    return con
+    layers, width = (p - 1, 8) if p > 1 else (p, 4)
+    con = np.empty((layers * m * n, width), dtype=int)
+    _fill_connectivity(con, m, n, layers, p > 1)
+    return con[:, ::-1] if origin.lower().strip() == 'll' else con
 
 
 @numba.njit(nogil=True, cache=True)  # relies on loop extraction
@@ -166,22 +130,15 @@ def compute_areas(xy_eval_vtx, conn):
     return areas
 
 
-def computeArea(polygon):
-    """
-    must be ORDERED and CONVEX!
-    """
-    n_vertices = len(polygon)
-    polygon = np.array(polygon)
-
-    triv = np.array([[[0, i - 1], [0, i]] for i in range(2, n_vertices)])
-
-    area = 0
-    for [s1, s2] in triv:
-        tvp = np.diff(np.hstack([polygon[s1, :], polygon[s2, :]]), axis=0).flatten()
-        # 2D cross product (z-component); np.cross on 2-vectors is
-        # deprecated in NumPy 2.0
-        area += 0.5 * (tvp[0] * tvp[3] - tvp[1] * tvp[2])
-    return area
+def computeArea(polygon: ArrayLike) -> float | int | np.generic:
+    """Return the signed area of an ordered convex polygon in the plane."""
+    vertices = np.asarray(polygon)
+    if len(vertices) < 3:
+        return 0
+    difference = np.not_equal if vertices.dtype == bool else np.subtract
+    rays = difference(vertices[1:, :], vertices[0])
+    pairs = np.hstack((rays[:-1], rays[1:])).reshape(len(vertices) - 2, -1)
+    return sum(0.5 * (v[0] * v[3] - v[1] * v[2]) for v in pairs)
 
 
 def make_tolerance_grid(

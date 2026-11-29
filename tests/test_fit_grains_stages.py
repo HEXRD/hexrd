@@ -200,8 +200,9 @@ def test_overlap_saturation_and_completeness(context, tmp_path) -> None:
     extracted['panel'][1][7] = np.array([0.1, 0.2])
     directory = tmp_path / 'panel'
     directory.mkdir()
+    archive = directory / fg.OVERLAP_TABLE_FILE
     # Two different grains sharing a reflection ID must not affect each other.
-    np.savez(directory / fg.OVERLAP_TABLE_FILE, rings=np.array([[[9, 0], [3, 1]]]))
+    np.savez(archive, rings=np.array([[[9, 0], [3, 1]]]))
     filtered = fg.determine_valid_reflections(
         extracted, context.instrument, tmp_path, grain_id=9
     )
@@ -215,6 +216,27 @@ def test_overlap_saturation_and_completeness(context, tmp_path) -> None:
         fg.determine_valid_reflections(
             {'panel': []}, context.instrument, tmp_path, grain_id=9
         )
+    for dtype, count in [(int, 0), (float, 0), (str, 2)]:
+        np.savez(archive, rings=np.array([[[9, 0], [9, 1]]], dtype=dtype))
+        assert fg.determine_valid_reflections(
+            extracted, context.instrument, tmp_path, grain_id=9
+        ).count == count
+    np.savez(archive, rings=np.arange(4))
+    with pytest.raises(IndexError):
+        fg.determine_valid_reflections(extracted, context.instrument, tmp_path, grain_id=9)
+
+
+def test_large_overlap_archives_stream(context, tmp_path, monkeypatch) -> None:
+    directory = tmp_path / 'panel'
+    directory.mkdir()
+    archive = directory / fg.OVERLAP_TABLE_FILE
+    np.savez_compressed(archive, rings=np.zeros((1, 4096, 2), dtype=int))
+    monkeypatch.setattr(fg, '_OVERLAP_INDEX_BYTES', archive.stat().st_size)
+    assert fg._overlap_index(archive.read_bytes()) is None
+    monkeypatch.setattr(fg, '_OVERLAP_INDEX_BYTES', 1)
+    monkeypatch.setattr(fg, '_overlap_index', MagicMock(side_effect=AssertionError))
+    result = fg.determine_valid_reflections(spots(3), context.instrument, tmp_path, grain_id=0)
+    assert result.count == 2
 
 
 def test_refit_thresholds(context) -> None:

@@ -5,6 +5,11 @@
 #include <pybind11/numpy.h>
 #include <stdexcept>
 #include <vector>
+#if defined(__has_include)
+#if __has_include(<charconv>)
+#include <charconv>
+#endif
+#endif
 
 namespace py = pybind11;
 namespace {
@@ -289,6 +294,35 @@ auto batchSpots(Array<double> data, Array<int32_t> columns, Array<int32_t> ptr, 
 } // namespace
 
 void bindSpots(py::module_ &m) {
+  m.def("_formatSpotRow", [](py::tuple fields) -> py::object {
+#if defined(__cpp_lib_to_chars) && (!defined(_GLIBCXX_RELEASE) || _GLIBCXX_RELEASE >= 11) && \
+    (!defined(_LIBCPP_VERSION) || _LIBCPP_VERSION >= 14000)
+    if (fields.size() != 17) throw std::invalid_argument("expected 17 spot fields");
+    // int64 and scientific binary64 with 16 decimal places each fit in 32 bytes.
+    char row[17 * 32];
+    char *end = row;
+    for (int i = 0; i < 17; ++i) {
+      char *start = end;
+      if (i < 5) {
+        int overflow = 0;
+        auto n = PyLong_AsLongLongAndOverflow(fields[i].ptr(), &overflow);
+        if (overflow) return py::none();  // Python also supports arbitrary-size indices.
+        if (PyErr_Occurred()) throw py::error_already_set();
+        end = std::to_chars(end, end + 30, n).ptr;
+      } else {
+        double v = PyFloat_AsDouble(fields[i].ptr());
+        if (v == -1. && PyErr_Occurred()) throw py::error_already_set();
+        if (std::isnan(v)) v = std::numeric_limits<double>::quiet_NaN();
+        end = std::to_chars(end, end + 30, v, std::chars_format::scientific, i < 7 ? 6 : 16).ptr;
+      }
+      while (end < start + (i < 5 ? 6 : i < 7 ? 12 : 23)) *end++ = ' ';
+      if (i < 16) end = std::fill_n(end, 2, ' ');
+    }
+    return py::str(row, end - row);
+#else
+    return py::none();
+#endif
+  });
   m.def("_batchSpots", &batchSpots<int32_t>);
   m.def("_batchSpots", &batchSpots<Index>);
   m.def("_integerSpot", [](Array<double> values, double threshold, Array<Index> limits) {

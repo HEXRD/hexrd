@@ -606,7 +606,7 @@ class Detector:
 
     def pixel_compton_energy_loss(
         self,
-        energy: np.float64,
+        energy: float | np.floating,
         origin: NDArray[np.float64] = ct.zeros_3,
     ) -> NDArray[np.float64]:
         '''inelastic compton scattering leads
@@ -627,11 +627,11 @@ class Detector:
             pixel wise energy of inelastically
             scatterd photons in keV
         '''
-        energy = np.asarray(energy)
+        incident_energy = np.asarray(energy)
         tth, _ = self.pixel_angles()
         ang_fact = 1 - np.cos(tth)
-        beta = energy / ct.cRestmasskeV
-        return energy / (1 + beta * ang_fact)
+        beta = incident_energy / ct.cRestmasskeV
+        return incident_energy / (1 + beta * ang_fact)
 
     def pixel_compton_attenuation_length(
         self,
@@ -1360,10 +1360,10 @@ class Detector:
     def simulate_rotation_series(
         self,
         plane_data: PlaneData,
-        grain_param_list: list[Sequence[float]],
-        eta_ranges: Sequence[tuple[float, float]] = ((-np.pi, np.pi),),
-        ome_ranges: Sequence[tuple[float, float]] = ((-np.pi, np.pi),),
-        ome_period: tuple[float, float] = (-np.pi, np.pi),
+        grain_param_list: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+        eta_ranges: xrdutil.AngleRanges = ((-np.pi, np.pi),),
+        ome_ranges: xrdutil.AngleRanges = ((-np.pi, np.pi),),
+        ome_period: tuple[float, float] | np.ndarray = (-np.pi, np.pi),
         chi: float = 0.0,
         tVec_s: NDArray[np.float64] = ct.zeros_3,
         wavelength: float | None = None,

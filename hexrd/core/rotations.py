@@ -32,8 +32,8 @@ import sys
 from hexrd.core.utils.decorators import _lazy_njit
 
 import numpy as np
-from numpy.typing import NDArray
-from typing import Literal, Optional, Sequence
+from numpy.typing import ArrayLike, NDArray
+from typing import TYPE_CHECKING, Literal, Optional, Sequence
 
 from hexrd.core.deprecation import deprecated
 from hexrd.core import constants as cnst
@@ -54,7 +54,10 @@ class _LazyRotation:
         return getattr(Rotation, name)
 
 
-R = _LazyRotation()
+if TYPE_CHECKING:
+    from scipy.spatial.transform import Rotation as R
+else:
+    R = _LazyRotation()
 
 
 # =============================================================================
@@ -1115,7 +1118,7 @@ def discreteFiber(c, s, B=I3, ndiv=120, invert=False, csym=None, ssym=None):
 
 
 def mapAngle(
-    ang,
+    ang: ArrayLike,
     ang_range: Optional[Sequence[float] | NDArray[np.float64]] = None,
     units: Literal['degrees', 'radians'] = angularUnits,
 ) -> NDArray[np.float64]:
@@ -1127,7 +1130,9 @@ def mapAngle(
     else:
         raise RuntimeError("unknown angular units: " + units)
 
-    ang = np.nan_to_num(np.atleast_1d(np.asarray(ang, dtype=np.float64)))
+    angles = np.atleast_1d(np.asarray(ang, dtype=np.float64))
+    if not np.isfinite(angles).all():
+        angles = np.nan_to_num(angles)
 
     min_val = -period / 2
     max_val = period / 2
@@ -1139,14 +1144,15 @@ def mapAngle(
         min_val = ang_range.min()
         max_val = ang_range.max()
 
-        if not np.allclose(max_val - min_val, period):
+        width = max_val - min_val
+        if width != period and not np.allclose(width, period):
             raise RuntimeError('range is incomplete!')
 
-    val = np.mod(ang - min_val, max_val - min_val) + min_val
+    val = np.mod(angles - min_val, max_val - min_val) + min_val
     # Map to the closer value on the boundary: angles landing exactly on the
     # lower edge that started above it belong to the upper edge. Consumers
     # binning over a full period (e.g. eta-omega map builders) rely on this.
-    val[np.logical_and(val == min_val, ang > min_val)] = max_val
+    val[(val == min_val) & (angles > min_val)] = max_val
     return val
 
 

@@ -1,17 +1,22 @@
 """Read independent FCH5 columns and compact finite, canonical sparse frames."""
 from ctypes import CDLL, c_void_p, c_size_t, c_int
-from functools import lru_cache
+from functools import lru_cache, partial
 import mmap
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 import h5py
 import numpy as np
 from numba import njit  # type: ignore[attr-defined]
 
 
+ColumnReader = Callable[[int, int, int], np.ndarray]
+Decode = tuple[Callable, Callable, Callable]
+CSRFrame = tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
 @lru_cache(maxsize=1)
-def _blosc() -> Any:
+def _blosc() -> Decode | None:
     """Use the installed HDF5 codec outside HDF5's global interpreter lock."""
     import hdf5plugin
 
@@ -21,7 +26,7 @@ def _blosc() -> Any:
             library.blosc_cbuffer_validate.argtypes = (c_void_p, c_size_t, c_void_p)
             library.blosc_decompress_ctx.argtypes = (c_void_p, c_void_p, c_size_t, c_int)
             library.blosc_getitem.argtypes = (c_void_p, c_int, c_int, c_void_p)
-            return library
+            return library.blosc_cbuffer_validate, library.blosc_decompress_ctx, library.blosc_getitem
         except (OSError, AttributeError):
             pass
     return None
@@ -30,9 +35,10 @@ def _blosc() -> Any:
 @njit(cache=True, nogil=True)
 def _inflate(
     source: np.ndarray, locations: np.ndarray, skip: int, target: np.ndarray,
-    size: int, itemsize: int, validate: Callable, decompress: Callable, getitems: Callable,
+    size: int, itemsize: int, decode: Decode,
 ) -> bool:
     """Decode full or partial Blosc chunks into a contiguous byte view."""
+    validate, decompress, getitems = decode
     decoded = np.empty(1, dtype=np.uintp)
     written = 0
     for offset, length in locations:
@@ -54,7 +60,13 @@ def _inflate(
     return written == target.size
 
 
-def _column_reader(dataset: Any) -> Callable[[int, int, int], np.ndarray]:
+class _ChunkMap(NamedTuple):
+    source: np.ndarray
+    locations: np.ndarray
+    size: int
+
+
+def _column(dataset: Any) -> tuple[ColumnReader, _ChunkMap | None]:
     """Read compressed columns concurrently, with HDF5 handling other layouts."""
     def ordinary(first: int, last: int, column: int) -> np.ndarray:
         return dataset[first:last, column]
@@ -64,11 +76,10 @@ def _column_reader(dataset: Any) -> Callable[[int, int, int], np.ndarray]:
             or filters.get_nfilters() != 1 or filters.get_filter(0)[0] != 32001
             or dataset.dtype.kind not in 'iuf'
             or dataset.id.get_type() != h5py.h5t.py_create(dataset.dtype)):
-        return ordinary
+        return ordinary, None
     size, dtype = dataset.chunks[0], dataset.dtype
     if size * dtype.itemsize > 8 * 1024**2:
-        return ordinary
-    decode = codec.blosc_cbuffer_validate, codec.blosc_decompress_ctx, codec.blosc_getitem
+        return ordinary, None
     nrows, ncols = dataset.shape
     nchunks = (nrows + size - 1) // size
     mapped = locations = None
@@ -98,7 +109,7 @@ def _column_reader(dataset: Any) -> Callable[[int, int, int], np.ndarray]:
         stop = (last - 1) // size + 1
         if mapped is not None and locations is not None:
             if _inflate(mapped, locations[block:stop, column], first % size,
-                        output.view(np.uint8), size, dtype.itemsize, *decode):
+                        output.view(np.uint8), size, dtype.itemsize, codec):
                 return output
         else:
             for i in range(block, stop):
@@ -110,24 +121,125 @@ def _column_reader(dataset: Any) -> Callable[[int, int, int], np.ndarray]:
                 lo, hi = max(start, first), min(start + size, last)
                 part = output[lo - first:hi - first].view(np.uint8)
                 if mask or not _inflate(np.frombuffer(blob, np.uint8), np.array([[0, len(blob)]]),
-                                        lo - start, part, size, dtype.itemsize, *decode):
+                                        lo - start, part, size, dtype.itemsize, codec):
                     break
             else:
                 return output
         return ordinary(first, last, column)
 
-    return read
+    return read, _ChunkMap(mapped, locations, size) if mapped is not None and locations is not None else None
 
 
-def frame_reader(group: Any) -> Callable[[np.ndarray], tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """Read values, row indices, and column indices for one FCH5 frame interval."""
-    data, indices = _column_reader(group['data']), _column_reader(group['indices'])
+def _column_reader(dataset: Any) -> ColumnReader:
+    return _column(dataset)[0]
 
-    def read(bounds: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        first, last = map(int, bounds)
-        return data(first, last, 0), indices(first, last, 0), indices(first, last, 1)
 
-    return read
+def _read_frame(data: ColumnReader, indices: ColumnReader, bounds: np.ndarray) -> CSRFrame:
+    first, last = map(int, bounds)
+    return data(first, last, 0), indices(first, last, 0), indices(first, last, 1)
+
+
+def frame_reader(group: Any) -> Callable[[np.ndarray], CSRFrame]:
+    """Read the three stored columns for a frame interval."""
+    return partial(_read_frame, _column_reader(group['data']), _column_reader(group['indices']))
+
+
+def foreground_reader(
+    group: Any, nframes: int, shape: tuple[int, int], threshold: float,
+) -> tuple[Callable[[int], CSRFrame | None], int] | None:
+    """Validate frame intervals and resolve a compacting reader once per scan."""
+    data, indices, frames = (group[k] for k in ('data', 'indices', 'frame_ids'))
+    if (data.dtype != np.float64 or data.ndim != 2 or data.shape[1] < 1 or
+            indices.dtype.kind not in 'iu' or not indices.dtype.isnative or
+            indices.ndim != 2 or indices.shape[1] < 2 or len(data) != len(indices) or
+            frames.dtype.kind not in 'iu' or frames.shape != (2 * nframes,) or not nframes):
+        return None
+    bounds = frames[()].reshape(-1, 2)
+    lengths = bounds[:, 1] - bounds[:, 0]
+    if (np.any(bounds[:, 1] < bounds[:, 0]) or bounds.min() < 0 or bounds.max() > len(data)
+            or np.any(lengths > np.iinfo(np.int32).max)):
+        return None
+    read_data, values = _column(data)
+    read_indices, coordinates = _column(indices)
+    index_dtype, decode = indices.dtype, _blosc()
+
+    def read(index: int) -> CSRFrame | None:
+        interval = bounds[index]
+        if values is not None and coordinates is not None and decode is not None:
+            result = _compact_chunks(values, coordinates, index_dtype, int(interval[0]), int(interval[1]),
+                                     *shape, threshold, decode)
+            if result is not None:
+                return result
+        return compact_frame(*_read_frame(read_data, read_indices, interval), *shape, threshold)
+
+    return read, int(lengths[nframes // 2])
+
+
+@njit(cache=True, nogil=True)
+def _gather(
+    data: np.ndarray, rows: np.ndarray, cols: np.ndarray, width: int, threshold: float,
+    values: np.ndarray, columns: np.ndarray, pointers: np.ndarray, count: int,
+) -> int:
+    """Append above-threshold pixels while checking every source coordinate and value."""
+    height = len(pointers) - 1
+    valid = True
+    for i in range(len(data)):
+        r, c, value = int(rows[i]), int(cols[i]), data[i]
+        valid &= np.isfinite(value) & (r >= 0) & (r < height) & (c >= 0) & (c < width)
+        if i:
+            valid &= (r > int(rows[i - 1])) | ((r == int(rows[i - 1])) & (c > int(cols[i - 1])))
+        if value > threshold:
+            if r < 0 or r >= height:
+                return -1
+            values[count], columns[count] = value, c
+            pointers[r + 1] += 1
+            count += 1
+    return count if valid else -1
+
+
+@njit(cache=True, nogil=True)
+def _compact_chunks(
+    data: _ChunkMap, indices: _ChunkMap, index_dtype: np.dtype, first: int, last: int,
+    height: int, width: int, threshold: float, decode: Decode,
+) -> CSRFrame | None:
+    """Merge differently chunked HDF5 columns without materializing a full frame."""
+    pixels = np.empty(data.size)
+    rows = np.empty(indices.size, index_dtype)
+    cols = np.empty_like(rows)
+    total = last - first
+    capacity = min(total, max(data.size, total // 64))
+    values, columns = np.empty(capacity), np.empty(capacity, np.int32)
+    pointers = np.zeros(height + 1, np.int32)
+    count = 0
+    prev_r = prev_c = np.int64(-1)
+    pos = first
+    while pos < last:
+        vchunk, vi = divmod(pos, data.size)
+        ichunk, ri = divmod(pos, indices.size)
+        if pos == first or vi == 0:
+            if not _inflate(data.source, data.locations[vchunk:vchunk+1, 0], 0,
+                            pixels.view(np.uint8), data.size, pixels.itemsize, decode):
+                return None
+        if pos == first or ri == 0:
+            for col, buffer in enumerate((rows, cols)):
+                if not _inflate(indices.source, indices.locations[ichunk:ichunk+1, col], 0,
+                                buffer.view(np.uint8), indices.size, buffer.itemsize, decode):
+                    return None
+        n = min(last - pos, data.size - vi, indices.size - ri)
+        if rows[ri] < prev_r or (rows[ri] == prev_r and cols[ri] <= prev_c):
+            return None
+        prev_r, prev_c = np.int64(rows[ri+n-1]), np.int64(cols[ri+n-1])
+        if count + n > len(values):
+            capacity = min(total, max(count + n, 2 * len(values)))
+            new_values, new_columns = np.empty(capacity), np.empty(capacity, np.int32)
+            new_values[:count], new_columns[:count] = values[:count], columns[:count]
+            values, columns = new_values, new_columns
+        count = _gather(pixels[vi:vi+n], rows[ri:ri+n], cols[ri:ri+n], width, threshold,
+                        values, columns, pointers, count)
+        if count < 0:
+            return None
+        pos += n
+    return values[:count], columns[:count], np.cumsum(pointers).astype(np.int32)
 
 
 @njit(cache=True, nogil=True)
@@ -138,27 +250,14 @@ def compact_frame(
     height: int,
     width: int,
     threshold: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+) -> CSRFrame | None:
     if len(rows) != len(data) or len(cols) != len(data):
         return None
-    count, valid = 0, True
-    for i in range(len(data)):
-        r, c = int(rows[i]), int(cols[i])
-        valid &= np.isfinite(data[i]) & (r >= 0) & (r < height) & (c >= 0) & (c < width)
-        if i:
-            prev = int(rows[i - 1])
-            valid &= (r > prev) | ((r == prev) & (c > int(cols[i - 1])))
-        count += data[i] > threshold
-    if not valid:
+    capacity = 0
+    for value in data:
+        capacity += value > threshold
+    values, columns = np.empty(capacity), np.empty(capacity, np.int32)
+    pointers = np.zeros(height + 1, np.int32)
+    if _gather(data, rows, cols, width, threshold, values, columns, pointers, 0) < 0:
         return None
-    values, columns = np.empty(count), np.empty(count, dtype=np.int32)
-    pointers = np.zeros(height + 1, dtype=np.int32)
-    count = 0
-    for i in range(len(data)):
-        if data[i] > threshold:
-            values[count], columns[count] = data[i], cols[i]
-            pointers[int(rows[i]) + 1] += 1
-            count += 1
-    for i in range(height):
-        pointers[i + 1] += pointers[i]
-    return values, columns, pointers
+    return values, columns, np.cumsum(pointers).astype(np.int32)

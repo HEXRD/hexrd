@@ -32,7 +32,7 @@ const Eigen::Vector3d Zl = {0.0, 0.0, 1.0};
 const double eps = std::numeric_limits<double>::epsilon();
 const double sqrtEps = std::sqrt(std::numeric_limits<double>::epsilon());
 
-const static Eigen::MatrixXd makeBinaryRotMat(const Eigen::Vector3d &a) {
+static Eigen::Matrix3d makeBinaryRotMat(const Eigen::Vector3d &a) {
   Eigen::Matrix3d r = 2.0 * a * a.transpose();
   r.diagonal() -= Eigen::Vector3d::Ones();
   return r;
@@ -76,12 +76,10 @@ static Eigen::MatrixX3d makeOscillRotMat(const double chi,
   return rots;
 }
 
-// Both anglesToGvec and anglesToDvec, depending on if the last argument is true
-// or false
-const static Eigen::MatrixX3d
-anglesToVec(const Eigen::MatrixXd &angs, const Eigen::Vector3d &bHat_l,
-            const Eigen::Vector3d &eHat_l, double chi,
-            const Eigen::Matrix3d &rMat_c, bool toGVec) noexcept {
+// Keep the scalar tail and SIMD batches on the same rotation expressions.
+template <bool toGVec>
+static Eigen::MatrixX3d anglesToVec(const Eigen::MatrixXd &angs, const Eigen::Vector3d &bHat_l,
+    const Eigen::Vector3d &eHat_l, double chi, const Eigen::Matrix3d &rMat_c) noexcept {
   constexpr size_t batch_size = xsimd::simd_traits<double>::size;
   const size_t vec_size = angs.rows();
   const size_t num_full_batches = vec_size / batch_size;
@@ -130,18 +128,28 @@ anglesToVec(const Eigen::MatrixXd &angs, const Eigen::Vector3d &bHat_l,
   return gVec_c;
 }
 
-const static Eigen::MatrixX3d
-anglesToGVec(const Eigen::MatrixXd &angs, const Eigen::Vector3d &bHat_l,
-             const Eigen::Vector3d &eHat_l, double chi,
-             const Eigen::Matrix3d &rMat_c) noexcept {
-  return anglesToVec(angs, bHat_l, eHat_l, chi, rMat_c, true);
-}
+template <bool fixed>
+static Eigen::Vector2d intersectGvec(
+    const Eigen::Vector3d &gVec_l, const Eigen::Matrix3d &rMat_d,
+    const Eigen::Vector3d &tVec_d, const Eigen::Vector3d &bHat_l,
+    const Eigen::Vector3d &nVec_l, double num, const Eigen::Vector3d &P0_l) {
+  double bDot = -bHat_l.dot(gVec_l);
 
-const static Eigen::MatrixX3d
-anglesToDVec(const Eigen::MatrixXd &angs, const Eigen::Vector3d &bHat_l,
-             const Eigen::Vector3d &eHat_l, double chi,
-             const Eigen::Matrix3d &rMat_c) noexcept {
-  return anglesToVec(angs, bHat_l, eHat_l, chi, rMat_c, false);
+  if (bDot >= eps && bDot <= 1.0 - eps) {
+    // The two Eigen interfaces historically use fixed and dynamic products,
+    // respectively. Their three-term reductions have different rounding.
+    using BinaryMatrix = typename std::conditional<fixed, Eigen::Matrix3d, Eigen::MatrixXd>::type;
+    BinaryMatrix binary = makeBinaryRotMat(gVec_l);
+    Eigen::Vector3d dVec_l = -binary * bHat_l;
+    double denom = nVec_l.dot(dVec_l);
+
+    if (denom < -eps) {
+      Eigen::Vector3d P2_l = P0_l + dVec_l * num / denom - tVec_d;
+      return Eigen::Vector2d(rMat_d.col(0).dot(P2_l), rMat_d.col(1).dot(P2_l));
+    }
+  }
+
+  return Eigen::Vector2d(NAN, NAN);
 }
 
 const static Eigen::Vector2d gvecToDetectorXYOne(
@@ -149,30 +157,12 @@ const static Eigen::Vector2d gvecToDetectorXYOne(
     const Eigen::Matrix3d &rMat_sc, const Eigen::Vector3d &tVec_d,
     const Eigen::Vector3d &bHat_l, const Eigen::Vector3d &nVec_l, double num,
     const Eigen::Vector3d &P0_l) {
-  Eigen::Vector3d gHat_c = gVec_c.normalized();
-  Eigen::Vector3d gVec_l = rMat_sc * gHat_c;
-  double bDot = -bHat_l.dot(gVec_l);
-
-  if (bDot >= eps && bDot <= 1.0 - eps) {
-    Eigen::Matrix3d brMat = makeBinaryRotMat(gVec_l);
-
-    Eigen::Vector3d dVec_l = -brMat * bHat_l;
-    double denom = nVec_l.dot(dVec_l);
-
-    if (denom < -eps) {
-      Eigen::Vector3d P2_l = P0_l + dVec_l * num / denom;
-      Eigen::Vector2d result;
-      result[0] = (rMat_d.col(0).dot(P2_l - tVec_d));
-      result[1] = (rMat_d.col(1).dot(P2_l - tVec_d));
-
-      return result;
-    }
-  }
-
-  return Eigen::Vector2d(NAN, NAN);
+  return intersectGvec<true>(rMat_sc * gVec_c.normalized(), rMat_d, tVec_d, bHat_l,
+                                   nVec_l, num, P0_l);
 }
 
-const static Eigen::MatrixXd
+template <bool fromAngles = false>
+static Eigen::MatrixXd
 gvecToDetectorXY(const Eigen::MatrixXd &gVec_c, const Eigen::Matrix3d &rMat_d,
                  const Eigen::MatrixXd &rMat_s, const Eigen::Matrix3d &rMat_c,
                  const Eigen::Vector3d &tVec_d, const Eigen::Vector3d &tVec_s,
@@ -191,6 +181,7 @@ gvecToDetectorXY(const Eigen::MatrixXd &gVec_c, const Eigen::Matrix3d &rMat_d,
   Eigen::MatrixXd result(gVec_c.rows(), 2);
   Eigen::Vector3d bHat_l = beamVec.normalized();
 
+  const Eigen::Vector3d nVec_l = rMat_d * Zl;
   for (int i = 0; i < gVec_c.rows(); i++) {
     if (i * 3 + 2 >= rMat_s.rows()) {
       std::cerr << "Error: Index out of bounds when accessing rMat_s!"
@@ -198,35 +189,16 @@ gvecToDetectorXY(const Eigen::MatrixXd &gVec_c, const Eigen::Matrix3d &rMat_d,
       continue; // Skip this iteration
     }
 
-    Eigen::Vector3d nVec_l = rMat_d * Zl;
     Eigen::Vector3d P0_l = tVec_s + rMat_s.block<3, 3>(i * 3, 0) * tVec_c;
     Eigen::Matrix3d rMat_sc = rMat_s.block<3, 3>(i * 3, 0) * rMat_c;
 
+    const double num = fromAngles ? nVec_l.dot(tVec_d - P0_l) : nVec_l.dot(P0_l);
     result.row(i) = gvecToDetectorXYOne(gVec_c.row(i), rMat_d, rMat_sc, tVec_d,
-                                        bHat_l, nVec_l, nVec_l.dot(P0_l), P0_l)
+                                        bHat_l, nVec_l, num, P0_l)
                         .transpose();
   }
 
   return result;
-}
-
-const static Eigen::Vector2d gvecToDetectorXYOneSimple(
-    const Eigen::Vector3d &gVec_l, const Eigen::Matrix3d &rMat_d,
-    const Eigen::Vector3d &tVec_d, const Eigen::Vector3d &bHat_l,
-    const Eigen::Vector3d &nVec_l, double num, const Eigen::Vector3d &P0_l) {
-  double bDot = -bHat_l.dot(gVec_l);
-
-  if (bDot >= eps && bDot <= 1.0 - eps) {
-    Eigen::Vector3d dVec_l = -makeBinaryRotMat(gVec_l) * bHat_l;
-    double denom = nVec_l.dot(dVec_l);
-
-    if (denom < -eps) {
-      Eigen::Vector3d P2_l = P0_l + dVec_l * num / denom - tVec_d;
-      return Eigen::Vector2d(rMat_d.col(0).dot(P2_l), rMat_d.col(1).dot(P2_l));
-    }
-  }
-
-  return Eigen::Vector2d(NAN, NAN);
 }
 
 const static Eigen::MatrixXd gvecToDetectorXYFromAngles(
@@ -234,27 +206,8 @@ const static Eigen::MatrixXd gvecToDetectorXYFromAngles(
     const Eigen::Matrix3d &rMat_d, const Eigen::Matrix3d &rMat_c,
     const Eigen::Vector3d &tVec_d, const Eigen::Vector3d &tVec_s,
     const Eigen::Vector3d &tVec_c, const Eigen::Vector3d &beamVec) {
-  const int npts = gVec_c.rows();
-  Eigen::MatrixXd result(npts, 2);
-  Eigen::MatrixX3d rMat_s = makeOscillRotMat(chi, omes);
-
-  Eigen::Vector3d bHat_l = beamVec.normalized();
-
-  for (int i = 0; i < npts; i++) {
-    Eigen::Vector3d nVec_l = rMat_d * Zl;
-    Eigen::Vector3d P0_l = tVec_s + rMat_s.block<3, 3>(i * 3, 0) * tVec_c;
-    Eigen::Vector3d P3_l = tVec_d;
-
-    double num = nVec_l.dot(P3_l - P0_l);
-
-    Eigen::Matrix3d rMat_sc = rMat_s.block<3, 3>(i * 3, 0) * rMat_c;
-
-    result.row(i) = gvecToDetectorXYOne(gVec_c.row(i), rMat_d, rMat_sc, tVec_d,
-                                        bHat_l, nVec_l, num, P0_l)
-                        .transpose();
-  }
-
-  return result;
+  return gvecToDetectorXY<true>(gVec_c, rMat_d, makeOscillRotMat(chi, omes), rMat_c,
+                                tVec_d, tVec_s, tVec_c, beamVec);
 }
 
 const static Eigen::MatrixX2d anglesToDetectorXY(
@@ -265,7 +218,7 @@ const static Eigen::MatrixX2d anglesToDetectorXY(
   Eigen::MatrixX2d result(omes.rows(), 2);
   const Eigen::MatrixX3d rMat_s = makeOscillRotMat(chi, omes.col(2));
   const Eigen::MatrixX3d gVec_c =
-      anglesToGVec(omes, beamVec, {1, 0, 0}, chi, rMat_c)
+      anglesToVec<true>(omes, beamVec, {1, 0, 0}, chi, rMat_c)
           .rowwise()
           .normalized();
   const Eigen::Vector3d bHat_l = beamVec.normalized();
@@ -279,7 +232,7 @@ const static Eigen::MatrixX2d anglesToDetectorXY(
     Eigen::Vector3d gVec_l = current_rmat * rMat_c * norm;
 
     result.row(i) =
-        gvecToDetectorXYOneSimple(gVec_l, rMat_d, tVec_d, bHat_l, nVec_l,
+        intersectGvec<false>(gVec_l, rMat_d, tVec_d, bHat_l, nVec_l,
                                   nVec_l.dot(tVec_d - P0_l), P0_l)
             .transpose();
   }
@@ -758,23 +711,53 @@ static CArray<double> projectGrain(StridedArray<double> crystal, CArray<double> 
   return xyo;
 }
 
-// MINPACK's unmapped objective. Infeasible angles take the Python path, which
-// reports the original HKL indices and preserves the diagnostic for each family.
-static py::object grainResidual(StridedArray<double> crystal, CArray<double> hkls,
-    CArray<double> bmat, double wavelength, CArray<double> vinv, CArray<double> eta,
-    StridedArray<double> measured, StridedArray<double> reference, double chi,
-    CArray<double> rd, CArray<double> rc, CArray<double> td, CArray<double> ts,
-    CArray<double> tc, CArray<double> beam) {
-  auto solutions = oscillAnglesOfHKLs<true>(hkls, chi, rc, bmat, wavelength, vinv, beam, eta);
+static StridedArray<double> matrixProduct(const py::array &a, const py::array &b) {
+  auto *result = PyArray_MatrixProduct2(a.ptr(), b.ptr(), nullptr);
+  if (!result) throw py::error_already_set();
+  return py::reinterpret_steal<StridedArray<double>>(result);
+}
+
+struct GrainResidual {
+  py::array rmat, transpose;
+  CArray<double> rc, stretch, tc, vinv;
+
+  explicit GrainResidual(CArray<double> parameters)
+      : rmat(py::cast(makeRotMatOfExpMap(Eigen::Map<const Eigen::Vector3d>(parameters.data())))),
+        transpose(rmat.attr("T")), rc(rmat), stretch({3,3}),
+        tc(3, parameters.data()+3, parameters), vinv(6, parameters.data()+6, parameters) {
+    const auto *p = parameters.data();
+    auto *s = stretch.mutable_data();
+    s[0] = p[6]; s[4] = p[7]; s[8] = p[8];
+    s[1] = s[3] = p[11]/std::sqrt(2.); s[2] = s[6] = p[10]/std::sqrt(2.); s[5] = s[7] = p[9]/std::sqrt(2.);
+  }
+};
+
+static py::object grainResidual(const GrainResidual &g, StridedArray<double> reciprocal,
+    CArray<double> hkls, CArray<double> unique, CArray<Index> indices, CArray<double> bmat,
+    double wavelength, CArray<double> eta, StridedArray<double> measured, StridedArray<double> reference,
+    double chi, CArray<double> rd, CArray<double> td, CArray<double> ts, CArray<double> beam) {
+  checkShape(hkls, {-1, 3}); checkShape(unique, {-1, 3});
   Index n = hkls.shape(0);
+  checkShape(reciprocal, {3, n}); checkShape(indices, {n});
   checkShape(measured, {n, 3}); checkShape(reference, {n, 3});
+  // Both omega branches can measure the same HKL. Honor edits to the input arrays.
+  for (Index i = 0; i < n; ++i) {
+    Index j = indices.data()[i];
+    if (j < 0 || j >= unique.shape(0) || std::memcmp(hkls.data()+3*i, unique.data()+3*j, 3*sizeof(double)))
+      return py::none();
+  }
+  // Use the same BLAS dot products and matrix layouts as predict().
+  auto sample = matrixProduct(g.stretch, matrixProduct(g.rmat, reciprocal));
+  auto crystal = matrixProduct(g.transpose, sample);
+  auto solutions = oscillAnglesOfHKLs<true>(unique, chi, g.rc, bmat, wavelength, g.vinv, beam, eta);
   CArray<double> omega(n);
   for (Index i = 0; i < n; ++i) {
-    const double *first = solutions.first.data()+3*i, *second = solutions.second.data()+3*i;
+    Index j = indices.data()[i];
+    const double *first = solutions.first.data()+3*j, *second = solutions.second.data()+3*j;
     if (std::isnan(first[0]) || std::isnan(first[1]) || std::isnan(first[2])) return py::none();
     omega.mutable_data()[i] = secondOmega(*measured.data(i,2), first[2], second[2]) ? second[2] : first[2];
   }
-  auto result = projectGrain(crystal, omega, chi, rd, rc, td, ts, tc, beam);
+  auto result = projectGrain(crystal, omega, chi, rd, g.rc, td, ts, g.tc, beam);
   for (Index i = 0; i < n; ++i) {
     double *row = result.mutable_data()+3*i;
     row[0] -= *reference.data(i,0); row[1] -= *reference.data(i,1);
@@ -1590,7 +1573,7 @@ static py::array measuredXY(CArray<double> angles, CArray<double> rd,
       ang(0, j) = angles.data()[3 * i + j];
     // Evaluate one angle at a time: the reference uses the scalar trig tail
     // here, followed by the single-matrix projection's multiplication order.
-    auto gvec = anglesToGVec(ang, incident, eta, chi, crystal);
+    auto gvec = anglesToVec<true>(ang, incident, eta, chi, crystal);
     omega.setConstant(angles.data()[3 * i + 2]);
     auto rotations = makeOscillRotMat(chi, omega);
     for (int j = 0; j < 3; ++j) {
@@ -1630,7 +1613,9 @@ PYBIND11_MODULE(transforms, m) {
   m.def("_grainOmegaSolutions", &oscillAnglesOfHKLs<true>);
   m.def("_measuredXY", &measuredXY);
   m.def("_projectGrain", &projectGrain);
-  m.def("_grainResidual", &grainResidual);
+  py::class_<GrainResidual>(m, "_GrainResidual", py::module_local())
+      .def(py::init([](CArray<double> p) { checkShape(p, {12}); return GrainResidual(p); }))
+      .def("__call__", &grainResidual);
   m.def("_closestOmegas", &closestOmegas);
   m.def("projectGvecs", &projectGvecs<true>, py::arg("vectors"), py::arg("rmat_d"),
         py::arg("rmat_s"), py::arg("rmat_c"), py::arg("tvec_d"), py::arg("tvec_s"),
@@ -1685,11 +1670,11 @@ PYBIND11_MODULE(transforms, m) {
         "angles (chi, ome)", py::call_guard<py::gil_scoped_release>());
   m.def("anglesToDetectorXY", &anglesToDetectorXY,
         "Converts angles to detector xy coordinates.");
-  m.def("anglesToGVec", &anglesToGVec,
+  m.def("anglesToGVec", &anglesToVec<true>,
         "Function that converts angles to g-vectors", py::call_guard<py::gil_scoped_release>());
-  m.def("anglesToDVec", &anglesToDVec,
+  m.def("anglesToDVec", &anglesToVec<false>,
         "Function that converts angles to d-vectors");
-  m.def("gvecToDetectorXY", &gvecToDetectorXY,
+  m.def("gvecToDetectorXY", &gvecToDetectorXY<>,
         "A function that converts gVec to detector XY");
   m.def("gvec_to_detector_xy_one", &gvecToDetectorXYOne,
         "Function that converts g-vectors to detector xy coordinates");

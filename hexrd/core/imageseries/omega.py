@@ -3,12 +3,21 @@
 * OmegaWedges class specifies omega metadata in wedges
 """
 
+from os import PathLike
+from typing import NotRequired, TypedDict
+
 import numpy as np
 from numpy.typing import NDArray
 
-from hexrd.core.imageseries.process import ProcessedImageSeries
-
 from .baseclass import ImageSeries
+from .process import ProcessedImageSeries as ProcessedImageSeries
+
+
+class _Wedge(TypedDict):
+    ostart: float
+    ostop: float
+    nsteps: int
+    delta: NotRequired[float]
 
 
 class OmegaImageSeries(ImageSeries):
@@ -17,57 +26,39 @@ class OmegaImageSeries(ImageSeries):
     DFLT_TOL = 1.0e-6
     TAU = 360
 
-    def __init__(self, ims: 'ImageSeries | OmegaImageSeries | ProcessedImageSeries'):
-        """This class is initialized with an existing imageseries"""
-        # check for omega metadata
-        if 'omega' in ims.metadata:
-            self._omega: NDArray[np.float64] = ims.metadata['omega']
-            if len(ims) != self._omega.shape[0]:
-                msg = 'omega array mismatch: array has %s frames, expecting %s'
-                msg = msg % (self._omega.shape[0], len(ims))
-                raise OmegaSeriesError(msg)
-        else:
+    def __init__(self, ims: ImageSeries) -> None:
+        if 'omega' not in ims.metadata:
             raise OmegaSeriesError('Imageseries has no omega metadata')
-
-        super(OmegaImageSeries, self).__init__(ims)
+        self._omega: NDArray[np.float64] = ims.metadata['omega']
+        if len(ims) != len(self._omega):
+            raise OmegaSeriesError(f'omega array mismatch: array has {len(self._omega)} frames, expecting {len(ims)}')
+        super().__init__(ims)
         self._make_wedges()
 
-    def _make_wedges(self, tol=DFLT_TOL):
-        nf = len(self)
+    def _make_wedges(self, tol: float = DFLT_TOL) -> None:
         om = self.omega
-
-        # find the frames where the wedges break
+        widths = om[:, 1] - om[:, 0]
+        delta = widths[0]
         starts = [0]
-        delta = om[0, 1] - om[0, 0]
-        omlast = om[0, 1]
-        for f in range(1, nf):
-            if delta <= 0:
-                raise OmegaSeriesError('omega array must be increasing')
-            # check whether delta changes or ranges not contiguous
-            d = om[f, 1] - om[f, 0]
-            if (np.abs(d - delta) > tol) or (np.abs(om[f, 0] - omlast) > tol):
-                starts.append(f)
-                delta = d
-            omlast = om[f, 1]
-        starts.append(nf)
+        gaps = np.abs(om[1:, 0] - om[:-1, 1]) > tol
+        if np.any(gaps) or np.any(np.abs(widths[1:] - delta) > tol):
+            for i, width in enumerate(widths[1:], 1):
+                if delta <= 0:
+                    raise OmegaSeriesError('omega array must be increasing')
+                if gaps[i - 1] or abs(width - delta) > tol:
+                    starts.append(i)
+                    delta = width
+        elif len(om) > 1 and delta <= 0:
+            raise OmegaSeriesError('omega array must be increasing')
 
-        nw = len(starts) - 1
-        nf0 = 0
-        self._wedge_om = np.zeros((nw, 3))
-        self._wedge_f = np.zeros((nw, 2), dtype=int)
-        self._omegawedges = OmegaWedges(nf)
-        for s in range(nw):
-            ostart = om[starts[s], 0]
-            ostop = om[starts[s + 1] - 1, 1]
-            steps = starts[s + 1] - starts[s]
-            self._omegawedges.addwedge(ostart, ostop, steps)
-            #
-            delta = (ostop - ostart) / steps
-            self._wedge_om[s, :] = (ostart, ostop, delta)
-            self._wedge_f[s, 0] = nf0
-            self._wedge_f[s, 1] = steps
-            nf0 += steps
-        assert nf0 == nf
+        self._omegawedges = OmegaWedges(len(om))
+        self._wedge_om = np.empty((len(starts), 3))
+        self._wedge_f = np.empty((len(starts), 2), dtype=int)
+        for i, (first, end) in enumerate(zip(starts, [*starts[1:], len(om)])):
+            start, stop, steps = om[first, 0], om[end - 1, 1], end - first
+            self._omegawedges.addwedge(start, stop, steps)
+            self._wedge_om[i] = start, stop, (stop - start) / steps
+            self._wedge_f[i] = first, steps
 
     @property
     def omega(self) -> NDArray[np.float64]:
@@ -75,156 +66,100 @@ class OmegaImageSeries(ImageSeries):
         return self._omega
 
     @property
-    def omegawedges(self):
+    def omegawedges(self) -> 'OmegaWedges':
         """OmegaWedges instance"""
         return self._omegawedges
 
     @property
-    def nwedges(self):
+    def nwedges(self) -> int:
         """number of omega wedges (angular sections)"""
         return self.omegawedges.nwedges
 
-    def wedge(self, i):
+    def wedge(self, i: int) -> _Wedge:
         """return i'th wedge as a dictionary"""
         d = self.omegawedges.wedges[i]
-        delta = (d['ostop'] - d['ostart']) / d['nsteps']
-        d.update(delta=delta)
+        d['delta'] = (d['ostop'] - d['ostart']) / d['nsteps']
         return d
 
-    def omega_to_frame(self, om):
-        """Return frame and wedge which includes given omega, -1 if not found"""
-        f = -1
-        w = -1
+    def omega_to_frame(self, om: float) -> tuple[int, int]:
+        """Return the frame and first wedge containing omega, or (-1, -1)."""
         for i in range(len(self._wedge_om)):
-            omin = self._wedge_om[i, 0]
-            omax = self._wedge_om[i, 1]
-            omcheck = omin + np.mod(om - omin, self.TAU)
-            if omcheck < omax:
-                odel = self._wedge_om[i, 2]
-                f = self._wedge_f[i, 0] + int(np.floor((omcheck - omin) / odel))
-                w = i
-                break
+            start = self._wedge_om[i, 0]
+            mapped = start + (om - start) % self.TAU
+            if mapped < self._wedge_om[i, 1]:
+                frame = int(np.floor((mapped - start) / self._wedge_om[i, 2]))
+                return self._wedge_f[i, 0] + frame, i
+        return -1, -1
 
-        return f, w
-
-    def omegarange_to_frames(self, omin, omax):
-        """Return list of frames for range of omegas"""
-        noframes = ()
+    def omegarange_to_frames(self, omin: float, omax: float) -> list[int] | tuple[()]:
+        """Return frames between angles in one wedge or across a full-turn boundary."""
         f0, w0 = self.omega_to_frame(omin)
         if w0 < 0:
-            return noframes
+            return ()
         f1, w1 = self.omega_to_frame(omax)
         if w1 < 0:
-            return noframes
-
-        # if same wedge, require frames be increasing
-        if (w0 == w1) and (f1 > f0):
+            return ()
+        if w0 == w1 and f1 > f0:
             return list(range(f0, f1 + 1))
-
-        # case: adjacent wedges with 2pi jump in omega
-        w0max = self._wedge_om[w0, 1]
-        w1min = self._wedge_om[w1, 0]
-
-        if np.mod(np.abs(w1min - w0max), self.TAU) < self.DFLT_TOL:
-            r0 = list(range(f0, self._wedge_f[w0, 0] + self._wedge_f[w0, 1]))
-            r1 = list(range(self._wedge_f[w1, 0], f1 + 1))
-            return r0 + r1
-
-        return noframes
+        gap = self._wedge_om[w1, 0] - self._wedge_om[w0, 1]
+        if np.mod(abs(gap), self.TAU) < self.DFLT_TOL:
+            return [*range(f0, sum(self._wedge_f[w0])), *range(self._wedge_f[w1, 0], f1 + 1)]
+        return ()
 
 
-class OmegaWedges(object):
-    """Piecewise Linear Omega Ranges
-
-    PARAMETERS
-    ----------
-    nframes: int
-        number of frames in imageseries
-    """
+class OmegaWedges:
+    """Piecewise linear omega ranges covering a fixed number of frames."""
 
     def __init__(self, nframes: int) -> None:
         self.nframes = nframes
-        self._wedges: list[dict[str, int]] = []
+        self._wedges: list[_Wedge] = []
 
-    #
-    # ============================== API
-    #
     @property
-    def omegas(self):
-        """n x 2 array of omega values, one per frame"""
+    def omegas(self) -> NDArray[np.float64]:
+        """Return (start, stop) omega values for every frame, in degrees."""
         if self.nframes != self.wframes:
-            msg = (
-                "number of frames (%s) does not match "
-                "number of wedge frames (%s)" % (self.nframes, self.wframes)
+            raise OmegaSeriesError(
+                f'number of frames ({self.nframes}) does not match number of wedge frames ({self.wframes})'
             )
-            raise OmegaSeriesError(msg)
-
-        oa = np.zeros((self.nframes, 2))
-        wstart = 0
-        for w in self.wedges:
-            ns = w['nsteps']
-            wr = list(range(wstart, wstart + ns))
-            wa0 = np.linspace(w['ostart'], w['ostop'], ns + 1)
-            oa[wr, 0] = wa0[:-1]
-            oa[wr, 1] = wa0[1:]
-            wstart += ns
-
-        return oa
+        result = np.zeros((self.nframes, 2))
+        start = 0
+        for wedge in self.wedges:
+            stop = start + wedge['nsteps']
+            edges = np.linspace(wedge['ostart'], wedge['ostop'], wedge['nsteps'] + 1)
+            frames = slice(start, stop) if 0 <= start <= stop <= self.nframes else range(start, stop)
+            result[frames, 0], result[frames, 1] = edges[:-1], edges[1:]
+            start = stop
+        return result
 
     @property
-    def nwedges(self):
-        """number of wedges"""
+    def nwedges(self) -> int:
         return len(self._wedges)
 
     @property
-    def wedges(self):
-        """list of wedges (dictionaries)"""
+    def wedges(self) -> list[_Wedge]:
         return self._wedges
 
-    def addwedge(self, ostart, ostop, nsteps, loc=None):
-        """add wedge to list
+    def addwedge(self, ostart: float, ostop: float, nsteps: int, loc: int | None = None) -> None:
+        """Insert a wedge at loc, or append it when loc is omitted."""
+        self.wedges.insert(self.nwedges if loc is None else loc,
+                           {'ostart': ostart, 'ostop': ostop, 'nsteps': nsteps})
 
-        PARAMETERS
-        ----------
-        ostart: float
-            starting value of omega for this wedge
-        ostop: float
-            final value of omega for this wedge
-        nsteps: int
-            number of steps
-        loc: int, optional
-            where to insert wedge in the list of wedges; defaults to end
-        """
-        d = dict(ostart=ostart, ostop=ostop, nsteps=nsteps)
-        if loc is None:
-            loc = self.nwedges
-
-        self.wedges.insert(loc, d)
-
-    def delwedge(self, i):
-        """delete wedge number `i`"""
-        self.wedges.pop(i)
+    def delwedge(self, i: int) -> None:
+        self._wedges.pop(i)
 
     @property
-    def wframes(self):
-        """number of frames in wedges"""
-        wf = [w['nsteps'] for w in self.wedges]
-        return int(np.sum(wf))
+    def wframes(self) -> int:
+        """Number of frames covered by the current wedges."""
+        return int(np.sum([w['nsteps'] for w in self.wedges]))
 
-    def save_omegas(self, fname):
-        """save omegas to text file
-
-        PARAMETERS
-        ----------
-        fname: str or Path
-            name of file to save omegas to
-        """
+    def save_omegas(self, fname: str | PathLike) -> None:
+        """Save the per-frame omega array as a NumPy file."""
         np.save(fname, self.omegas)
 
 
 class OmegaSeriesError(Exception):
-    def __init__(self, value):
+    def __init__(self, value: str) -> None:
         self.value = value
 
-    def __str__(self):
+    def __str__(self) -> str:
         return repr(self.value)

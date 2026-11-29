@@ -6,7 +6,8 @@ from contextlib import ExitStack, closing
 from dataclasses import replace
 
 import logging
-from functools import partial
+from functools import lru_cache, partial
+from io import BytesIO
 from itertools import compress
 from multiprocessing import TimeoutError, get_context
 from pathlib import Path
@@ -39,6 +40,7 @@ from hexrd.hedm.grain_data import (
 
 logger = logging.getLogger(__name__)
 OVERLAP_TABLE_FILE = 'overlap_table.npz'
+_OVERLAP_INDEX_BYTES = 2 * 1024**2
 SPOTS_OUT_FILE = 'spots_%05d.out'
 PullSpotsData = tuple[list[bool], SpotResults]
 FitResults = list[GrainFit]
@@ -255,6 +257,23 @@ class NoPredictedReflections(RuntimeError):
     """No reflections intersect the measured detector and omega range."""
 
 
+@lru_cache(maxsize=4)
+def _overlap_index(archive: bytes) -> tuple[np.ndarray, ...] | None:
+    """Index small panel archives as compact grain-sorted pairs per ring."""
+    rings: list[np.ndarray] = []
+    if len(archive) > _OVERLAP_INDEX_BYTES:
+        return None
+    with np.load(BytesIO(archive)) as tables:
+        if sum(entry.file_size for entry in tables.zip.infolist()) > _OVERLAP_INDEX_BYTES:
+            return None
+        for group in tables.values():
+            if group.ndim != 3 or group.shape[2] < 2 or group.dtype.kind != 'i':
+                return None
+            pairs = group[..., :2].reshape(-1, 2)
+            rings.append(pairs[pairs[:, 0].argsort()])
+    return tuple(rings)
+
+
 def determine_valid_reflections(
     results: SpotResults,
     instrument: HEDMInstrument,
@@ -281,10 +300,26 @@ def determine_valid_reflections(
         if path.exists():
             if grain_id is None:
                 raise ValueError('grain_id is required when using an overlap table')
-            with np.load(path) as tables:
-                for group in tables.values():
-                    for table in group:
-                        keep &= ~np.isin(ids, table[table[:, 0] == grain_id, 1])
+            index = None
+            if (
+                type(grain_id) is int and grain_id.bit_length() < 64
+                and np.can_cast(ids.dtype, np.int64)
+                and path.stat().st_size <= _OVERLAP_INDEX_BYTES
+            ):
+                with path.open('rb') as source:
+                    index = _overlap_index(source.read(_OVERLAP_INDEX_BYTES + 1))
+            if index is None:
+                with np.load(path) as tables:
+                    for group in tables.values():
+                        for table in group:
+                            keep &= ~np.isin(ids, table[table[:, 0] == grain_id, 1])
+            else:
+                for pairs in index:
+                    grains = pairs[:, 0]
+                    lo = grains.searchsorted(grain_id)
+                    hi = grains.searchsorted(grain_id, 'right')
+                    if hi > lo:
+                        keep &= ~np.isin(ids, pairs[lo:hi, 1])
         culled[name] = ReflectionData.from_spots(list(compress(spots, keep)))
         total += len(spots)
         found += int(np.count_nonzero(valid))

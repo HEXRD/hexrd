@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import field
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from typing import Any, Mapping, NamedTuple
 
 import numpy as np
@@ -101,6 +101,18 @@ class GrainFitProblem:
             raise ValueError('At least one measured reflection is required')
         object.__setattr__(self, '_measured', np.vstack([p.measured for p in self._panels.values()]))
 
+    @cached_property
+    def _hkl_sources(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
+        """Distinct HKL rows and their observation indices for native float64 fits."""
+        sources = {}
+        for name, panel in self._panels.items():
+            if panel.reciprocal.dtype == np.float64:
+                rows = np.ascontiguousarray(panel.hkls.T, dtype=np.float64)
+                # Byte keys preserve signed zeros and NaN representations.
+                unique, indices = np.unique(rows.view('V24').ravel(), return_inverse=True)
+                sources[name] = unique.view(np.float64).reshape(-1, 3), indices
+        return sources
+
     def predict(
         self,
         parameters: np.ndarray,
@@ -114,9 +126,12 @@ class GrainFitProblem:
         *, residual: bool,
     ) -> dict[str, np.ndarray]:
         instrument = self.instrument
-        rotation = xfcapi.make_rmat_of_expmap(parameters[:3])
         centroid, inverse_stretch = parameters[3:6], parameters[6:]
-        stretch = mutil.vecMVToSymm(inverse_stretch)
+        rotation = None
+        native_fit = (residual and omega_period is None and self._measured.dtype == np.float64
+                      and type(parameters) is np.ndarray and parameters.dtype == np.float64
+                      and parameters.shape == (12,))
+        evaluate = native._GrainResidual(parameters) if native_fit else None
         beam = instrument.beam_vector.ravel()
         wavelength = apply_correction_to_wavelength(
             self.wavelength, instrument.energy_correction, instrument.tvec, centroid
@@ -127,18 +142,22 @@ class GrainFitProblem:
             end = start + len(data.measured)
             reference = self._measured[start:end]
             start = end
-            sample = stretch.dot(rotation.dot(data.reciprocal))
-            crystal = rotation.T.dot(sample)
-            geometry = (data.chi, data.detector_rotation, rotation, data.detector_translation,
-                        data.stage_translation, centroid, beam)
-            if residual and omega_period is None and reference.dtype == np.float64:
-                rows = native._grainResidual(
-                    crystal, data.hkls.T, self.bmat, wavelength, inverse_stretch,
-                    instrument.eta_vector.ravel(), data.measured, reference, *geometry,
+            if evaluate is not None and name in self._hkl_sources:
+                unique, indices = self._hkl_sources[name]
+                rows = evaluate(
+                    data.reciprocal, data.hkls.T, unique, indices, self.bmat, wavelength,
+                    instrument.eta_vector.ravel(), data.measured, reference, data.chi, data.detector_rotation,
+                    data.detector_translation, data.stage_translation, beam,
                 )
                 if rows is not None:
                     calculated[name] = rows
                     continue
+            if rotation is None:
+                rotation = xfcapi.make_rmat_of_expmap(parameters[:3])
+                stretch = mutil.vecMVToSymm(inverse_stretch)
+            crystal = rotation.T.dot(stretch.dot(rotation.dot(data.reciprocal)))
+            geometry = (data.chi, data.detector_rotation, rotation, data.detector_translation,
+                        data.stage_translation, centroid, beam)
             _, omega = matchOmegas(
                 data.measured, data.hkls, data.chi, rotation, self.bmat, wavelength,
                 vInv=inverse_stretch, beamVec=beam, etaVec=instrument.eta_vector,

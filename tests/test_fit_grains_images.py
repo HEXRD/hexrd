@@ -123,8 +123,10 @@ def test_sparse_frame_respects_custom_frame_processing(cache_file) -> None:
 
 @pytest.mark.parametrize('budget', [0.0, 1.0])
 def test_fch5_regions_match_eager_with_duplicates_and_unordered_indices(
-    tmp_path, budget
+    tmp_path, budget, monkeypatch
 ) -> None:
+
+    import hdf5plugin
 
     path = tmp_path / 'regions.h5'
     # Canonical, duplicate/column-unordered, then row-unordered frames.
@@ -139,9 +141,14 @@ def test_fch5_regions_match_eager_with_duplicates_and_unordered_indices(
         file['shape'], file['nframes'], file['dtype'] = [4, 5], 3, b'float64'
         file.create_group('metadata')['omega'] = [[0.0, 1.0], [1.0, 2.0], [2.0, 3.0]]
         file['frame_ids'] = [0, 4, 4, 9, 9, 12]
-        file['indices'], file['data'] = indices, values[:, None]
+        file.create_dataset('indices', data=indices, chunks=(3, 1), **hdf5plugin.Blosc())
+        file.create_dataset('data', data=values[:, None], chunks=(2, 1), **hdf5plugin.Blosc())
     lazy = reader(str(path), style='fch5', cache_size_mb=budget)
     eager = reader(str(path), style='fch5')
+    monkeypatch.setattr(backend, '_FCH5_PARALLEL_MIN_PIXELS', 0)
+    lazy._prefetch_spot_rows(np.array([[0, 1], [1, 2]]))
+    assert set(lazy._frames) == ({(0, 'rows'), (1, 'rows')} if budget else set())
+    assert pickle.loads(pickle.dumps(lazy))._region_columns is None
     for i in range(3):
         expected = eager[i].toarray()
         for region in (
@@ -336,7 +343,7 @@ def test_eager_integer_foreground(tmp_path: Path, source_kind: str, dtype: type)
 def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool) -> None:
     from types import SimpleNamespace
     from hexrd.hedm.experiment import _AdapterImageSeries
-    from hexrd.hedm._fit_images import _claim_index, _exchange, indexed_frames
+    from hexrd.hedm._fit_images import _exchange, indexed_frames
 
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path))
     frames = np.ones((3, 40, 40))
@@ -357,13 +364,12 @@ def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool) -> Non
     if stale:
         with h5py.File(path, 'r+') as file:
             file.attrs['revision'] = 2
-    with contextlib.ExitStack() as stack:
-        claimed = _claim_index(backend.OmegaImageSeries(view), view.frame_cache, 9., stack)
-        assert (claimed is None) == stale
+    raw = backend.OmegaImageSeries(view)
+    with backend.foreground_cache({'panel': raw}, 9., enabled=False) as result:
+        assert (result['panel'] is raw) == stale
         assert not slot.exists()
-        if claimed is not None:
-            np.testing.assert_array_equal(claimed.arrays[0], np.tile([10, 11, 12], 3))
-            claimed.close()
+        if not stale:
+            np.testing.assert_array_equal(result['panel']._adapter.arrays[0], np.tile([10, 11, 12], 3))
 
 
 @pytest.mark.parametrize('codec', ['lz4', 'zstd', 'zlib'])
@@ -405,6 +411,31 @@ def test_chunk_columns_with_fill_and_skipped_filter(tmp_path: Path) -> None:
         read = _column_reader(ds)
         for column in range(2):
             assert read(13, 24, column).tobytes() == ds[13:24, column].tobytes()
+
+
+def test_streamed_foreground_chunk_boundaries(tmp_path: Path) -> None:
+    import hdf5plugin
+    from hexrd.core.imageseries.load._fch5 import foreground_reader
+
+    path = tmp_path / 'interleaved.h5'
+    pixels = np.arange(91)
+    coords = np.column_stack(divmod(pixels, 17)).astype(np.uint16)
+    coords[81] = coords[80]  # Duplicate spans two chunks, including below-threshold counts.
+    bounds = [(0, 0), (2, 76), (28, 81), (81, 91), (78, 84)]
+    with h5py.File(path, 'w') as f:
+        f['frame_ids'] = np.ravel(bounds)
+        f.create_dataset('data', data=pixels[:, None].astype(float), chunks=(7, 1), **hdf5plugin.Blosc())
+        f.create_dataset('indices', data=coords, chunks=(9, 1), **hdf5plugin.Blosc())
+    with h5py.File(path) as f:
+        read, _ = foreground_reader(f, len(bounds), (6, 17), 39.)
+        for i, (lo, hi) in enumerate(bounds[:-1]):
+            actual = read(i)
+            keep = pixels[lo:hi] > 39
+            expected = csr_array((pixels[lo:hi][keep], tuple(coords[lo:hi][keep].T)), shape=(6, 17))
+            for a, b in zip(actual, (expected.data.astype(float), expected.indices, expected.indptr)):
+                np.testing.assert_array_equal(a, b)
+        read, _ = foreground_reader(f, len(bounds), (6, 17), 100.)
+        assert read(4) is None
 
 
 def test_patch_frame_lookup_respects_wedges_and_overrides(monkeypatch) -> None:

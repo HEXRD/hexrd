@@ -15,7 +15,7 @@ class ImageSeries(ImageSeriesABC):
     metadata (possibly None).
     """
 
-    def __init__(self, adapter: ImageSeriesAdapter):
+    def __init__(self, adapter: 'ImageSeriesAdapter | ImageSeries') -> None:
         """Build FrameSeries from adapter instance
 
         *adapter* - object instance based on abstract Sequence class with

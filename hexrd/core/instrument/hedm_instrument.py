@@ -40,7 +40,7 @@ from collections import defaultdict
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
-from typing import Any, Literal, Optional, Union, TypedDict, NotRequired, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Optional, Union, TypedDict, NotRequired, cast
 from tqdm import tqdm
 
 import yaml
@@ -57,10 +57,10 @@ from scipy import ndimage
 from scipy.linalg import logm
 
 from hexrd.core import constants
+from hexrd.core.extensions import transforms
 from hexrd.core.imageseries import ImageSeries
 from hexrd.core.imageseries.process import ProcessedImageSeries
 from hexrd.core.imageseries.omega import OmegaImageSeries
-from hexrd.core.fitting.utils import fit_ring
 from hexrd.core.gridutil import make_tolerance_grid
 from hexrd.core import matrixutil as mutil
 from hexrd.core.transforms.xfcapi import (
@@ -83,18 +83,37 @@ from hexrd.core.utils.panel_buffer import (
 )
 from hexrd.core.utils.yaml import NumpyToNativeDumper
 from hexrd.core.valunits import valWUnit
-from hexrd.powder.wppf import LeBail
 
 from .cylindrical_detector import CylindricalDetector
 from .detector import beam_energy_DFLT, Detector, max_workers_DFLT
 from .planar_detector import PlanarDetector
+from .physics_package import AbstractPhysicsPackage
 
 from skimage.draw import polygon
 from skimage.util import random_noise
-from hexrd.powder.wppf import wppfsupport
+
+if TYPE_CHECKING:
+    from hexrd.core.material.material import Material
 
 logger = logging.getLogger()
 logger.setLevel('INFO')
+
+
+_powder_imports = {'fit_ring': 'hexrd.core.fitting.utils', 'LeBail': 'hexrd.powder.wppf',
+                   'wppfsupport': 'hexrd.powder.wppf'}
+
+
+def __getattr__(name: str) -> Any:
+    """Resolve historical powder exports on first use, including in grain workers."""
+    from importlib import import_module
+    if name not in _powder_imports:
+        raise AttributeError(name)
+    globals()[name] = value = getattr(import_module(_powder_imports[name]), name)
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(globals().keys() | _powder_imports.keys())
 
 # =============================================================================
 # PARAMETERS
@@ -120,125 +139,53 @@ t_vec_s_DFLT = np.zeros(3)
 
 multi_ims_key = ct.shared_ims_key
 
-buffer_key = 'buffer'
-distortion_key = 'distortion'
+buffer_key: Final = 'buffer'
+distortion_key: Final = 'distortion'
 
 # =============================================================================
 # UTILITY METHODS
 # =============================================================================
 
 
-def generate_chunks(nrows, ncols, base_nrows, base_ncols, row_gap=0, col_gap=0):
-    """
-    Generate chunking data for regularly tiled composite detectors.
-
-    Parameters
-    ----------
-    nrows : int
-        DESCRIPTION.
-    ncols : int
-        DESCRIPTION.
-    base_nrows : int
-        DESCRIPTION.
-    base_ncols : int
-        DESCRIPTION.
-    row_gap : int, optional
-        DESCRIPTION. The default is 0.
-    col_gap : int, optional
-        DESCRIPTION. The default is 0.
-
-    Returns
-    -------
-    rects : array_like
-        The (nrows*ncols, ) list of ROI specs (see Notes).
-    labels : array_like
-        The (nrows*ncols, ) list of ROI (i, j) matrix indexing labels 'i_j'.
-
-    Notes
-    -----
-    ProcessedImageSeries needs a (2, 2) array for the 'rect' kwarg:
-        [[row_start, row_stop],
-         [col_start, col_stop]]
-    """
-    row_starts = np.array([i * (base_nrows + row_gap) for i in range(nrows)])
-    col_starts = np.array([i * (base_ncols + col_gap) for i in range(ncols)])
-    rr = np.vstack([row_starts, row_starts + base_nrows])
-    cc = np.vstack([col_starts, col_starts + base_ncols])
-    rects = []
-    labels = []
+def generate_chunks(
+    nrows: int, ncols: int, base_nrows: int, base_ncols: int,
+    row_gap: int = 0, col_gap: int = 0,
+) -> tuple[list[np.ndarray], list[str]]:
+    """Return half-open row/column bounds and row_column labels for a tiled detector."""
+    rects, labels = [], []
     for i in range(nrows):
+        row = i * (base_nrows + row_gap)
         for j in range(ncols):
-            this_rect = np.array([[rr[0, i], rr[1, i]], [cc[0, j], cc[1, j]]])
-            rects.append(this_rect)
-            labels.append('%d_%d' % (i, j))
+            col = j * (base_ncols + col_gap)
+            rects.append(np.array([[row, row + base_nrows], [col, col + base_ncols]]))
+            labels.append(f'{i}_{j}')
     return rects, labels
 
 
-def chunk_instrument(instr, rects, labels, use_roi=False):
-    """
-    Generate chunked config fro regularly tiled composite detectors.
-
-    Parameters
-    ----------
-    instr : TYPE
-        DESCRIPTION.
-    rects : TYPE
-        DESCRIPTION.
-    labels : TYPE
-        DESCRIPTION.
-
-    Returns
-    -------
-    new_icfg_dict : TYPE
-        DESCRIPTION.
-
-    """
-    icfg_dict = instr.write_config()
-    new_icfg_dict = dict(
-        beam=icfg_dict['beam'],
-        oscillation_stage=icfg_dict['oscillation_stage'],
-        detectors={},
-    )
+def chunk_instrument(
+    instr: 'HEDMInstrument', rects: Iterable[np.ndarray], labels: Iterable[str], use_roi: bool = False,
+) -> 'InstrumentConfig':
+    """Create a detector configuration per panel and tile, retaining geometry and pixel masks."""
+    config = instr.write_config()
+    detectors: dict[str, DetectorConfig] = {}
     for panel_id, panel in instr.detectors.items():
-        pcfg_dict = panel.config_dict(instr.chi, instr.tvec)['detector']
-
-        for pnum, pdata in enumerate(zip(rects, labels)):
-            rect, label = pdata
-            panel_name = f'{panel_id}_{label}'
-
-            row_col_dim = np.diff(rect)  # (2, 1)
-            shape = tuple(row_col_dim.flatten())
-            center = rect[:, 0].reshape(2, 1) + 0.5 * row_col_dim
-
-            sp_tvec = np.concatenate(
-                [panel.pixelToCart(center.T).flatten(), np.zeros(1)]
-            )
-
-            tvec = np.dot(panel.rmat, sp_tvec) + panel.tvec
-
-            # new config dict
-            tmp_cfg = copy.deepcopy(pcfg_dict)
-
-            # fix sizes
-            tmp_cfg['pixels']['rows'] = shape[0]
-            tmp_cfg['pixels']['columns'] = shape[1]
+        template = panel.config_dict(instr.chi, instr.tvec)['detector']
+        for rect, label in zip(rects, labels):
+            dimensions = np.diff(rect)
+            center = rect[:, 0].reshape(2, 1) + 0.5 * dimensions
+            offset = np.append(panel.pixelToCart(center.T), 0.)
+            chunk = copy.deepcopy(template)
+            chunk['pixels']['rows'], chunk['pixels']['columns'] = dimensions.ravel()
             if use_roi:
-                tmp_cfg['pixels']['roi'] = (rect[0][0], rect[1][0])
-
-            # update tvec
-            tmp_cfg['transform']['translation'] = tvec.tolist()
-
-            new_icfg_dict['detectors'][panel_name] = copy.deepcopy(tmp_cfg)
-
-            if panel.panel_buffer is not None:
-                buffer = panel.panel_buffer
-                if isinstance(buffer, str):
-                    buffer = panel_buffer_from_str(buffer, panel)
-
-                if buffer.ndim == 2:  # have a mask array!
-                    submask = buffer[rect[0, 0] : rect[0, 1], rect[1, 0] : rect[1, 1]]
-                    new_icfg_dict['detectors'][panel_name]['buffer'] = submask
-    return new_icfg_dict
+                chunk['pixels']['roi'] = (rect[0, 0], rect[1, 0])
+            chunk['transform']['translation'] = (np.dot(panel.rmat, offset) + panel.tvec).tolist()
+            buffer = panel.panel_buffer
+            if isinstance(buffer, str):
+                buffer = panel_buffer_from_str(buffer, panel)
+            if buffer is not None and buffer.ndim == 2:
+                chunk['buffer'] = buffer[rect[0, 0]:rect[0, 1], rect[1, 0]:rect[1, 1]]
+            detectors[f'{panel_id}_{label}'] = chunk
+    return {'beam': config['beam'], 'oscillation_stage': config['oscillation_stage'], 'detectors': detectors}
 
 
 def _parse_imgser_dict(
@@ -365,73 +312,37 @@ def max_tth(instr):
     return tth_max
 
 
-def pixel_resolution(instr):
-    """
-    Return the minimum, median, and maximum angular
-    resolution of the instrument.
+def _panel_pixel_sizes(panel: Detector) -> np.ndarray:
+    xy = np.stack(panel.pixel_coords).reshape(2, np.cumprod(panel.shape)[-1]).T
+    return panel.angularPixelSize(xy)
 
-    Parameters
-    ----------
-    instr : HEDMInstrument instance
-        An instrument.
 
-    Returns
-    -------
-    tth_stats : float
-        min/median/max tth resolution in radians.
-    eta_stats : TYPE
-        min/median/max eta resolution in radians.
-
-    """
-    max_tth = np.inf
-    max_eta = np.inf
-    min_tth = -np.inf
-    min_eta = -np.inf
-    ang_ps_full = []
+def pixel_resolution(
+    instr: 'HEDMInstrument',
+) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    """Return (largest, median, smallest) pixel angular sizes in radians for two-theta and eta."""
+    largest_tth = largest_eta = -np.inf
+    smallest_tth = smallest_eta = np.inf
+    panels = []
     for panel in instr.detectors.values():
-        angps = panel.angularPixelSize(
-            np.stack(panel.pixel_coords, axis=0)
-            .reshape(2, np.cumprod(panel.shape)[-1])
-            .T
-        )
-        ang_ps_full.append(angps)
-        max_tth = min(max_tth, np.min(angps[:, 0]))
-        max_eta = min(max_eta, np.min(angps[:, 1]))
-        min_tth = max(min_tth, np.max(angps[:, 0]))
-        min_eta = max(min_eta, np.max(angps[:, 1]))
-    med_tth, med_eta = np.median(np.vstack(ang_ps_full), axis=0).flatten()
-    return (min_tth, med_tth, max_tth), (min_eta, med_eta, max_eta)
+        sizes = _panel_pixel_sizes(panel)
+        panels.append(sizes)
+        tth, eta = sizes[:, 0], sizes[:, 1]
+        smallest_tth, smallest_eta = min(smallest_tth, np.min(tth)), min(smallest_eta, np.min(eta))
+        largest_tth, largest_eta = max(largest_tth, np.max(tth)), max(largest_eta, np.max(eta))
+    med_tth, med_eta = np.median(np.vstack(panels), axis=0, overwrite_input=True).flatten()
+    return (largest_tth, med_tth, smallest_tth), (largest_eta, med_eta, smallest_eta)
 
 
-def max_resolution(instr):
-    """
-    Return the maximum angular resolution of the instrument.
-
-    Parameters
-    ----------
-    instr : HEDMInstrument instance
-        An instrument.
-
-    Returns
-    -------
-    max_tth : float
-        Maximum tth resolution in radians.
-    max_eta : TYPE
-        maximum eta resolution in radians.
-
-    """
-    max_tth = np.inf
-    max_eta = np.inf
+def max_resolution(instr: 'HEDMInstrument') -> tuple[float, float]:
+    """Return the finest two-theta and eta sizes in radians among pixels with both dimensions nonzero."""
+    best_tth = best_eta = np.inf
     for panel in instr.detectors.values():
-        angps = panel.angularPixelSize(
-            np.stack(panel.pixel_coords, axis=0)
-            .reshape(2, np.cumprod(panel.shape)[-1])
-            .T
-        )
-        mask = ~np.logical_or(np.isclose(angps[:, 0], 0), np.isclose(angps[:, 1], 0))
-        max_tth = min(max_tth, np.min(angps[mask, 0]))
-        max_eta = min(max_eta, np.min(angps[mask, 1]))
-    return max_tth, max_eta
+        sizes = _panel_pixel_sizes(panel)
+        tth, eta = sizes[:, 0], sizes[:, 1]
+        valid = ~(np.isclose(tth, 0) | np.isclose(eta, 0))
+        best_tth, best_eta = min(best_tth, np.min(tth[valid])), min(best_eta, np.min(eta[valid]))
+    return best_tth, best_eta
 
 
 def _gaussian_dist(x, cen, fwhm):
@@ -526,7 +437,7 @@ class InstrumentConfig(TypedDict):
     beam: BeamConfig | dict[str, BeamConfig]
     oscillation_stage: OscillationStageConfig
     id: NotRequired[str]
-    physics_package: NotRequired[object]
+    physics_package: NotRequired[AbstractPhysicsPackage | None]
     calibration_crystal: NotRequired[dict[int | str, CalibrationCrystalConfig]]
 
 
@@ -546,7 +457,7 @@ class HEDMInstrument(object):
         instrument_name: str | None = None,
         tilt_calibration_mapping: object | None = None,
         max_workers: int | None = max_workers_DFLT,
-        physics_package: object | None = None,
+        physics_package: AbstractPhysicsPackage | None = None,
         active_beam_name: str | None = None,
     ) -> None:
         self._id = instrument_name_DFLT
@@ -554,10 +465,7 @@ class HEDMInstrument(object):
         self._active_beam_name = active_beam_name
         self._beam_dict = {}
 
-        if eta_vector is None:
-            self._eta_vector = eta_vec_DFLT
-        else:
-            self._eta_vector = eta_vector
+        self._eta_vector = eta_vec_DFLT if eta_vector is None else eta_vector
 
         self.max_workers = max_workers
 
@@ -857,7 +765,7 @@ class HEDMInstrument(object):
         return self._active_beam_name
 
     @active_beam_name.setter
-    def active_beam_name(self, name: str):
+    def active_beam_name(self, name: str | None) -> None:
         if name not in self.beam_dict:
             raise ValueError(f'"{name}" is not present in "{self.beam_names}"')
 
@@ -1283,43 +1191,20 @@ class HEDMInstrument(object):
         return panel_data
 
     def simulate_powder_pattern(
-        self, mat_list, params=None, bkgmethod=None, origin=None, noise=None
-    ):
-        """
-        Generate powder diffraction iamges from specified materials.
+        self, mat_list: Sequence['Material'], params: dict[str, Any] | None = None,
+        bkgmethod: dict[str, Any] | None = None, origin: Sequence[float] | np.ndarray | None = None,
+        noise: str | None = None,
+    ) -> dict[str, np.ndarray]:
+        """Generate a powder diffraction image for each detector from the supplied materials.
 
-        Parameters
-        ----------
-        mat_list : array_like (n, )
-            List of Material classes.
-        params : dict, optional
-            Dictionary of LeBail parameters (see Notes). The default is None.
-        bkgmethod : dict, optional
-            Background function specification. The default is None.
-        origin : array_like (3,), optional
-            Vector describing the origin of the diffrction volume.
-            The default is None, wiich is equivalent to [0, 0, 0].
-        noise : str, optional
-            Flag describing type of noise to be applied. The default is None.
+        The Le Bail model uses the supplied parameters and background method, defaulting
+        to the materials' peak parameters and a third-order Chebyshev background.
+        The diffraction volume is centered at the instrument translation unless a
+        three-component origin is supplied. Optional noise modes are poisson, gaussian,
+        salt, pepper, s&p and speckle.
+        """
+        from .hedm_instrument import LeBail, wppfsupport
 
-        Returns
-        -------
-        img_dict : dict
-            Dictionary of diffraciton images over the detectors.
-
-        Notes
-        -----
-        TODO: add more controls for noise function.
-        TODO: modify hooks to LeBail parameters.
-        TODO: add optional volume fraction weights for phases in mat_list
-        """
-        """
-        >> @AUTHOR:     Saransh Singh, Lanwrence Livermore National Lab,
-                        saransh1@llnl.gov
-        >> @DATE:       01/22/2021 SS 1.0 original
-        >> @DETAILS:    adding hook to WPPF class. this changes the input list
-                        significantly
-        """
         if origin is None:
             origin = self.tvec
         origin = np.asarray(origin).squeeze()
@@ -1328,56 +1213,20 @@ class HEDMInstrument(object):
         if bkgmethod is None:
             bkgmethod = {'chebyshev': 3}
 
-        '''
-        if params is none, fill in some sane default values
-        only the first value is used. the rest of the values are
-        the upper, lower bounds and vary flag for refinement which
-        are not used but required for interfacing with WPPF
-
-        zero_error : zero shift error
-        U, V, W : Cagliotti parameters
-        P, X, Y : Lorentzian parameters
-        eta1, eta2, eta3 : Mixing parameters
-        '''
         if params is None:
-            # params = {'zero_error': [0.0, -1., 1., True],
-            #           'U': [2e-1, -1., 1., True],
-            #           'V': [2e-2, -1., 1., True],
-            #           'W': [2e-2, -1., 1., True],
-            #           'X': [2e-1, -1., 1., True],
-            #           'Y': [2e-1, -1., 1., True]
-            #           }
-            params = wppfsupport._generate_default_parameters_LeBail(
-                mat_list,
-                1,
-                bkgmethod,
-            )
-        '''
-        use the material list to obtain the dictionary of initial intensities
-        we need to make sure that the intensities are properly scaled by the
-        lorentz polarization factor. since the calculation is done in the
-        LeBail class, all that means is the initial intensity needs that factor
-        in there
-        '''
-        img_dict = dict.fromkeys(self.detectors)
+            params = wppfsupport._generate_default_parameters_LeBail(mat_list, 1, bkgmethod)
 
         # find min and max tth over all panels
         tth_mi = np.inf
         tth_ma = 0.0
-        ptth_dict = dict.fromkeys(self.detectors)
+        ptth_dict: dict[str, np.ndarray] = {}
         for det_key, panel in self.detectors.items():
             ptth, peta = panel.pixel_angles(origin=origin)
             tth_mi = min(tth_mi, ptth.min())
             tth_ma = max(tth_ma, ptth.max())
             ptth_dict[det_key] = ptth
 
-        '''
-        now make a list of two theta and dummy ones for the experimental
-        spectrum this is never really used so any values should be okay. We
-        could also pas the integrated detector image if we would like to
-        simulate some realistic background. But thats for another day.
-        '''
-        # convert angles to degrees because thats what the WPPF expects
+        # Le Bail expects a two-theta spectrum in degrees.
         tth_mi = np.degrees(tth_mi)
         tth_ma = np.degrees(tth_ma)
 
@@ -1397,22 +1246,14 @@ class HEDMInstrument(object):
             1.0,
         ]
 
-        '''
-        now go through the material list and get the intensity dictionary
-        '''
-        intensity = {}
+        # Le Bail applies the Lorentz–polarization and multiplicity corrections
+        # during refinement, so include both in the starting intensities.
+        intensity: dict[str, dict[str, np.ndarray]] = {}
         for mat in mat_list:
-
             multiplicity = mat.planeData.getMultiplicity()
-
             tth = mat.planeData.getTTh()
-
             LP = (1 + np.cos(tth) ** 2) / np.cos(0.5 * tth) / np.sin(0.5 * tth) ** 2
-
-            intensity[mat.name] = {}
-            intensity[mat.name]['synchrotron'] = (
-                mat.planeData.structFact * LP * multiplicity
-            )
+            intensity[mat.name] = {'synchrotron': mat.planeData.structFact * LP * multiplicity}
 
         kwargs = {
             'expt_spectrum': expt,
@@ -1429,13 +1270,7 @@ class HEDMInstrument(object):
         self.simulated_spectrum = self.WPPFclass.spectrum_sim
         self.background = self.WPPFclass.background
 
-        '''
-        now that we have the simulated intensities, its time to get the
-        two theta for the detector pixels and interpolate what the intensity
-        for each pixel should be
-        '''
-
-        img_dict = dict.fromkeys(self.detectors)
+        img_dict: dict[str, np.ndarray] = {}
         for det_key, panel in self.detectors.items():
             ptth = ptth_dict[det_key]
 
@@ -1483,9 +1318,9 @@ class HEDMInstrument(object):
     def simulate_rotation_series(
         self,
         plane_data: PlaneData,
-        grain_param_list: list[Sequence[float]],
-        eta_ranges: Sequence[tuple] = ((-np.pi, np.pi),),
-        ome_ranges: Sequence[tuple] = ((-np.pi, np.pi),),
+        grain_param_list: Sequence[Sequence[float] | np.ndarray] | np.ndarray,
+        eta_ranges: xrdutil.AngleRanges = ((-np.pi, np.pi),),
+        ome_ranges: xrdutil.AngleRanges = ((-np.pi, np.pi),),
         ome_period: tuple | np.ndarray = (-np.pi, np.pi),
         wavelength: float | None = None,
     ) -> dict[str, tuple]:
@@ -1515,7 +1350,7 @@ class HEDMInstrument(object):
         ome_tol: float = 1.0,
         npdiv: int = 2,
         threshold: float = 10,
-        eta_ranges: Sequence[tuple] | np.ndarray = ((-np.pi, np.pi),),
+        eta_ranges: xrdutil.AngleRanges = ((-np.pi, np.pi),),
         ome_period: tuple | np.ndarray | None = None,
         dirname: str = 'results',
         filename: Optional[str] = None,
@@ -1611,8 +1446,9 @@ class HEDMInstrument(object):
                 item[0][mask] for item in predictions
             )
             nrows, ncols = panel.shape
-            panel_buffer = panel_buffer_as_2d_array(panel)
             adapter = omega_image_series._adapter
+            unmasked = panel.panel_buffer is None
+            panel_buffer = np.broadcast_to(True, panel.shape) if unmasked else panel_buffer_as_2d_array(panel)
             bulk = getattr(adapter, 'get_peaks', None)
             if bulk and (not len(frames) or tuple(omega_image_series.shape) != panel.shape
                          or interp != 'nearest' or check_only or full_record
@@ -1652,7 +1488,21 @@ class HEDMInstrument(object):
             if bulk:
                 if not isinstance(patches, list):
                     patches = list(patches)
-                peaks = bulk(patches, frames, panel_buffer, threshold)
+                valid = panel_buffer
+                if unmasked:
+                    from hexrd.hedm._fit_images import _native_get_peaks
+
+                    # The native sampler accepts an empty mask. Other adapters
+                    # receive the usual writable, full-sized detector mask.
+                    if getattr(bulk, '__func__', None) is _native_get_peaks:
+                        valid = np.empty(0, dtype=bool)
+                    else:
+                        panel_buffer = valid = panel_buffer.copy()
+                peaks = bulk(patches, frames, valid, threshold)
+            elif not check_only and not full_record and interp == 'nearest':
+                prefetch = getattr(adapter, '_prefetch_spot_rows', None)
+                if prefetch is not None:
+                    prefetch(frames)
             measured = np.full((len(frames), 3), np.nan)
             xy = np.full((len(frames), 2), np.nan)
             # Records hold views into these arrays. Project all detected centroids
@@ -1795,8 +1645,6 @@ class HEDMInstrument(object):
         rMat_c: NDArray[np.float64],
         tVec_c: NDArray[np.float64],
     ) -> NDArray[np.float64]:
-        from hexrd.core.extensions import transforms
-
         xy = transforms._measuredXY(np.atleast_2d(meas_angles), panel.rmat, rMat_c,
             self.chi, panel.tvec.ravel(), self.tvec.ravel(), tVec_c.ravel(), self.beam_vector.ravel())
         if panel.distortion is not None:
@@ -1962,7 +1810,7 @@ class PatchDataWriter(_TextDataWriter):
         if (len(fields) == 17 and type(pangs) is type(mangs) is type(pxy) is type(mxy) is np.ndarray
                 and pangs.dtype.kind == mangs.dtype.kind == pxy.dtype.kind == mxy.dtype.kind == 'f'
                 and type(spot_int) in self._REAL_TYPES and type(max_int) in self._REAL_TYPES):
-            return self._write_line(self._REAL_ROW % fields)
+            return self._write_line(transforms._formatSpotRow(fields) or self._REAL_ROW % fields)
         return self._write_line(self._ROW_FORMAT.format(*fields))
 
 
@@ -2260,46 +2108,16 @@ def _extract_ring_line_positions(
     fitting_kwargs,
     tth_distortion,
 ):
+    """Sample one Debye–Scherrer ring on a detector panel.
+
+    iter_args gives angles in radians, detector coordinates in mm, and the
+    two-theta tolerance and reference positions in degrees. Return a patch
+    average per image when collapsing two-theta, or the sampled patches and
+    their angle bins. Collapsing eta yields lineouts with optional fitted peaks.
     """
-    Extracts data for a single Debye-Scherrer ring <private>.
+    if do_fitting:
+        from .hedm_instrument import fit_ring
 
-    Parameters
-    ----------
-    iter_args : tuple
-        (angs [radians],
-         xys [mm],
-         tth_tol [deg],
-         this_tth0 [deg])
-    instr_cfg : TYPE
-        DESCRIPTION.
-    panel : TYPE
-        DESCRIPTION.
-    eta_tol : TYPE
-        DESCRIPTION.
-    npdiv : TYPE
-        DESCRIPTION.
-    collapse_tth : TYPE
-        DESCRIPTION.
-    collapse_eta : TYPE
-        DESCRIPTION.
-    images : TYPE
-        DESCRIPTION.
-    do_interpolation : TYPE
-        DESCRIPTION.
-    do_fitting : TYPE
-        DESCRIPTION.
-    fitting_kwargs : TYPE
-        DESCRIPTION.
-    tth_distortion : TYPE
-        DESCRIPTION.
-
-    Yields
-    ------
-    patch_data : TYPE
-        DESCRIPTION.
-
-    """
-    # points are already checked to fall on detector
     angs, xys, tth_tol, this_tth0 = iter_args
 
     # SS 01/31/25 noticed some nans in xys even after clipping
@@ -2445,3 +2263,6 @@ def switch_xray_source(instr: HEDMInstrument, xray_source: Optional[str]):
         yield
     finally:
         instr.active_beam_name = prev_beam_name
+
+
+__all__ = [name for name in __dir__() if not name.startswith('_')]

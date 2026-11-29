@@ -29,7 +29,7 @@
 
 from concurrent.futures import Executor
 from functools import lru_cache, partial
-from itertools import chain
+from itertools import chain, pairwise
 from typing import Callable, Iterator, Literal, Optional, Union, Any, Sequence, overload
 from hexrd.core.distortion.distortionabc import DistortionABC
 
@@ -41,7 +41,6 @@ from hexrd.core import constants
 from hexrd.core import matrixutil as mutil
 from hexrd.core import rotations as rot
 from hexrd.core import gridutil as gutil
-from hexrd.core.utils.concurrent import distribute_tasks
 
 from hexrd.hed.xrdutil.utils import _project_on_detector_plane
 from hexrd.core.material.crystallography import processWavelength, PlaneData
@@ -259,14 +258,14 @@ def _fetch_hkls_from_planedata(pd: PlaneData):
     return np.hstack(pd.getSymHKLs(withID=True)).T
 
 
-_AngleRanges = Sequence[tuple[float, float]]
+AngleRanges = Sequence[Sequence[float] | np.ndarray] | np.ndarray
 
 
 def _eta_omega_mask(
-    angles: np.ndarray, eta_ranges: _AngleRanges, omega_ranges: _AngleRanges
+    angles: np.ndarray, eta_ranges: AngleRanges, omega_ranges: AngleRanges
 ) -> NDArray[np.bool_]:
     """Select both angular coordinates, including wrapped and clockwise scan wedges."""
-    def allowed(values: np.ndarray, ranges: _AngleRanges) -> NDArray[np.bool_]:
+    def allowed(values: np.ndarray, ranges: AngleRanges) -> NDArray[np.bool_]:
         if len(ranges) == 1:
             return xfcapi.validate_angle_ranges(values, *ranges[0])
         starts, stops = np.asarray(ranges).reshape(-1, 2).T
@@ -283,20 +282,20 @@ def _eta_omega_mask(
 
 @overload
 def _filter_hkls_eta_ome(
-    hkls: np.ndarray, angles: np.ndarray, eta_range: _AngleRanges, ome_range: _AngleRanges,
+    hkls: np.ndarray, angles: np.ndarray, eta_range: AngleRanges, ome_range: AngleRanges,
     return_mask: Literal[False] = False,
 ) -> tuple[np.ndarray, np.ndarray]: ...
 
 
 @overload
 def _filter_hkls_eta_ome(
-    hkls: np.ndarray, angles: np.ndarray, eta_range: _AngleRanges, ome_range: _AngleRanges,
+    hkls: np.ndarray, angles: np.ndarray, eta_range: AngleRanges, ome_range: AngleRanges,
     return_mask: Literal[True],
 ) -> tuple[np.ndarray, np.ndarray, NDArray[np.bool_]]: ...
 
 
 def _filter_hkls_eta_ome(
-    hkls: np.ndarray, angles: np.ndarray, eta_range: _AngleRanges, ome_range: _AngleRanges,
+    hkls: np.ndarray, angles: np.ndarray, eta_range: AngleRanges, ome_range: AngleRanges,
     return_mask: bool = False,
 ) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, NDArray[np.bool_]]:
     """Select angles and HKLs for both Bragg solutions, optionally returning their mask."""
@@ -328,8 +327,8 @@ def rotation_series_angles(
     wavelength: float,
     chi: float,
     beam: np.ndarray,
-    eta_ranges: Sequence[tuple],
-    omega_ranges: Sequence[tuple],
+    eta_ranges: AngleRanges,
+    omega_ranges: AngleRanges,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return allowed Bragg angles and corresponding HKLs for both omega solutions."""
     solutions = xfcapi.oscill_angles_of_hkls(
@@ -588,6 +587,12 @@ def _project_pixel_batch(
     return grids
 
 
+def _pixel_ranges(offsets: np.ndarray) -> list[tuple[int, int]]:
+    """Split consecutive reflections among four workers by sampled pixel count."""
+    cuts = np.searchsorted(offsets, (offsets[-1] // 4) * np.arange(1, 4)).tolist()
+    return [(a, b) for a, b in pairwise([0, *cuts, len(offsets) - 1]) if a < b]
+
+
 class _PixelPatches(list[Patch]):
     """A batch of nearest-neighbor patches with contiguous, in-bounds pixel grids."""
 
@@ -603,7 +608,7 @@ class _PixelPatches(list[Patch]):
         run = partial(_project_pixel_batch, angles, origins, self.buffers, projection)
         if executor is None or offsets[-1] < 65536:
             return iter(run((0, len(angles))))
-        return chain.from_iterable(executor.map(run, distribute_tasks(len(angles), 4)))
+        return chain.from_iterable(executor.map(run, _pixel_ranges(offsets)))
 
 
 def make_reflection_patches(

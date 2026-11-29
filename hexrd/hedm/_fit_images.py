@@ -17,14 +17,14 @@ import numpy as np
 from scipy.sparse import csr_array
 
 from hexrd.core.experiment import ImageSeries as ExperimentImages, RoiImageSeries
-from hexrd.core.utils.concurrent import distribute_tasks, map_buffered
+from hexrd.core.utils.concurrent import map_buffered
 from hexrd.core.imageseries.baseclass import ImageSeries, unwrap_image_series
 from hexrd.core.imageseries.imageseriesabc import RegionType
-from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, read_fch5_frame
-from hexrd.core.imageseries.load._fch5 import compact_frame, frame_reader
+from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _readonly_frame, read_fch5_frame
+from hexrd.core.imageseries.load._fch5 import ColumnReader, _column, foreground_reader
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm._progress import activity, check_cancelled
-from hexrd.hedm.experiment import HedmExperiment, ImageCache, _AdapterImageSeries
+from hexrd.hedm.experiment import HedmExperiment, ImageCache, _AdapterImageSeries, _FCH5_PARALLEL_MIN_PIXELS
 
 
 class SparseImageSeries(ImageSeries):
@@ -80,6 +80,7 @@ class _FitImageSeries(SparseImageSeries):
         if (cache_size_mb is not None and isinstance(self.frame_cache, FrameCacheImageSeriesAdapter)
                 and self.frame_cache._style == 'fch5'):
             self._budget = int(cache_size_mb * 1024**2)
+        self._region_columns: tuple[ColumnReader, ColumnReader] | None = None
         self._frames: OrderedDict[int | tuple, csr_array | np.ndarray] = OrderedDict()
         self._bytes = 0
         self._lock = Lock()
@@ -106,6 +107,7 @@ class _FitImageSeries(SparseImageSeries):
     def _datasets(self) -> dict[str, Any]:
         source = getattr(self, '_source', None)
         if source is None or source[0] != os.getpid():
+            self._region_columns = None
             if source is not None:
                 source[1].__exit__(None, None, None)
             manager = self.frame_cache._fch5_group_cm()
@@ -119,6 +121,7 @@ class _FitImageSeries(SparseImageSeries):
 
     def close(self) -> None:
         with self._lock:
+            self._region_columns = None
             source = self.__dict__.pop('_source', None)
             if source is not None:
                 source[1].__exit__(None, None, None)
@@ -146,6 +149,56 @@ class _FitImageSeries(SparseImageSeries):
             self._frames[key] = frame
             self._bytes += size
 
+    def _row_offsets(self, source_rows: np.ndarray, start: int) -> np.ndarray | None:
+        height = int(self.shape[0])
+        if len(source_rows) and not (0 <= source_rows[0] and source_rows[-1] < height
+                                     and np.all(source_rows[:-1] <= source_rows[1:])):
+            return None
+        dtype = source_rows.dtype
+        if dtype.kind not in 'iu' or height > np.iinfo(dtype).max:
+            dtype = np.dtype('int64')
+        bins = np.arange(height + 1, dtype=dtype.newbyteorder('='))
+        return start + np.searchsorted(source_rows, bins)
+
+    def _prefetch_spot_rows(self, frames: np.ndarray) -> None:
+        """Read row offsets concurrently for the exposures this tolerance pass will sample."""
+        if not self.can_index or type(self.frame_cache) is not FrameCacheImageSeriesAdapter:
+            return
+        with self._lock:
+            missing = [i for i in np.unique(frames) if i not in self._frames and (i, 'rows') not in self._frames]
+            available = (self._budget or 0) - self._bytes - len(missing) * (int(self.shape[0]) + 1) * 8
+            if len(missing) < 2 or available <= 0:
+                return
+            try:
+                group = self._datasets()
+                bounds = group['frame_ids'][()].reshape(-1, 2)[missing]
+                sizes = [int(b) - int(a) for a, b in bounds]
+                if sum(sizes) < _FCH5_PARALLEL_MIN_PIXELS:
+                    return
+                indices = group['indices']
+                workers = min(8, os.cpu_count() or 1, available // max(1, max(sizes) * (indices.dtype.itemsize + 1)))
+                if workers < 2:
+                    return
+                if self._region_columns is None:
+                    read, index_map = _column(indices)
+                    if index_map is not None:
+                        values, value_map = _column(group['data'])
+                        if value_map is not None:
+                            self._region_columns = values, read
+                else:
+                    _, read = self._region_columns
+
+                def offsets(bound: np.ndarray) -> np.ndarray | None:
+                    a, b = map(int, bound)
+                    return self._row_offsets(read(a, b, 0), a)
+
+                with ThreadPoolExecutor(workers) as pool:
+                    for i, result in zip(missing, map_buffered(pool, offsets, bounds, workers * 2)):
+                        if result is not None:
+                            self._remember((i, 'rows'), result)
+            except (IndexError, KeyError, OSError, MemoryError, RuntimeError, TypeError, ValueError):
+                return  # The regular read handles failures at the point of use.
+
     def _frame(self, index: int, rows: np.ndarray | None = None) -> csr_array:
         index = range(len(self))[index]
         source = self.frame_cache
@@ -166,21 +219,18 @@ class _FitImageSeries(SparseImageSeries):
                 key = (index, 'rows')
                 offsets = self._frames.get(key)
                 if offsets is None:
-                    source_rows = group['indices'][start:stop, 0]
-                    if (np.all(source_rows[:-1] <= source_rows[1:])
-                            and np.all((source_rows >= 0) & (source_rows < self.shape[0]))):
-                        height = self.shape[0]
-                        row_type = source_rows.dtype
-                        if row_type.kind not in 'iu' or height > np.iinfo(row_type).max:
-                            row_type = np.dtype('int64')
-                        bins = np.arange(height + 1, dtype=row_type.newbyteorder('='))
-                        offsets = start + np.searchsorted(source_rows, bins)
+                    offsets = self._row_offsets(group['indices'][start:stop, 0], start)
+                    if offsets is not None:
                         self._remember(key, offsets)
                 else:
                     self._frames.move_to_end(key)
                 if isinstance(offsets, np.ndarray):
                     full_frame = False
                     start, stop = offsets[rows.min()], offsets[rows.max() + 1]
+                    if self._region_columns is not None:
+                        values, indices = self._region_columns
+                        return _readonly_frame(values(start, stop, 0), indices(start, stop, 0),
+                                               indices(start, stop, 1), self.shape, self.dtype)
             frame = read_fch5_frame(group['data'], group['indices'], start, stop, self.shape, self.dtype)
             if full_frame:
                 self._remember(index, frame)
@@ -291,7 +341,7 @@ class SpotImageSeries(ImageSeries):
     def _make_pixel_patches(self, *args: Any, **kwargs: Any) -> list:
         from hexrd.hedm.xrdutil.utils import _PixelPatches, make_reflection_patches
 
-        if getattr(self.get_peaks, '__func__', None) is not SpotImageSeries.get_peaks:
+        if getattr(self.get_peaks, '__func__', None) is not _native_get_peaks:
             return list(make_reflection_patches(*args, **kwargs))
         patches = _PixelPatches()
         patches.extend(make_reflection_patches(*args, _batch=patches, **kwargs))
@@ -301,7 +351,7 @@ class SpotImageSeries(ImageSeries):
         self, patches: list, frames: np.ndarray, valid: np.ndarray, threshold: float
     ) -> np.ndarray:
         from hexrd.hedm._fit_kernels import batch_spots
-        from hexrd.hedm.xrdutil.utils import _PixelPatches
+        from hexrd.hedm.xrdutil.utils import _PixelPatches, _pixel_ranges
 
         buffers = patches.buffers if isinstance(patches, _PixelPatches) else None
         if buffers is None:
@@ -319,46 +369,18 @@ class SpotImageSeries(ImageSeries):
             return batch_spots(values, columns, pointers, offsets, frames, rows, cols,
                                shapes, starts, valid, threshold, *bounds)
 
-        return np.vstack(list(self.executor.map(measure, distribute_tasks(len(patches), 4))))
+        ranges = _pixel_ranges(starts)
+        if len(ranges) == 1:
+            return measure(ranges[0])
+        return np.vstack(list(self.executor.map(measure, ranges)))
 
 
+_native_get_peaks = SpotImageSeries.get_peaks
 _Foreground = SpotImageSeries  # Older pickles refer to this class name.
 
 
 class _FitCanceled(Exception):
     """Stop foreground construction and let the fit return its cancellation result."""
-
-
-def _fch5_foreground_reader(
-    view: _FitImageSeries, threshold: float,
-) -> tuple[Callable[[int], CSRFrame | None], int] | None:
-    group = view._datasets()
-    indices, data, frames = (group[k] for k in ('indices', 'data', 'frame_ids'))
-    int_limit = np.iinfo(np.int32).max
-    if (
-        indices.dtype.kind not in 'iu'
-        or not indices.dtype.isnative
-        or data.dtype != np.float64
-        or len(data) != len(indices)
-        or frames.dtype.kind not in 'iu'
-        or frames.shape != (2 * len(view),)
-    ):
-        return None
-    bounds = frames[()].reshape(-1, 2)
-    if (
-        np.any(bounds[:, 1] < bounds[:, 0])
-        or bounds.min() < 0
-        or bounds.max() > len(data)
-        or np.any(bounds[:, 1] - bounds[:, 0] > int_limit)
-    ):
-        return None
-    columns = frame_reader(group)
-
-    def read(index: int) -> CSRFrame | None:
-        return compact_frame(*columns(bounds[index]), *view.shape, threshold)
-
-    middle = len(view) // 2
-    return read, int(bounds[middle, 1] - bounds[middle, 0])
 
 
 def _build_foreground(
@@ -371,7 +393,7 @@ def _build_foreground(
     if not len(view) or max(view.shape) > np.iinfo(np.int32).max:
         return None
     if view.can_index:
-        reader = _fch5_foreground_reader(view, threshold)
+        reader = foreground_reader(view._datasets(), len(view), view.shape, threshold)
         if reader is None:
             return None
         read, pixels = reader
@@ -513,18 +535,20 @@ def foreground_cache(
         for name, omega in series.items():
             activity(f'{name} · {len(omega):,} frames')
             view = getattr(omega, '_adapter', None)
-            if not (enabled and threshold >= 0 and isinstance(view, _FitImageSeries)):
+            if not (threshold >= 0 and isinstance(view, _FitImageSeries)):
                 continue
             eager_integer = (type(view.frame_cache) in (FrameCacheImageSeriesAdapter, ExperimentImages, RoiImageSeries)
                              and view._budget is None and view.dtype.kind in 'iu'
                              and view.dtype.itemsize <= 4)
-            if not (view.can_index or eager_integer):
+            if not (view.can_index or enabled and eager_integer):
                 continue
             try:
                 if canceled and canceled():
                     raise _FitCanceled
                 cached = _claim_index(omega, view.frame_cache, threshold, stack) if view.can_index else None
                 if cached is None:
+                    if not enabled:
+                        continue
                     scratch = Path(stack.enter_context(TemporaryDirectory(prefix='hexrd-fit-')))
                     cached = _build_foreground(view, scratch / 'pixels', threshold, canceled, name)
                 else:
