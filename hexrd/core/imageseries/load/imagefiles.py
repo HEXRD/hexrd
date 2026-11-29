@@ -9,10 +9,10 @@ import yaml
 
 from . import ImageSeriesAdapter
 from .metadata import yamlmeta
-from ..imageseriesiter import ImageSeriesIterator
+from ..imageseriesiter import _BoundedFrameIteration
 
 
-class ImageFilesImageSeriesAdapter(ImageSeriesAdapter):
+class ImageFilesImageSeriesAdapter(_BoundedFrameIteration, ImageSeriesAdapter):
     """collection of image files"""
 
     format = 'image-files'
@@ -61,9 +61,6 @@ class ImageFilesImageSeriesAdapter(ImageSeriesAdapter):
             return np.array(data, dtype=self._dtype)
         else:
             return data
-
-    def __iter__(self):
-        return ImageSeriesIterator(self)
 
     def __str__(self):
         s = """==== imageseries from file list
@@ -198,14 +195,6 @@ number of files: %s
     @property
     def shape(self):
         return self._shape
-
-    @property
-    def dtype(self):
-        return self._dtype
-
-    @dtype.setter
-    def dtype(self, value: np.dtype):
-        self._dtype = value
 
     @property
     def infolist(self):

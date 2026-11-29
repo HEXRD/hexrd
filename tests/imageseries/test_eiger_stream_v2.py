@@ -78,6 +78,17 @@ def test_format_eiger_stream_v2(example_repo_path: Path):
     expected_diff_array = array1.astype(np.float64) - multiplier * array2
     assert np.allclose(diff_array, expected_diff_array)
 
+    # A checkpoint reader can reopen just these fields from a new pickle.
+    state = ims._adapter.__getstate__()
+    assert Path(state['_EigerStreamV2ImageSeriesAdapter__h5name']) == filepath
+    assert state['_EigerStreamV2ImageSeriesAdapter__data_group_path'] == '/data'
+    # Checkpoint pickles also carried a private copy of the original metadata.
+    state['_EigerStreamV2ImageSeriesAdapter__meta'] = {'stale': True}
+    restored = EigerStreamV2ImageSeriesAdapter.__new__(EigerStreamV2ImageSeriesAdapter)
+    restored.__setstate__(state)
+    assert restored.option_values() == ims.option_values()
+    assert restored.metadata.keys() == ims.metadata.keys()
+
 
 def test_csrnpz_from_hdf5(tmp_path: Path):
     temp_file = tmp_path / "test_csrnpz.h5"

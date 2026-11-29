@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import field
+from functools import lru_cache
 from typing import Any, Mapping, NamedTuple
 
 import numpy as np
@@ -98,9 +99,7 @@ class GrainFitProblem:
             )
         if not self._panels:
             raise ValueError('At least one measured reflection is required')
-        object.__setattr__(
-            self, '_measured', np.vstack([p.measured for p in self._panels.values()])
-        )
+        object.__setattr__(self, '_measured', np.vstack([p.measured for p in self._panels.values()]))
 
     def predict(
         self,
@@ -108,6 +107,12 @@ class GrainFitProblem:
         omega_period: np.ndarray | list[float] | None = None,
     ) -> dict[str, np.ndarray]:
         """Predict (x, y, omega) rows in the undistorted detector frame."""
+        return self._calculate(parameters, omega_period, residual=False)
+
+    def _calculate(
+        self, parameters: np.ndarray, omega_period: np.ndarray | list[float] | None,
+        *, residual: bool,
+    ) -> dict[str, np.ndarray]:
         instrument = self.instrument
         rotation = xfcapi.make_rmat_of_expmap(parameters[:3])
         centroid, inverse_stretch = parameters[3:6], parameters[6:]
@@ -117,18 +122,33 @@ class GrainFitProblem:
             self.wavelength, instrument.energy_correction, instrument.tvec, centroid
         )
         calculated = {}
+        start = 0
         for name, data in self._panels.items():
+            end = start + len(data.measured)
+            reference = self._measured[start:end]
+            start = end
             sample = stretch.dot(rotation.dot(data.reciprocal))
             crystal = rotation.T.dot(sample)
+            geometry = (data.chi, data.detector_rotation, rotation, data.detector_translation,
+                        data.stage_translation, centroid, beam)
+            if residual and omega_period is None and reference.dtype == np.float64:
+                rows = native._grainResidual(
+                    crystal, data.hkls.T, self.bmat, wavelength, inverse_stretch,
+                    instrument.eta_vector.ravel(), data.measured, reference, *geometry,
+                )
+                if rows is not None:
+                    calculated[name] = rows
+                    continue
             _, omega = matchOmegas(
                 data.measured, data.hkls, data.chi, rotation, self.bmat, wavelength,
                 vInv=inverse_stretch, beamVec=beam, etaVec=instrument.eta_vector,
                 omePeriod=omega_period,
             )
-            calculated[name] = native._projectGrain(
-                crystal, omega, data.chi, data.detector_rotation, rotation,
-                data.detector_translation, data.stage_translation, centroid, beam,
-            )
+            rows = native._projectGrain(crystal, omega, *geometry)
+            if residual:
+                rows[:, :2] -= reference[:, :2]
+                rows[:, 2] = rotations.angularDifference(rows[:, 2], reference[:, 2])
+            calculated[name] = rows
         return calculated
 
     def residual(
@@ -137,12 +157,8 @@ class GrainFitProblem:
         omega_period: np.ndarray | list[float] | None = None,
     ) -> np.ndarray:
         """Flatten detector-ordered (dx, dy, angular distance) rows for MINPACK."""
-        panels = self.predict(parameters, omega_period)
+        panels = self._calculate(parameters, omega_period, residual=True)
         calculated = next(iter(panels.values())) if len(panels) == 1 else np.vstack(list(panels.values()))
-        calculated[:, :2] -= self._measured[:, :2]
-        calculated[:, 2] = rotations.angularDifference(
-            calculated[:, 2], self._measured[:, 2]
-        )
         return calculated.ravel()
 
     def chisq(
@@ -151,9 +167,11 @@ class GrainFitProblem:
         omega_period: np.ndarray | list[float] | None = None,
         parameter_count: int = 12,
     ) -> float:
-        residual = self.residual(parameters, omega_period)
-        denominator = residual.size - parameter_count - 1.0
-        return float((1.0 / denominator if denominator else 1.0) * sum(residual**2))
+        squares = self.residual(parameters, omega_period) ** 2
+        denominator = squares.size - parameter_count - 1.0
+        # Preserve the historical left-to-right sum, including its rounding.
+        total = np.add.accumulate(squares, out=squares)[-1]
+        return float((1.0 / denominator if denominator else 1.0) * total)
 
     def fit(
         self,
@@ -164,22 +182,27 @@ class GrainFitProblem:
         ftol: float = np.sqrt(np.finfo(float).eps),
     ) -> np.ndarray:
         """Refine in place with historical settings and unmapped omega branches."""
-        vary = np.ones(12, dtype=bool) if vary is None else vary
+        selected = slice(None) if vary is None else vary
         scale = np.ones(12) if scale is None else scale
 
-        def objective(values: np.ndarray) -> np.ndarray:
-            parameters[vary] = values
+        @lru_cache(maxsize=1)
+        def evaluate(key: bytes) -> np.ndarray:
+            # MINPACK repeats identical initial evaluations while checking the objective.
             return self.residual(parameters)
+
+        def objective(values: np.ndarray) -> np.ndarray:
+            parameters[selected] = values
+            return evaluate(parameters.tobytes())
 
         fitted, _ = optimize.leastsq(
             objective,
-            parameters[vary],
-            diag=1.0 / scale[vary].flatten(),
+            parameters[selected],
+            diag=1.0 / scale[selected].ravel(),
             factor=0.1,
             xtol=xtol,
             ftol=ftol,
         )
-        parameters[vary] = fitted
+        parameters[selected] = fitted
         return parameters
 
 

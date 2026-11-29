@@ -6,10 +6,10 @@ import warnings
 import numpy as np
 
 from . import ImageSeriesAdapter, RegionType
-from ..imageseriesiter import ImageSeriesIterator
+from ..imageseriesiter import _BoundedFrameIteration
 
 
-class HDF5ImageSeriesAdapter(ImageSeriesAdapter):
+class HDF5ImageSeriesAdapter(_BoundedFrameIteration, ImageSeriesAdapter):
     """Collection of Images in HDF5 Format
 
     Parameters
@@ -83,9 +83,6 @@ class HDF5ImageSeriesAdapter(ImageSeriesAdapter):
         r = region
         return self.__image_dataset[frame_idx][r[0][0] : r[0][1], r[1][0] : r[1][1]]
 
-    def __iter__(self):
-        return ImageSeriesIterator(self)
-
     def __len__(self):
         if self._ndim == 2:
             return 1
@@ -148,7 +145,7 @@ class HDF5ImageSeriesAdapter(ImageSeriesAdapter):
         return self.__image_dataset.dtype
 
     @dtype.setter
-    def dtype(self, value: np.dtype):
+    def dtype(self, value: np.dtype | None) -> None:
         self._dtype = value
 
     @property

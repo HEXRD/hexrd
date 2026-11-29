@@ -14,7 +14,7 @@ import yaml
 from scipy.sparse import csr_array, sparray
 
 from . import ImageSeriesAdapter, RegionType
-from ..imageseriesiter import ImageSeriesIterator
+from ..imageseriesiter import _BoundedFrameIteration
 from .metadata import yamlmeta
 from hexrd.core.utils.hdf5 import unwrap_h5_to_dict
 from hexrd.core.utils.compatibility import h5py_read_string
@@ -23,7 +23,7 @@ import multiprocessing
 from concurrent.futures import ThreadPoolExecutor
 
 
-class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
+class FrameCacheImageSeriesAdapter(_BoundedFrameIteration, ImageSeriesAdapter):
     """A sequence of sparse frames stored in an NPZ, FCH5 or YAML-described cache."""
 
     format = 'frame-cache'
@@ -144,14 +144,6 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
         return metad
 
     @property
-    def dtype(self) -> np.dtype | None:
-        return self._dtype
-
-    @dtype.setter
-    def dtype(self, value: np.dtype | None) -> None:
-        self._dtype = value
-
-    @property
     def shape(self) -> tuple[int, ...] | np.ndarray:
         return self._shape
 
@@ -174,9 +166,6 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
         if len(key) == 2:
             return frame[key[1]].toarray()
         return self._framelist[key].toarray()
-
-    def __iter__(self) -> ImageSeriesIterator:
-        return ImageSeriesIterator(self)
 
     def __len__(self) -> int:
         return self._nframes

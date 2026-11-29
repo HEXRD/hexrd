@@ -11,6 +11,7 @@ import pytest
 from scipy.sparse import csr_array, csr_matrix
 from hexrd.hedm._fit_images import sample_pixels
 from hexrd.core import imageseries
+from hexrd.core.imageseries.load._fch5 import _column_reader
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
 from hexrd.hedm import _fit_images as backend
 
@@ -265,6 +266,19 @@ def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
         np.testing.assert_array_equal(raw[0, rows, cols], frames[0, rows, cols])
 
 
+def test_spot_kernel_rejects_invalid_buffers() -> None:
+    from hexrd.hedm._fit_kernels import batch_spots
+
+    columns = np.array([0], np.int32)
+    pointers = np.array([[0, 1]], np.int32)
+    maximum = np.iinfo(np.intp).max
+    for offsets, shape in (([maximum, maximum], [1, 1]), ([0, 1], [maximum, 3])):
+        with pytest.raises(ValueError):
+            batch_spots(np.ones(1), columns, pointers, np.array(offsets), np.array([[0]]),
+                        columns, columns, np.array([shape]), np.array([0, 1]),
+                        np.ones((1, 1), bool), 0., 0, 1)
+
+
 def test_empty_foreground_stays_sparse(cache_file) -> None:
     frames = np.ones((2, 40, 60), dtype=float)
     raw = backend.OmegaImageSeries(reader(str(cache_file(frames)), cache_size_mb=1))
@@ -277,6 +291,45 @@ def test_empty_foreground_stays_sparse(cache_file) -> None:
         result = view.get_peaks([((rows, cols),)], np.array([[0, 1]]),
                                 np.ones(view.shape, dtype=bool), 10.)
         np.testing.assert_array_equal(result, np.zeros((1, 6)))
+
+
+@pytest.mark.parametrize('source_kind', ['adapter', 'roi'])
+@pytest.mark.parametrize('dtype', [np.uint16, np.int32])
+def test_eager_integer_foreground(tmp_path: Path, source_kind: str, dtype: type) -> None:
+    from hexrd.core.experiment import ImageSeries, RoiImageSeries
+    from hexrd.hedm._fit_kernels import sample_patch
+
+    path = tmp_path / 'integer.npz'
+    frames = np.zeros((2, 24, 24), dtype=dtype)
+    records = {}
+    for i, frame in enumerate(frames):
+        row, col = np.array([1, 1, 2, 3]), np.array([1, 1, 2, 3])
+        values = np.array([50000, 40000, 35, 1 if dtype == np.uint16 else -20], dtype=dtype)
+        np.add.at(frame, (row, col), values)
+        records.update({f'{i}_row': row, f'{i}_col': col, f'{i}_data': values})
+    np.savez(path, nframes=2, shape=frames.shape[1:], dtype=np.dtype(dtype).name.encode(),
+             omega=[[0., 1.], [1., 2.]], **records)
+    if source_kind == 'roi':
+        source = RoiImageSeries('panel', ImageSeries('parent', str(path)), [1, 1], (20, 20))
+        view = backend._FitImageSeries(source)
+        frames = frames[:, 1:21, 1:21]
+    else:
+        view = reader(str(path), style='npz')
+    raw = backend.OmegaImageSeries(view)
+    with backend.foreground_cache({'panel': raw}, 40., True) as result:
+        compact = result['panel']._adapter
+        assert isinstance(compact, backend.SpotImageSeries)
+        worker = pickle.loads(pickle.dumps(compact))
+        fallback = worker._adapter.frame_cache
+        if source_kind == 'roi':
+            assert fallback._images is None and fallback._parent._images is None
+        else:
+            assert not fallback._framelist_was_loaded
+        rows, cols = np.indices((4, 4))
+        actual = sample_patch(*worker.arrays, np.arange(2), rows, cols)
+        np.testing.assert_array_equal(actual, frames[:, :4, :4].astype(np.float64))
+        np.testing.assert_array_equal(worker[0, rows, cols], frames[0, :4, :4])
+        worker.close()
 
 
 @pytest.mark.parametrize('stale', [False, True])
@@ -314,20 +367,44 @@ def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool) -> Non
 
 
 @pytest.mark.parametrize('codec', ['lz4', 'zstd', 'zlib'])
-def test_direct_chunk_columns(tmp_path, codec) -> None:
+@pytest.mark.parametrize('mode', ['r', 'r+'])
+def test_direct_chunk_columns(tmp_path: Path, codec: str, mode: str) -> None:
     import hdf5plugin
 
     values = np.arange(1000, dtype='>i2').reshape(500, 2)
     with h5py.File(tmp_path / 'chunks.h5', 'w') as file:
         for options in ({}, {'compression': 'gzip'}, hdf5plugin.Blosc(cname=codec)):
-            dataset = file.create_dataset(
-                str(len(file)), data=values, chunks=(123, 1), **options
-            )
+            ds = file.create_dataset(str(len(file)), data=values, chunks=(123, 1), **options)
+        # HDF5 must unpack this signed integer representation into native values.
+        packed = h5py.h5t.STD_I16BE.copy()
+        packed.set_precision(12)
+        packed.set_offset(3)
+        special = h5py.h5d.create(file.id, b'packed', packed, ds.id.get_space(), dcpl=ds.id.get_create_plist())
+        h5py.Dataset(special)[:] = values
+    with h5py.File(tmp_path / 'chunks.h5', mode) as file:
+        for dataset in file.values():
+            read = _column_reader(dataset)
             for first, last in ((0, 500), (3, 124), (122, 123), (500, 500)):
                 for column in (0, 1):
-                    actual = backend._column_reader(dataset)(first, last, column)
+                    actual = read(first, last, column)
                     assert actual.dtype == values.dtype
                     assert actual.tobytes() == values[first:last, column].tobytes()
+
+
+def test_chunk_columns_with_fill_and_skipped_filter(tmp_path: Path) -> None:
+    import hdf5plugin
+
+    path = tmp_path / 'sparse_chunks.h5'
+    with h5py.File(path, 'w') as file:
+        ds = file.create_dataset('values', (24, 2), dtype='>i4', fillvalue=-3,
+                                 chunks=(6, 1), **hdf5plugin.Blosc())
+        ds[:18] = np.arange(36).reshape(18, 2)
+        ds.id.write_direct_chunk((18, 0), np.arange(6, dtype='>i4').tobytes(), filter_mask=1)
+    with h5py.File(path) as file:
+        ds = file['values']
+        read = _column_reader(ds)
+        for column in range(2):
+            assert read(13, 24, column).tobytes() == ds[13:24, column].tobytes()
 
 
 def test_patch_frame_lookup_respects_wedges_and_overrides(monkeypatch) -> None:

@@ -82,20 +82,20 @@ class _AdapterImageSeries(ImageSeries):
         adapter = unwrap_image_series(self._series)
         if isinstance(adapter, FrameCacheImageSeriesAdapter) and adapter._style == 'fch5':
             from concurrent.futures import ThreadPoolExecutor
-            from hexrd.core.imageseries.load._fch5 import _column_reader, compact_frame
+            from hexrd.core.imageseries.load._fch5 import compact_frame, frame_reader
             import psutil
+            from hexrd.core.utils.concurrent import map_buffered
 
             with adapter._fch5_group_cm() as group:
                 frames = group['frame_ids'][()].reshape(-1, 2)
                 shape, dtype = tuple(adapter.shape), adapter.dtype
-                read_data, read_indices = _column_reader(group['data']), _column_reader(group['indices'])
+                columns = frame_reader(group)
 
                 def read(bounds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-                    start, stop = map(int, bounds)
-                    row, col = read_indices(start, stop, 0), read_indices(start, stop, 1)
-                    weights = read_data(start, stop, 0).astype(dtype, copy=False)
+                    weights, row, col = columns(bounds)
+                    weights = weights.astype(dtype, copy=False)
                     if (threshold is not None and np.isfinite(threshold) and dtype == np.float64 and row.dtype.kind in 'iu'
-                            and row.dtype.isnative and max(*shape, stop - start) < 2**31):
+                            and row.dtype.isnative and max(*shape, len(weights)) < 2**31):
                         # compact_frame uses a strict cut. Map histograms include equality.
                         compact = compact_frame(weights, row, col, *shape, np.nextafter(threshold, -np.inf))
                         if compact is not None:
@@ -111,11 +111,9 @@ class _AdapterImageSeries(ImageSeries):
                                          psutil.virtual_memory().available // (64 * largest)))
                     activity(f'Reading {self.panel} with {workers} FCH5 decoder threads')
                     with ThreadPoolExecutor(workers) as pool:
-                        for first in range(0, len(frames), workers * 2):
-                            batch = frames[first:first + workers * 2]
-                            for i, (ids, vals) in enumerate(pool.map(read, batch), first):
-                                check_cancelled()
-                                yield ids, vals.astype(np.float64, copy=False), np.array([0, len(ids)]), row_of_frame[i:i+1]
+                        for i, (ids, vals) in enumerate(map_buffered(pool, read, frames, 2 * workers)):
+                            check_cancelled()
+                            yield ids, vals.astype(np.float64, copy=False), np.array([0, len(ids)]), row_of_frame[i:i+1]
                 else:
                     def serial() -> Iterator[tuple[np.ndarray, np.ndarray]]:
                         for bounds in frames:

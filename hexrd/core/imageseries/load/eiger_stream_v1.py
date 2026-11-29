@@ -1,20 +1,20 @@
 """HDF5 recordings of EIGER detector frames."""
 
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Never, overload
 import warnings
 
 import h5py
 import numpy as np
-from scipy.sparse import csr_array, issparse, sparray, spmatrix
+from scipy.sparse import csr_array, csr_matrix, sparray, spmatrix
 
 from hexrd.core.utils.hdf5 import unwrap_h5_to_dict
-from ..imageseriesiter import ImageSeriesIterator
+from ..imageseriesiter import _BoundedFrameIteration
 from . import ImageSeriesAdapter
 from .eiger import dense, unpack_frame
 
 
-class EigerStreamV1ImageSeriesAdapter(ImageSeriesAdapter):
+class EigerStreamV1ImageSeriesAdapter(_BoundedFrameIteration, ImageSeriesAdapter):
     format = 'eiger-stream-v1'
     _first_entry = '0'
 
@@ -36,11 +36,12 @@ class EigerStreamV1ImageSeriesAdapter(ImageSeriesAdapter):
 
     def __getstate__(self) -> dict:
         state = self.__dict__.copy()
-        del state['_h5file']
+        del state['_h5file'], state['_metadata']
         return state
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
+        self.__dict__.pop('_EigerStreamV1ImageSeriesAdapter__meta', None)
         self._h5file = h5py.File(self._h5name, 'r')
         self._load_metadata()
 
@@ -64,33 +65,44 @@ class EigerStreamV1ImageSeriesAdapter(ImageSeriesAdapter):
     def _frame(self, index: int) -> np.ndarray | sparray | spmatrix:
         return self._read(str(index))
 
-    def __getitem__(self, key: int | tuple) -> np.ndarray:
+    @overload
+    def __getitem__(self, key: int | tuple) -> np.ndarray: ...
+
+    @overload
+    def __getitem__(self, key: slice) -> Never: ...
+
+    def __getitem__(self, key: int | tuple | slice) -> np.ndarray:
         if isinstance(key, int):
             return dense(self._frame(key))
+        if isinstance(key, slice):
+            raise TypeError('frame selection requires an integer index')
         return dense(self._frame(key[0]))[key[1:]]
 
     def sparse_frame(self, index: int) -> csr_array:
         """Keep canonical detector counts sparse through fitting."""
+        if type(self).__getitem__ is not EigerStreamV1ImageSeriesAdapter.__getitem__:
+            return csr_array(self[index])
         frame = self._frame(index)
-        if issparse(frame) and frame.format == 'csr' and frame.dtype.kind in 'biu' and frame.has_canonical_format:
+        if (isinstance(frame, (csr_array, csr_matrix)) and frame.dtype.kind in 'biu'
+                and frame.has_canonical_format):
             result = csr_array(frame)
             result.eliminate_zeros()
             return result
         return csr_array(dense(frame))
-
-    def __iter__(self) -> Iterator[np.ndarray]:
-        return ImageSeriesIterator(self)
 
     def __len__(self) -> int:
         return len(self._data_group)
 
     @property
     def dtype(self) -> np.dtype:
-        return np.dtype(self._data_group[self._first_entry]['dtype'][()])
+        return self._frame_dtype()
 
     @dtype.setter
-    def dtype(self, value: np.dtype) -> None:
+    def dtype(self, value: np.dtype | None) -> None:
         self._dtype = value
+
+    def _frame_dtype(self) -> np.dtype:
+        return np.dtype(self._data_group[self._first_entry]['dtype'][()])
 
     @property
     def shape(self) -> tuple[int, ...]:

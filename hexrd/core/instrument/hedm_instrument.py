@@ -1612,10 +1612,19 @@ class HEDMInstrument(object):
             )
             nrows, ncols = panel.shape
             panel_buffer = panel_buffer_as_2d_array(panel)
+            adapter = omega_image_series._adapter
+            bulk = getattr(adapter, 'get_peaks', None)
+            if bulk and (not len(frames) or tuple(omega_image_series.shape) != panel.shape
+                         or interp != 'nearest' or check_only or full_record
+                         or np.any(frames >= len(omega_image_series))):
+                bulk = None
+            make_patches = xrdutil.make_reflection_patches
+            if bulk:
+                make_patches = getattr(adapter, '_make_pixel_patches', make_patches)
             patches: Iterable[Any] = (
                 det_xy.reshape(-1, 4, 2)[mask]
                 if check_only
-                else xrdutil.make_reflection_patches(
+                else make_patches(
                     panel.config_dict(
                         self.chi,
                         self.tvec,
@@ -1638,12 +1647,11 @@ class HEDMInstrument(object):
                 )
             )
 
-            bulk = getattr(omega_image_series._adapter, 'get_peaks', None)
             peaks = None
-            if (bulk and len(frames) and tuple(omega_image_series.shape) == (nrows, ncols)
-                    and interp == 'nearest' and not (check_only or full_record)
-                    and np.all(frames < len(omega_image_series))):
-                patches = list(patches)
+            integer_dtype = getattr(omega_image_series._adapter, 'integer_dtype', None)
+            if bulk:
+                if not isinstance(patches, list):
+                    patches = list(patches)
                 peaks = bulk(patches, frames, panel_buffer, threshold)
             measured = np.full((len(frames), 3), np.nan)
             xy = np.full((len(frames), 2), np.nan)
@@ -1681,7 +1689,11 @@ class HEDMInstrument(object):
                 if fast is not None and fast[0] != 2:
                     contains_signal = np.bool_(fast[0])
                     if contains_signal:
-                        peak = fast[1:4], fast[4], fast[5]
+                        mass, maximum = fast[4], fast[5]
+                        if integer_dtype is not None:
+                            mass = (np.uint64 if integer_dtype.kind == 'u' else np.int64)(mass)
+                            maximum = integer_dtype.type(maximum)
+                        peak = fast[1:4], mass, maximum
                 else:
                     ijs = np.clip(ijs[0], 0, nrows - 1), np.clip(ijs[1], 0, ncols - 1)
                     valid = panel_buffer[ijs]
@@ -1987,9 +1999,13 @@ class GrainDataWriter(_TextDataWriter):
                   grain_params: np.ndarray) -> list[Any]:
         """Append tensor components of logarithmic strain to the fitted parameters."""
         assert len(grain_params) == 12, 'grain_params must have length 12'
-        strain = logm(np.linalg.inv(mutil.vecMVToSymm(grain_params[6:])))
-        return [int(grain_id), completeness, chisq, *grain_params.tolist(),
-                *mutil.symmToVecMV(strain, scale=False).tolist()]
+        parameters = grain_params.tolist()
+        if grain_params.dtype == np.float64 and parameters[6:] == [1, 1, 1, 0, 0, 0]:
+            log_strain = [0.0] * 6
+        else:
+            strain = logm(np.linalg.inv(mutil.vecMVToSymm(grain_params[6:])))
+            log_strain = mutil.symmToVecMV(strain, scale=False).tolist()
+        return [int(grain_id), completeness, chisq, *parameters, *log_strain]
 
     def dump_grain(self, grain_id: int, completeness: float, chisq: float,
                    grain_params: np.ndarray) -> Sequence[Any] | str:

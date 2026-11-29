@@ -49,13 +49,13 @@ def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
 def _initial_grains(
     experiment: HedmExperiment, clean: bool, orientations: np.ndarray | None
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    from hexrd.hedm.grain_data import grains_from_orientations, load_grain_seeds
+    from hexrd.hedm.grain_data import load_grain_seeds
 
-    table, orientations = load_grain_seeds(experiment, clean, orientations)
+    table, orientations = load_grain_seeds(
+        experiment, clean, orientations, output=Path(experiment.analysis_dir) / 'grains.out'
+    )
     if table is not None:
         return table, orientations
-    if orientations is not None:
-        return grains_from_orientations(orientations, Path(experiment.analysis_dir) / 'grains.out'), orientations
 
     from hexrd.hedm.find_orientations import _write_index_results, find_orientations
 

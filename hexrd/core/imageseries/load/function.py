@@ -2,13 +2,11 @@
 and returns a 2D numpy array.
 """
 
-import numpy as np
-
 from . import ImageSeriesAdapter
-from ..imageseriesiter import ImageSeriesIterator
+from ..imageseriesiter import _BoundedFrameIteration
 
 
-class FunctionImageSeriesAdapter(ImageSeriesAdapter):
+class FunctionImageSeriesAdapter(_BoundedFrameIteration, ImageSeriesAdapter):
     """A highly customizable "generator-like" imageseries adapter
 
     This adapter allows a function to be provided which should
@@ -55,23 +53,12 @@ class FunctionImageSeriesAdapter(ImageSeriesAdapter):
     def shape(self):
         return self._nxny
 
-    @property
-    def dtype(self):
-        return self._dtype
-
-    @dtype.setter
-    def dtype(self, value: np.dtype):
-        self._dtype = value
-
     def __getitem__(self, key):
         if not isinstance(key, int):
             msg = f'Only int keys are supported, but "{key}" was provided'
             raise Exception(msg)
 
         return self._func(key)
-
-    def __iter__(self):
-        return ImageSeriesIterator(self)
 
     def __len__(self):
         return self._nframes

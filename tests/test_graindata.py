@@ -7,6 +7,7 @@ import numpy as np
 
 from hexrd.hedm.cli.fit_grains import GrainData
 from hexrd.hedm.grain_data import grains_from_orientations
+from hexrd.core.transforms import xfcapi
 
 
 @pytest.fixture
@@ -57,6 +58,14 @@ class TestLoadSave:
         np.testing.assert_array_equal(
             data.inv_Vs, np.tile([1, 1, 1, 0, 0, 0], (count, 1))
         )
+
+    def test_orientation_seed_preserves_nonfinite_bits(self) -> None:
+        a, b = np.array([0x7ff8000000000001, 0xfff8000000000033], dtype=np.uint64).view(np.float64)
+        quaternions = np.tile([[a, b, a, b], [-np.inf, np.inf, 0.1, -np.inf]], (5, 1))
+        with np.errstate(invalid='ignore'):
+            expected = [2 * np.arccos(q[0]) * xfcapi.unit_vector(q[1:]) for q in quaternions]
+            actual = grains_from_orientations(quaternions.T)[:, 3:6]
+        np.testing.assert_array_equal(actual.view(np.uint64), np.asarray(expected).view(np.uint64))
 
     def test_load_save(self, tmp_path, graindata_0):
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import argparse
 import cProfile
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Generator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from copy import copy
@@ -150,7 +150,7 @@ def _refine_window(
 ) -> GrainData:
     partial_path = path.with_suffix('.partial.out')
 
-    def fits() -> Iterator[GrainFit]:
+    def fits() -> Generator[GrainFit, None, None]:
         with closing(fit_rows(table, context, workers, rolling=True)) as results:
             for i, result in enumerate(results):
                 check_cancelled()
@@ -177,9 +177,7 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
         panel, detector = next(iter(experiment.instrument.detectors.items()))
         material = load_fit_material(experiment)
         ids = None if args.grains is None else list(map(int, args.grains.split(',')))
-        initial, orientations = load_grain_seeds(experiment, args.clean)
-        if initial is None and orientations is not None:
-            initial = grains_from_orientations(orientations)
+        initial, _ = load_grain_seeds(experiment, args.clean)
         # Zero-valued detector pixels are implicit in the sparse image, including
         # when the configured fitter uses a negative detection threshold.
         threshold = max(0.0, experiment.fit_grains.require_threshold())

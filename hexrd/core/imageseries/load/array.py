@@ -1,12 +1,12 @@
 """Adapter class for numpy array (3D)"""
 
 from . import ImageSeriesAdapter
-from ..imageseriesiter import ImageSeriesIterator
+from ..imageseriesiter import _BoundedFrameIteration
 
 import numpy as np
 
 
-class ArrayImageSeriesAdapter(ImageSeriesAdapter):
+class ArrayImageSeriesAdapter(_BoundedFrameIteration, ImageSeriesAdapter):
     """Collection of Images in numpy array
 
     Parameters
@@ -51,14 +51,11 @@ class ArrayImageSeriesAdapter(ImageSeriesAdapter):
         return self._data.dtype
 
     @dtype.setter
-    def dtype(self, value: np.dtype):
+    def dtype(self, value: np.dtype | None) -> None:
         self._dtype = value
 
     def __getitem__(self, key):
         return self._data[key].copy()
-
-    def __iter__(self):
-        return ImageSeriesIterator(self)
 
     def __len__(self):
         return self._nframes

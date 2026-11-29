@@ -132,8 +132,9 @@ def write_results(
 
 def load_grain_seeds(
     experiment: HedmExperiment, clean: bool, orientations: np.ndarray | None = None,
+    *, output: Path | None = None,
 ) -> tuple[np.ndarray | None, np.ndarray | None]:
-    """Load a configured estimate or, in its absence, accepted orientations."""
+    """Use the configured estimate or build seed rows from accepted orientations."""
     from hexrd.hedm._progress import activity
 
     estimate = experiment.fit_grains.estimate
@@ -144,7 +145,8 @@ def load_grain_seeds(
     if orientations is None and accepted.is_file():
         activity(f'Reading orientations from {accepted}')
         orientations = np.loadtxt(accepted, ndmin=2).T
-    return None, orientations
+    table = grains_from_orientations(orientations, output) if orientations is not None else None
+    return table, orientations
 
 
 def grains_from_orientations(quaternions: np.ndarray, path: str | Path | None = None) -> np.ndarray:
@@ -157,7 +159,14 @@ def grains_from_orientations(quaternions: np.ndarray, path: str | Path | None = 
     table[:, 1] = 1.0
     table[:, 9:12] = 1.0
     if len(table):
-        table[:, 3:6] = 2 * np.arccos(quaternions[0, :, None]) * xfcapi.unit_vector(quaternions[1:].T)
+        expmap = 2 * np.arccos(quaternions[0, :, None]) * xfcapi.unit_vector(quaternions[1:].T)
+        finite = np.isfinite(expmap)
+        if not finite.all():
+            # Scalar and SIMD multiplication can propagate different NaN payloads.
+            for i in np.flatnonzero(~finite.all(axis=1)):
+                q = quaternions[:, i]
+                expmap[i] = 2 * np.arccos(q[0]) * xfcapi.unit_vector(q[1:])
+        table[:, 3:6] = expmap
     if path is not None:
         with closing(GrainDataWriter(path)) as writer:
             for row in table:

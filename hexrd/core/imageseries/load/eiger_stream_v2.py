@@ -25,9 +25,18 @@ class EigerStreamV2ImageSeriesAdapter(EigerStreamV1ImageSeriesAdapter):
         self.threshold_setting = threshold_setting
         self.multiplier = multiplier
 
+    def __getstate__(self) -> dict:
+        # Preserve the archive fields understood by earlier Stream2 readers.
+        state = super().__getstate__()
+        state['_EigerStreamV2ImageSeriesAdapter__h5name'] = state.pop('_h5name')
+        state['_EigerStreamV2ImageSeriesAdapter__data_group_path'] = '/data'
+        return state
+
     def __setstate__(self, state: dict) -> None:
-        if '_h5name' not in state:  # Older Stream2 pickles used private field names.
-            state['_h5name'] = state['_EigerStreamV2ImageSeriesAdapter__h5name']
+        if '_h5name' not in state:
+            state['_h5name'] = state.pop('_EigerStreamV2ImageSeriesAdapter__h5name')
+        state.pop('_EigerStreamV2ImageSeriesAdapter__data_group_path', None)
+        state.pop('_EigerStreamV2ImageSeriesAdapter__meta', None)
         super().__setstate__(state)
 
     @property
@@ -52,9 +61,8 @@ class EigerStreamV2ImageSeriesAdapter(EigerStreamV1ImageSeriesAdapter):
     def multiplier(self, value: float) -> None:
         self._multiplier = float(value)
 
-    @EigerStreamV1ImageSeriesAdapter.dtype.getter
-    def dtype(self) -> np.dtype:
-        return np.dtype('float64') if self.threshold_setting == 'man_diff' else super().dtype
+    def _frame_dtype(self) -> np.dtype:
+        return np.dtype('float64') if self.threshold_setting == 'man_diff' else super()._frame_dtype()
 
     def _frame(self, index: int) -> np.ndarray | sparray | spmatrix:
         if self.threshold_setting == 'man_diff':

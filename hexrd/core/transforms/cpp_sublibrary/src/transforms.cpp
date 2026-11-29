@@ -703,7 +703,7 @@ struct OscillationGeometry {
 };
 
 template <bool omegaOnly = false>
-static py::tuple oscillAnglesOfHKLs(CArray<double> hkls, double chi,
+static std::pair<CArray<double>, CArray<double>> oscillAnglesOfHKLs(CArray<double> hkls, double chi,
     CArray<double> rmat, CArray<double> bmat, double wavelength,
     CArray<double> vinv, CArray<double> beam, CArray<double> eta) {
   checkShape(rmat, {3, 3}); checkShape(vinv, {6});
@@ -714,7 +714,17 @@ static py::tuple oscillAnglesOfHKLs(CArray<double> hkls, double chi,
   { py::gil_scoped_release release;
     geometry.predict(hkls.shape(0), reciprocal.data(), rmat.data(),
                      out0.mutable_data(), out1.mutable_data(), nullptr, nullptr, nullptr, omegaOnly); }
-  return py::make_tuple(out0, out1);
+  return {out0, out1};
+}
+
+static double angularDistance(double a, double b) {
+  double difference = std::abs(a-b);
+  return std::min(difference, 2.*pi-difference);
+}
+
+static bool secondOmega(double observed, double first, double second) {
+  double a = angularDistance(observed, first), b = angularDistance(observed, second);
+  return b < a || (std::isnan(a) && !std::isnan(b));
 }
 
 // Complete a grain prediction after the BLAS reciprocal-vector transforms.
@@ -748,20 +758,39 @@ static CArray<double> projectGrain(StridedArray<double> crystal, CArray<double> 
   return xyo;
 }
 
+// MINPACK's unmapped objective. Infeasible angles take the Python path, which
+// reports the original HKL indices and preserves the diagnostic for each family.
+static py::object grainResidual(StridedArray<double> crystal, CArray<double> hkls,
+    CArray<double> bmat, double wavelength, CArray<double> vinv, CArray<double> eta,
+    StridedArray<double> measured, StridedArray<double> reference, double chi,
+    CArray<double> rd, CArray<double> rc, CArray<double> td, CArray<double> ts,
+    CArray<double> tc, CArray<double> beam) {
+  auto solutions = oscillAnglesOfHKLs<true>(hkls, chi, rc, bmat, wavelength, vinv, beam, eta);
+  Index n = hkls.shape(0);
+  checkShape(measured, {n, 3}); checkShape(reference, {n, 3});
+  CArray<double> omega(n);
+  for (Index i = 0; i < n; ++i) {
+    const double *first = solutions.first.data()+3*i, *second = solutions.second.data()+3*i;
+    if (std::isnan(first[0]) || std::isnan(first[1]) || std::isnan(first[2])) return py::none();
+    omega.mutable_data()[i] = secondOmega(*measured.data(i,2), first[2], second[2]) ? second[2] : first[2];
+  }
+  auto result = projectGrain(crystal, omega, chi, rd, rc, td, ts, tc, beam);
+  for (Index i = 0; i < n; ++i) {
+    double *row = result.mutable_data()+3*i;
+    row[0] -= *reference.data(i,0); row[1] -= *reference.data(i,1);
+    row[2] = angularDistance(*reference.data(i,2), row[2]);
+  }
+  return result;
+}
+
 static py::tuple closestOmegas(StridedArray<double> observed, StridedArray<double> first,
                                StridedArray<double> second) {
   Index n = observed.size();
   checkShape(observed, {n}); checkShape(first, {n}); checkShape(second, {n});
   CArray<double> omega(n);
   CArray<bool> mask({Index(2), n});
-  auto distance = [](double a, double b) {
-    double d = std::abs(a-b);
-    return std::min(d, 2.*pi-d);
-  };
   for (Index i = 0; i < n; ++i) {
-    double a = distance(*observed.data(i), *first.data(i));
-    double b = distance(*observed.data(i), *second.data(i));
-    bool later = b < a || (std::isnan(a) && !std::isnan(b));
+    bool later = secondOmega(*observed.data(i), *first.data(i), *second.data(i));
     mask.mutable_data()[i] = !later; mask.mutable_data()[n+i] = later;
     omega.mutable_data()[i] = later ? *second.data(i) : *first.data(i);
   }
@@ -1589,7 +1618,10 @@ static double quatDistance(const double *a, const double *b, const double *sym, 
   return maximum <= 1. ? 2.*std::acos(maximum) : (maximum-1. < 1e-12 ? 0. : NAN);
 }
 
+void bindSpots(py::module_&);
+
 PYBIND11_MODULE(transforms, m) {
+  bindSpots(m);
   m.attr("_angle_batch_size") = xsimd::simd_traits<double>::size;
   if (_import_array() < 0) throw py::error_already_set();
   m.def("_reduceFiber", &reduceFiber);
@@ -1598,6 +1630,7 @@ PYBIND11_MODULE(transforms, m) {
   m.def("_grainOmegaSolutions", &oscillAnglesOfHKLs<true>);
   m.def("_measuredXY", &measuredXY);
   m.def("_projectGrain", &projectGrain);
+  m.def("_grainResidual", &grainResidual);
   m.def("_closestOmegas", &closestOmegas);
   m.def("projectGvecs", &projectGvecs<true>, py::arg("vectors"), py::arg("rmat_d"),
         py::arg("rmat_s"), py::arg("rmat_c"), py::arg("tvec_d"), py::arg("tvec_s"),

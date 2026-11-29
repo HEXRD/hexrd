@@ -2,7 +2,7 @@ from io import BytesIO
 
 import numpy as np
 from dectris.compression import decompress
-from scipy.sparse import issparse, load_npz, sparray, spmatrix
+from scipy.sparse import load_npz, sparray, spmatrix
 
 
 def unpack_frame(entry: dict) -> np.ndarray | sparray | spmatrix:
@@ -10,7 +10,8 @@ def unpack_frame(entry: dict) -> np.ndarray | sparray | spmatrix:
     codec, data = entry['compression_type'], entry['data']
     if codec == 'csrnpz':
         # The embedded NPZ follows an eight-byte uncompressed-length prefix.
-        payload = BytesIO(memoryview(data).tobytes())
+        view = memoryview(data)
+        payload = BytesIO(view if view.c_contiguous else view.tobytes())
         payload.seek(8)
         return load_npz(payload)
     if codec in ('lz4', 'bslz4'):
@@ -21,7 +22,7 @@ def unpack_frame(entry: dict) -> np.ndarray | sparray | spmatrix:
 
 
 def dense(frame: np.ndarray | sparray | spmatrix) -> np.ndarray:
-    return frame.toarray() if issparse(frame) else frame
+    return frame if isinstance(frame, np.ndarray) else frame.toarray()
 
 
 def decompress_frame(d: dict) -> np.ndarray:

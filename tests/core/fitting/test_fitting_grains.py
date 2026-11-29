@@ -37,6 +37,7 @@ def env() -> dict:
 
 @pytest.fixture
 def problem(env: dict, monkeypatch: pytest.MonkeyPatch) -> GrainFitProblem:
+    monkeypatch.setattr(grains.native, '_grainResidual', lambda *args: None)
     monkeypatch.setattr(
         grains, 'matchOmegas', lambda *a, **k: (None, np.array([0.1, -0.03]))
     )
@@ -274,3 +275,25 @@ def test_native_grain_projection_matches_normalized_vectors() -> None:
             rotation, td, ts, tc, beam_vec=beam)
         actual = grains.native._projectGrain(crystal, omega, .1, rd, rotation, td, ts, tc, beam)
     np.testing.assert_array_equal(actual, np.column_stack((xy, omega)))
+
+
+@pytest.mark.parametrize('dtype', [np.float64, np.longdouble])
+def test_unmapped_residual_matches_panel_predictions(env: dict, dtype: type) -> None:
+    instrument = env['instrument']
+    instrument.beam_vector = np.array([0.12, -0.04, -0.99])
+    instrument.chi = 0.3
+    instrument.energy_correction = {'axis': 'y', 'slope': 1., 'intercept': 0.}
+    instrument.tvec = np.array([[0.2], [0.3], [0.4]])
+    instrument.detectors = {k: MagicMock(distortion=None, rmat=np.eye(3), tvec=np.array([x, 2., -800.]))
+                            for x, k in enumerate(('panel', 'second'))}
+    hkls = np.array([[2, 1, -1, 2], [-1, 0, 1, 0], [2, -1, 0, 1]])
+    measured = np.arange(12.).reshape(4, 3) / 7
+    data = {'panel': ReflectionData(hkls, measured), 'second': ReflectionData(hkls, measured.astype(dtype))}
+    basis = np.array([[0.3, -0.1, 0.14], [0., 0.25, 0.05], [0., 0., 0.4]])
+    problem = GrainFitProblem(instrument, data, basis, 0.35)
+    parameters = np.array([1., 0.3, -0.1, 0.2, -0.1, 0.5, 1., 1.01, 0.97, 0.05, -0.02, 0.01])
+    expected = np.vstack(list(problem.predict(parameters).values()))
+    reference = np.vstack([d.xyo for d in data.values()])
+    expected[:, :2] -= reference[:, :2]
+    expected[:, 2] = rotations.angularDifference(expected[:, 2], reference[:, 2])
+    np.testing.assert_array_equal(problem.residual(parameters), expected.ravel())

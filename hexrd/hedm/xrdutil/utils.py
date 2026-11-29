@@ -28,7 +28,8 @@
 
 
 from concurrent.futures import Executor
-from functools import lru_cache
+from functools import lru_cache, partial
+from itertools import chain
 from typing import Callable, Iterator, Literal, Optional, Union, Any, Sequence, overload
 from hexrd.core.distortion.distortionabc import DistortionABC
 
@@ -40,6 +41,7 @@ from hexrd.core import constants
 from hexrd.core import matrixutil as mutil
 from hexrd.core import rotations as rot
 from hexrd.core import gridutil as gutil
+from hexrd.core.utils.concurrent import distribute_tasks
 
 from hexrd.hed.xrdutil.utils import _project_on_detector_plane
 from hexrd.core.material.crystallography import processWavelength, PlaneData
@@ -306,28 +308,16 @@ def _filter_hkls_eta_ome(
 def _dvec_to_angs(
     dvecs: np.ndarray, bvec: np.ndarray, evec: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
-    """
-    convert diffraction vectors to (tth, eta)
-    angles in the 'eta' frame
-    dvecs is assumed to have (nx3) shape
-    """
-    num = dvecs.shape[0]
-    exb = np.cross(evec, bvec)
-    exb = exb / np.linalg.norm(exb)
-    bxexb = np.cross(bvec, exb)
-    bxexb = bxexb / np.linalg.norm(bxexb)
-
-    dp = np.dot(bvec, dvecs.T)
-    dp[np.abs(dp) > 1.0] = np.sign(dp[np.abs(dp) > 1.0])
-    tth = np.arccos(dp)
-
-    dvecs_p = dvecs - np.tile(dp, [3, 1]).T * np.tile(bvec, [num, 1])
-
-    dpx = np.dot(bxexb, dvecs_p.T)
-    dpy = np.dot(exb, dvecs_p.T)
-    eta = np.arctan2(dpy, dpx)
-
-    return tth, eta
+    """Convert lab-frame diffraction vectors (N, 3) to two-theta and eta."""
+    y_axis = np.cross(evec, bvec)
+    y_axis = y_axis / np.linalg.norm(y_axis)
+    x_axis = np.cross(bvec, y_axis)
+    x_axis = x_axis / np.linalg.norm(x_axis)
+    cosine = np.dot(bvec, dvecs.T)
+    outside = np.abs(cosine) > 1.0
+    cosine[outside] = np.sign(cosine[outside])
+    planar = dvecs - cosine[:, None] * bvec
+    return np.arccos(cosine), np.arctan2(np.dot(y_axis, planar.T), np.dot(x_axis, planar.T))
 
 
 def rotation_series_angles(
@@ -443,21 +433,17 @@ def _expand_pixels(
 
 @numba.njit(nogil=True, cache=True)
 def _compute_max(tth: np.ndarray, eta: np.ndarray, result: np.ndarray) -> np.ndarray:
-    period = 2.0 * np.pi
-    hperiod = np.pi
-    for el in range(0, len(tth), 4):
-        max_tth = np.abs(tth[el + 0] - tth[el + 3])
-        eta_diff = eta[el + 0] - eta[el + 3]
-        max_eta = np.abs(np.remainder(eta_diff + hperiod, period) - hperiod)
-        for i in range(3):
-            curr_tth = np.abs(tth[el + i] - tth[el + i + 1])
-            eta_diff = eta[el + i] - eta[el + i + 1]
-            curr_eta = np.abs(np.remainder(eta_diff + hperiod, period) - hperiod)
-            max_tth = np.maximum(curr_tth, max_tth)
-            max_eta = np.maximum(curr_eta, max_eta)
-        result[el // 4, 0] = max_tth
-        result[el // 4, 1] = max_eta
-
+    period = 2 * np.pi
+    for start in range(0, len(tth), 4):
+        max_tth, max_eta = 0.0, 0.0
+        for a, b in ((0, 3), (0, 1), (1, 2), (2, 3)):
+            first, second = start + a, start + b
+            max_tth = np.maximum(np.abs(tth[first] - tth[second]), max_tth)
+            shifted = eta[first] - eta[second] + np.pi
+            if not 0 <= shifted < period:
+                shifted = np.remainder(shifted, period)
+            max_eta = np.maximum(np.abs(shifted - np.pi), max_eta)
+        result[start // 4, 0], result[start // 4, 1] = max_tth, max_eta
     return result
 
 
@@ -527,7 +513,7 @@ Patch = tuple[
 ]
 
 
-@lru_cache(maxsize=128)
+@numba.njit(cache=True)
 def _angular_offsets(count: int, width: float) -> np.ndarray:
     return np.radians(np.arange(count + 1) * width / count - 0.5 * width)
 
@@ -543,21 +529,26 @@ def _reflection_grid(
     return offsets, connectivity
 
 
+_PixelGrid = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]
+
+
 @numba.njit(cache=True, nogil=True)
-def _planar_pixels(tth: np.ndarray, eta: np.ndarray, rotation: np.ndarray,
-                   origin: np.ndarray, step: np.ndarray, edge: np.ndarray,
-                   shape: tuple[int, int], error: float) -> tuple[np.ndarray, np.ndarray] | None:
+def _planar_pixels(
+    angles: np.ndarray, origin: np.ndarray, rows: np.ndarray, cols: np.ndarray,
+    rotation: np.ndarray, step: np.ndarray, edge: np.ndarray,
+    shape: tuple[int, int], error: float, tth_tol: float, eta_tol: float,
+) -> _PixelGrid:
     """Intersect a separable angular grid with a plane for integer pixel lookup.
 
     Use the full projection near grazing incidence, detector edges and pixel
     boundaries where rounding could change the discrete sample.
     """
+    tth = angles[0] + _angular_offsets(rows.shape[1], tth_tol)
+    eta = angles[1] + _angular_offsets(rows.shape[0], eta_tol)
     radius = np.tan((tth[1:] + tth[:-1] + tth[:-1] + tth[1:]) * .25)
     azimuth = (eta[1:] + eta[1:] + eta[:-1] + eta[:-1]) * .25
-    rows = np.empty((len(azimuth), len(radius)), np.int32)
-    cols = np.empty_like(rows)
     if tth.min() < 1e-5 or tth.max() > 1.4:
-        return None
+        return tth, eta, rows, cols, False
     intercept = (origin[:2] - edge) / step
     tilt = rotation[2, :2] / step
     unsafe = False
@@ -579,7 +570,40 @@ def _planar_pixels(tth: np.ndarray, eta: np.ndarray, rotation: np.ndarray,
             unsafe |= (not valid_ray) | (not inside) | near_edge
             if inside:
                 rows[r, j], cols[r, j] = int(row), int(col)
-    return None if unsafe else (rows, cols)
+    return tth, eta, rows, cols, not unsafe
+
+
+@numba.njit(cache=True, nogil=True)
+def _project_pixel_batch(
+    angles: np.ndarray, origins: np.ndarray, buffers: tuple, projection: tuple,
+    bounds: tuple[int, int],
+) -> list[_PixelGrid]:
+    rows, cols, shapes, offsets = buffers
+    grids = []
+    for i in range(*bounds):
+        section = slice(offsets[i], offsets[i + 1])
+        shape = (shapes[i, 0], shapes[i, 1])
+        grids.append(_planar_pixels(angles[i], origins[i], rows[section].reshape(shape),
+                                    cols[section].reshape(shape), *projection))
+    return grids
+
+
+class _PixelPatches(list[Patch]):
+    """A batch of nearest-neighbor patches with contiguous, in-bounds pixel grids."""
+
+    buffers: tuple[np.ndarray, ...] | None = None
+
+    def project(
+        self, shapes: np.ndarray, angles: np.ndarray, origins: np.ndarray,
+        projection: tuple, executor: Executor | None,
+    ) -> Iterator[_PixelGrid]:
+        offsets = np.r_[0, np.cumsum(shapes.prod(axis=1))]
+        rows = np.empty(offsets[-1], dtype=np.int32)
+        self.buffers = rows, np.empty_like(rows), shapes, offsets
+        run = partial(_project_pixel_batch, angles, origins, self.buffers, projection)
+        if executor is None or offsets[-1] < 65536:
+            return iter(run((0, len(angles))))
+        return chain.from_iterable(executor.map(run, distribute_tasks(len(angles), 4)))
 
 
 def make_reflection_patches(
@@ -598,6 +622,7 @@ def make_reflection_patches(
     full_output: bool = True,
     pixels_only: bool = False,
     executor: Executor | None = None,
+    _batch: _PixelPatches | None = None,
 ) -> Iterator[Patch]:
     """Yield angular vertices, vertex XY, connectivity, areas, sample XY and pixels.
 
@@ -670,17 +695,30 @@ def make_reflection_patches(
         edge = np.array([col_edges[0], row_edges[0]])
         scale = 1 + np.sum(np.abs(tvec_c)) + np.sum(np.abs(tvec_s)) + np.sum(np.abs(tvec_d))
         error = 1e-10 * scale / min(abs(pixel_step))
-        for i, ((ntth, neta), angles, origin) in enumerate(zip(shapes, full_angs, origins)):
-            tth = angles[0] + _angular_offsets(ntth, tth_tol)
-            eta = angles[1] + _angular_offsets(neta, eta_tol)
-            pixels = _planar_pixels(tth, eta, rmat_d, origin, pixel_step, edge, (nrows, ncols), error)
-            if pixels is None:
-                yield from make_reflection_patches(instr_cfg, tth_eta[i:i+1], ang_pixel_size[i:i+1],
-                    omega[i:i+1], tth_tol, eta_tol, rmat_c, tvec_c, npdiv, full_output=False)
-            else:
+        projection = (rmat_d, pixel_step, edge, (nrows, ncols), error, tth_tol, eta_tol)
+        pixel_grids: Iterator[_PixelGrid]
+        if _batch is None:
+            pixel_grids = (
+                _planar_pixels(angles, origin, np.empty((neta, ntth), np.int32),
+                               np.empty((neta, ntth), np.int32), *projection)
+                for (ntth, neta), angles, origin in zip(shapes, full_angs, origins)
+            )
+        else:
+            pixel_grids = _batch.project(shapes[:, ::-1], full_angs, origins, projection, executor)
+        for i, (tth, eta, rows, cols, safe) in enumerate(pixel_grids):
+            if safe:
                 empty = np.empty(0)
                 yield ((tth[None, :], eta[:, None]), (empty, empty), empty, empty,
-                       (empty, empty), pixels)
+                       (empty, empty), (rows, cols))
+            else:
+                patch = next(make_reflection_patches(
+                    instr_cfg, tth_eta[i:i+1], ang_pixel_size[i:i+1], omega[i:i+1],
+                    tth_tol, eta_tol, rmat_c, tvec_c, npdiv, full_output=False,
+                ))
+                if _batch is not None:
+                    np.clip(patch[-1][0], 0, nrows - 1, out=rows)
+                    np.clip(patch[-1][1], 0, ncols - 1, out=cols)
+                yield patch
         return
 
     patches = grids() if full_output else list(grids())

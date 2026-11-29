@@ -3,6 +3,7 @@
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from copy import copy
 from functools import cached_property
 from shutil import disk_usage
 from pathlib import Path
@@ -15,10 +16,12 @@ from typing import Any, Callable, Iterable, Iterator, overload
 import numpy as np
 from scipy.sparse import csr_array
 
+from hexrd.core.experiment import ImageSeries as ExperimentImages, RoiImageSeries
+from hexrd.core.utils.concurrent import distribute_tasks, map_buffered
 from hexrd.core.imageseries.baseclass import ImageSeries, unwrap_image_series
 from hexrd.core.imageseries.imageseriesabc import RegionType
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, read_fch5_frame
-from hexrd.core.imageseries.load._fch5 import _column_reader, compact_frame
+from hexrd.core.imageseries.load._fch5 import compact_frame, frame_reader
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm._progress import activity, check_cancelled
 from hexrd.hedm.experiment import HedmExperiment, ImageCache, _AdapterImageSeries
@@ -236,13 +239,16 @@ def store_frames(directory: Path, frames: Iterable[CSRFrame]) -> np.ndarray:
                  for key in ('values', 'columns', 'pointers')]
         for frame in frames:
             for part, stream, dtype in zip(frame, files, (np.float64, np.int32, np.int32)):
-                np.asarray(part, dtype=dtype).tofile(stream)
+                stream.write(np.ascontiguousarray(part, dtype=dtype).data)
             offsets.append(offsets[-1] + len(frame[0]))
     return np.asarray(offsets, dtype=np.int64)
 
 
 class SpotImageSeries(ImageSeries):
     """Nearest-neighbor spot measurement on frame-indexed CSR buffers."""
+
+    # Preserve the public spot record's mass/maximum dtypes for eager integer inputs.
+    integer_dtype: np.dtype | None = None
 
     def __init__(self, source: Any, path: str, offsets: np.ndarray) -> None:
         super().__init__(source)
@@ -282,28 +288,38 @@ class SpotImageSeries(ImageSeries):
     def executor(self) -> ThreadPoolExecutor:
         return ThreadPoolExecutor(max_workers=4)
 
+    def _make_pixel_patches(self, *args: Any, **kwargs: Any) -> list:
+        from hexrd.hedm.xrdutil.utils import _PixelPatches, make_reflection_patches
+
+        if getattr(self.get_peaks, '__func__', None) is not SpotImageSeries.get_peaks:
+            return list(make_reflection_patches(*args, **kwargs))
+        patches = _PixelPatches()
+        patches.extend(make_reflection_patches(*args, _batch=patches, **kwargs))
+        return patches
+
     def get_peaks(
         self, patches: list, frames: np.ndarray, valid: np.ndarray, threshold: float
     ) -> np.ndarray:
         from hexrd.hedm._fit_kernels import batch_spots
+        from hexrd.hedm.xrdutil.utils import _PixelPatches
 
-        rows, cols = zip(*(p[-1] for p in patches))
-        starts = np.r_[0, np.cumsum([r.size for r in rows])]
-        args = (
-            *self.arrays, frames,
-            np.concatenate([r.ravel() for r in rows]).clip(0, self.shape[0] - 1),
-            np.concatenate([c.ravel() for c in cols]).clip(0, self.shape[1] - 1),
-            np.asarray([r.shape for r in rows]),
-            starts,
-            valid,
-            threshold,
-        )
-        step = max(1, (len(patches) + 3) // 4)
+        buffers = patches.buffers if isinstance(patches, _PixelPatches) else None
+        if buffers is None:
+            row_grids, col_grids = zip(*(p[-1] for p in patches))
+            buffers = (
+                np.concatenate([r.ravel() for r in row_grids]).clip(0, self.shape[0] - 1),
+                np.concatenate([c.ravel() for c in col_grids]).clip(0, self.shape[1] - 1),
+                np.asarray([r.shape for r in row_grids]),
+                np.r_[0, np.cumsum([r.size for r in row_grids])],
+            )
+        values, columns, pointers, offsets = self.arrays
+        rows, cols, shapes, starts = buffers
 
-        def measure(first: int) -> np.ndarray:
-            return batch_spots(*args, first, min(first + step, len(patches)))
+        def measure(bounds: tuple[int, int]) -> np.ndarray:
+            return batch_spots(values, columns, pointers, offsets, frames, rows, cols,
+                               shapes, starts, valid, threshold, *bounds)
 
-        return np.vstack(list(self.executor.map(measure, range(0, len(patches), step))))
+        return np.vstack(list(self.executor.map(measure, distribute_tasks(len(patches), 4))))
 
 
 _Foreground = SpotImageSeries  # Older pickles refer to this class name.
@@ -313,13 +329,9 @@ class _FitCanceled(Exception):
     """Stop foreground construction and let the fit return its cancellation result."""
 
 
-def _build_foreground(
-    view: _FitImageSeries,
-    directory: Path,
-    threshold: float,
-    canceled: Callable[[], bool | None] | None,
-    detector: str | None = None,
-) -> SpotImageSeries | None:
+def _fch5_foreground_reader(
+    view: _FitImageSeries, threshold: float,
+) -> tuple[Callable[[int], CSRFrame | None], int] | None:
     group = view._datasets()
     indices, data, frames = (group[k] for k in ('indices', 'data', 'frame_ids'))
     int_limit = np.iinfo(np.int32).max
@@ -330,8 +342,6 @@ def _build_foreground(
         or len(data) != len(indices)
         or frames.dtype.kind not in 'iu'
         or frames.shape != (2 * len(view),)
-        or not len(view)
-        or max(view.shape) > int_limit
     ):
         return None
     bounds = frames[()].reshape(-1, 2)
@@ -342,43 +352,74 @@ def _build_foreground(
         or np.any(bounds[:, 1] - bounds[:, 0] > int_limit)
     ):
         return None
-    data_column, pixel_column = _column_reader(data), _column_reader(indices)
+    columns = frame_reader(group)
 
     def read(index: int) -> CSRFrame | None:
-        first, last = map(int, bounds[index])
-        return compact_frame(
-            data_column(first, last, 0),
-            pixel_column(first, last, 0),
-            pixel_column(first, last, 1),
-            *view.shape,
-            threshold
-        )
+        return compact_frame(*columns(bounds[index]), *view.shape, threshold)
 
-    # Only scan if a typical frame is sparse and the projected index fits on disk.
     middle = len(view) // 2
-    probe = read(middle)
-    if (
-        probe is None
-        or len(probe[0]) * 8 > bounds[middle, 1] - bounds[middle, 0]
-        or sum(part.nbytes for part in probe) * len(view)
-        > disk_usage(directory.parent).free // 2
-    ):
+    return read, int(bounds[middle, 1] - bounds[middle, 0])
+
+
+def _build_foreground(
+    view: _FitImageSeries,
+    directory: Path,
+    threshold: float,
+    canceled: Callable[[], bool | None] | None,
+    detector: str | None = None,
+) -> SpotImageSeries | None:
+    if not len(view) or max(view.shape) > np.iinfo(np.int32).max:
+        return None
+    if view.can_index:
+        reader = _fch5_foreground_reader(view, threshold)
+        if reader is None:
+            return None
+        read, pixels = reader
+    else:
+        # Eager integer caches already contain CSR. Every 32-bit count is
+        # represented exactly in the shared double-precision measurement kernel.
+        pixels = int(view.shape[0]) * int(view.shape[1])
+
+        # Build from a separate view so spawned workers receive the original
+        # lazy source for fallback reads, without any cache populated here.
+        source = view.frame_cache
+        if type(source) is not ExperimentImages:
+            source = copy(source)
+        frame_at = getattr(source, 'sparse_frame', source.__getitem__)
+
+        def eager(index: int) -> CSRFrame | None:
+            frame = frame_at(index)
+            if (frame.shape == tuple(view.shape) and frame.dtype == view.dtype
+                    and frame.has_canonical_format and frame.nnz <= np.iinfo(np.int32).max):
+                return frame.data, frame.indices, frame.indptr
+            return None
+
+        read = eager
+    probe = read(len(view) // 2)
+    if (probe is None or len(probe[0]) * 8 > pixels
+            or (12 * len(probe[0]) + 4 * (int(view.shape[0]) + 1)) * len(view)
+            > disk_usage(directory.parent).free // 2):
         return None
     directory.mkdir()
     with ThreadPoolExecutor(max_workers=min(12, os.cpu_count() or 1)) as pool:
         def frames_to_store() -> Iterator[CSRFrame]:
-            for first in range(0, len(view), 24):
-                if detector is not None:
-                    activity(f'{detector} · indexing frame {first + 1:,} of {len(view):,}')
-                for frame in pool.map(read, range(first, min(first + 24, len(view)))):
-                    if canceled and canceled():
-                        raise _FitCanceled
-                    if frame is None:
-                        return
-                    yield frame
+            frames = map_buffered(pool, read, range(len(view)), limit=24)
+            for i, frame in enumerate(frames):
+                if canceled and canceled():
+                    raise _FitCanceled
+                if frame is None:
+                    return
+                if detector is not None and i % 24 == 0:
+                    activity(f'{detector} · indexing frame {i + 1:,} of {len(view):,}')
+                yield frame
 
         offsets = store_frames(directory, frames_to_store())
-    return SpotImageSeries(view, str(directory), offsets) if len(offsets) == len(view) + 1 else None
+    if len(offsets) != len(view) + 1:
+        return None
+    series = SpotImageSeries(view, str(directory), offsets)
+    if not view.can_index:
+        series.integer_dtype = view.dtype
+    return series
 
 
 def _exchange(adapter: FrameCacheImageSeriesAdapter, threshold: float) -> tuple[Path, str]:
@@ -466,18 +507,23 @@ def foreground_cache(
     enabled: bool,
     canceled: Callable[[], bool] | None = None,
 ) -> Iterator[dict[str, OmegaImageSeries] | None]:
-    """Share temporary nearest-neighbor summaries for finite canonical FCH5 frames."""
+    """Share sparse pixels across the workers measuring nearest-neighbor spots."""
     with ExitStack() as stack:
         result = series.copy()
         for name, omega in series.items():
             activity(f'{name} · {len(omega):,} frames')
             view = getattr(omega, '_adapter', None)
-            if not (enabled and threshold >= 0 and isinstance(view, _FitImageSeries) and view.can_index):
+            if not (enabled and threshold >= 0 and isinstance(view, _FitImageSeries)):
+                continue
+            eager_integer = (type(view.frame_cache) in (FrameCacheImageSeriesAdapter, ExperimentImages, RoiImageSeries)
+                             and view._budget is None and view.dtype.kind in 'iu'
+                             and view.dtype.itemsize <= 4)
+            if not (view.can_index or eager_integer):
                 continue
             try:
                 if canceled and canceled():
                     raise _FitCanceled
-                cached = _claim_index(omega, view.frame_cache, threshold, stack)
+                cached = _claim_index(omega, view.frame_cache, threshold, stack) if view.can_index else None
                 if cached is None:
                     scratch = Path(stack.enter_context(TemporaryDirectory(prefix='hexrd-fit-')))
                     cached = _build_foreground(view, scratch / 'pixels', threshold, canceled, name)

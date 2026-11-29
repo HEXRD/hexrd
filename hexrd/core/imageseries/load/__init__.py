@@ -1,6 +1,5 @@
 import abc
-import pkgutil
-from typing import Any, Optional
+from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
@@ -21,14 +20,14 @@ class ImageSeriesAdapter(ImageSeriesABC, metaclass=_RegisterAdapterClass):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        self._dtype: Optional[np.dtype] = None
+        self._dtype: np.dtype | None = None
 
     @property
-    def dtype(self):
+    def dtype(self) -> np.dtype | None:
         return self._dtype
 
     @dtype.setter
-    def dtype(self, value: Optional[np.dtype]):
+    def dtype(self, value: np.dtype | None) -> None:
         self._dtype = value
 
     def get_region(self, frame_idx: int, region: RegionType) -> np.ndarray:
@@ -75,11 +74,3 @@ else:
     # Eiger stream formats are supported
     from . import eiger_stream_v1
     from . import eiger_stream_v2
-
-
-# for loader, name, ispkg in pkgutil.iter_modules(__path__):
-#    if name is not 'registry':
-#        __import__(name, globals=globals())
-#
-# couldn't get the following line to work due to relative import issue:
-#     loader.find_module(name).load_module(name)

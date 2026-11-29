@@ -145,6 +145,34 @@ def test_reduced_patches_preserve_sampling(npdiv: int, distorted: bool) -> None:
                 np.testing.assert_array_equal(first, second)
 
 
+def test_packed_patch_pixels_match_clipped_sampling(monkeypatch: pytest.MonkeyPatch) -> None:
+    from hexrd.hedm._fit_images import SpotImageSeries
+    from hexrd.hedm.xrdutil import make_reflection_patches
+
+    panel = PlanarDetector(
+        rows=64, cols=64, pixel_size=(0.2, 0.2), tvec=[0, 0, -100], saturation_level=65535
+    )
+    args = (
+        panel.config_dict(chi=0, tvec=np.zeros(3)),
+        np.radians([[1.0, 40.0], [40.0, 20.0]]),  # the second grid extends past the panel
+        np.radians([[0.08, 0.2], [0.08, 0.2]]),
+    )
+    options = dict(pixels_only=True, full_output=False)
+    view = SpotImageSeries(None, '', np.zeros(1, dtype=int))
+    packed = view._make_pixel_patches(*args, **options)
+    rows, cols, shapes, starts = packed.buffers
+    for i, expected in enumerate(make_reflection_patches(*args, **options)):
+        assert tuple(shapes[i]) == expected[-1][0].shape
+        for stored, size, raw in zip((rows, cols), panel.shape, expected[-1]):
+            values = stored[starts[i] : starts[i + 1]]
+            np.testing.assert_array_equal(values, raw.ravel().clip(0, size - 1))
+        for actual, raw in zip(packed[i][-1], expected[-1]):
+            np.testing.assert_array_equal(actual, raw)
+
+    monkeypatch.setattr(view, 'get_peaks', lambda *args: None)
+    assert type(view._make_pixel_patches(*args, **options)) is list
+
+
 @pytest.mark.parametrize('use_attr', [False, True])
 @pytest.mark.parametrize('destination', ['path', 'file'])
 def test_hdf5_grain_writer_preserves_patch_schema(

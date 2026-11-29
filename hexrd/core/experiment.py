@@ -21,11 +21,13 @@ import yaml
 _YamlLoader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 if TYPE_CHECKING:
+    import h5py
     from scipy.sparse import csr_array
 
 from hexrd.core.material.material_data import Material
 from hexrd.core.extensions import transforms
 from hexrd.core.utils.npz import _NpzReader
+from hexrd.core.utils.concurrent import map_buffered
 
 
 @dataclass(config={'arbitrary_types_allowed': True})
@@ -304,9 +306,7 @@ class ImageSeries:
             yield from _pixel_chunks(map(load_frame, range(len(self))), row_of_frame, max_pixels)
             return
         with ThreadPoolExecutor(workers) as pool:
-            frames = (frame for batch in range(0, len(self), workers)
-                      for frame in pool.map(load_frame,
-                          range(batch, min(batch + workers, len(self)))))
+            frames = map_buffered(pool, load_frame, range(len(self)), limit=workers)
             yield from _pixel_chunks(frames, row_of_frame, max_pixels)
 
     def __len__(self):

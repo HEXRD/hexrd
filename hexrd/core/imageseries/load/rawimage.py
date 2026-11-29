@@ -7,10 +7,10 @@ import numpy as np
 import yaml
 
 from . import ImageSeriesAdapter
-from ..imageseriesiter import ImageSeriesIterator
+from ..imageseriesiter import _BoundedFrameIteration
 
 
-class RawImageSeriesAdapter(ImageSeriesAdapter):
+class RawImageSeriesAdapter(_BoundedFrameIteration, ImageSeriesAdapter):
     """Image Data in Custom Format
 
     Parameters
@@ -107,9 +107,6 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
 
     def __len__(self):
         return self._len
-
-    def __iter__(self):
-        return ImageSeriesIterator(self)
 
     def __getitem__(self, key):
         if not isinstance(key, int):

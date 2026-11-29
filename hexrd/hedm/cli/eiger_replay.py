@@ -1,9 +1,8 @@
 """Prepare a lossless FCH5 recording and replay it as a paced EIGER Stream2 series."""
 
 import argparse
-from collections import deque
 from collections.abc import Callable, Iterator
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from itertools import chain
@@ -16,6 +15,8 @@ from uuid import uuid4
 import cbor2
 import h5py
 import numpy as np
+
+from hexrd.core.utils.concurrent import map_buffered
 
 descr = 'Replay recorded frames as an EIGER detector stream'
 
@@ -63,7 +64,7 @@ def _recording(path: Path) -> Iterator[h5py.File]:
 
 def prepare(source: Path, recording: Path, scale: int, limit: int | None) -> None:
     import hdf5plugin
-    from hexrd.core.imageseries.load._fch5 import _column_reader
+    from hexrd.core.imageseries.load._fch5 import frame_reader
     from hexrd.hedm._replay_pixels import encode_counts
 
     if scale < 1:
@@ -87,17 +88,10 @@ def prepare(source: Path, recording: Path, scale: int, limit: int | None) -> Non
             raise ValueError(
                 'EIGER header replay requires contiguous constant-step omega'
             )
-        read_data, read_xy = (_column_reader(src[k]) for k in ('data', 'indices'))
+        columns = frame_reader(src)
 
         def image(i: int) -> np.ndarray:
-            lo, hi = map(int, bounds[i])
-            return encode_counts(
-                read_data(lo, hi, 0),
-                read_xy(lo, hi, 0),
-                read_xy(lo, hi, 1),
-                shape,
-                scale,
-            )
+            return encode_counts(*columns(bounds[i]), shape, scale)
 
         frames = out.create_dataset(
             'frames',
@@ -109,9 +103,8 @@ def prepare(source: Path, recording: Path, scale: int, limit: int | None) -> Non
         out['omega'] = omega
         out.attrs['scale'] = scale
         with ThreadPoolExecutor(4) as pool:
-            for i in range(0, n, 4):
-                for j, frame in enumerate(pool.map(image, range(i, min(i + 4, n))), i):
-                    frames[j] = frame
+            for i, frame in enumerate(map_buffered(pool, image, range(n), limit=4)):
+                frames[i] = frame
 
 
 def _packets(
@@ -127,7 +120,15 @@ def _packets(
         return
     fd = frames.file.id.get_vfd_handle()
 
-    def read(header: bytes, size: int, offset: int) -> memoryview:
+    def chunks() -> Iterator[tuple[bytes, int, int]]:
+        for i in range(n):
+            chunk = frames.id.get_chunk_info_by_coord((i, 0, 0))
+            if chunk.filter_mask or not chunk.size:
+                raise ValueError(f'Frame {i} has no bitshuffle encoding')
+            yield prefix(i, chunk.size), chunk.size, chunk.byte_offset
+
+    def read(chunk: tuple[bytes, int, int]) -> memoryview:
+        header, size, offset = chunk
         packet = memoryview(np.empty(len(header) + size, dtype=np.uint8))
         packet[: len(header)] = header
         dest = packet[len(header) :]
@@ -139,18 +140,7 @@ def _packets(
         return packet
 
     with ThreadPoolExecutor(6) as pool:
-        pending: deque[Future[memoryview]] = deque()
-        for i in range(n):
-            chunk = frames.id.get_chunk_info_by_coord((i, 0, 0))
-            if chunk.filter_mask or not chunk.size:
-                raise ValueError(f'Frame {i} has no bitshuffle encoding')
-            pending.append(
-                pool.submit(read, prefix(i, chunk.size), chunk.size, chunk.byte_offset)
-            )
-            if len(pending) >= 16:
-                yield pending.popleft().result()
-        for future in pending:
-            yield future.result()
+        yield from map_buffered(pool, read, chunks(), limit=16)
 
 
 def replay(recording: Path, endpoint: str, rate: float, limit: int | None) -> None:

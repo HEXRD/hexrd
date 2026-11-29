@@ -4,9 +4,21 @@ import tempfile
 import unittest
 
 from .common import make_array_ims
+from hexrd.core.imageseries.imageseriesiter import ImageSeriesIterator
 from hexrd.core.imageseries.load.hdf5 import HDF5ImageSeriesAdapter
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
 from hexrd.core import imageseries
+
+
+def test_partially_consumed_frame_iterator_pickle() -> None:
+    frames = [10, 20, 30]
+    iterator = ImageSeriesIterator(frames)
+    iterator.__setstate__({'_iterable': frames, '_remaining': [1, 2]})
+    assert next(iterator) == 20
+    assert list(pickle.loads(pickle.dumps(iterator))) == [30]
+    assert iterator.__getstate__()['_remaining'] == [2]
+    frames.pop()
+    assert next(iterator, None) is None
 
 
 class ImageSeriesPickleableTest(unittest.TestCase):
