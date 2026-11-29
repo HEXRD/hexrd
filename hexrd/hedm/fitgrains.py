@@ -7,10 +7,11 @@ from dataclasses import replace
 
 import logging
 from functools import partial
+from itertools import compress
 from multiprocessing import TimeoutError, get_context
 from pathlib import Path
 from time import perf_counter
-from typing import Callable, Generator, Sequence, cast
+from typing import Callable, Generator, Iterator, Sequence, cast
 import warnings
 
 import numpy as np
@@ -70,7 +71,7 @@ class FitGrainsContext:
         """
         settings = self.settings
         tth, eta, omega = tolerance
-        complvec, spots = self.instrument.pull_spots(
+        raw = self.instrument.pull_spots(
             self.plane_data,
             parameters,
             self.image_series,
@@ -85,9 +86,9 @@ class FitGrainsContext:
             filename=SPOTS_OUT_FILE % grain_id if self.write_spots_files else None,
         )
         observations = determine_valid_reflections(
-            spots, self.instrument, self.analysis_dir, grain_id=grain_id
+            raw[1], self.instrument, self.analysis_dir, grain_id=grain_id
         )
-        return observations, cast(PullSpotsData, (complvec, spots))
+        return observations, cast(PullSpotsData, raw)
 
     def problem(self, reflections: Reflections) -> GrainFitProblem:
         """Prepare the numerical problem once for a set of measured reflections."""
@@ -284,9 +285,7 @@ def determine_valid_reflections(
                 for group in tables.values():
                     for table in group:
                         keep &= ~np.isin(ids, table[table[:, 0] == grain_id, 1])
-        culled[name] = ReflectionData.from_spots(
-            [spots[i] for i in np.flatnonzero(keep)]
-        )
+        culled[name] = ReflectionData.from_spots(list(compress(spots, keep)))
         total += len(spots)
         found += int(np.count_nonzero(valid))
     if total == 0:
@@ -348,38 +347,51 @@ def _initialize_worker(context: FitGrainsContext, rolling: bool) -> None:
         logging.getLogger().addFilter(lambda r: r.msg != 'window for %s falls outside omega range')
 
 
+def _until_canceled(
+    next_result: Callable[[float], GrainFitResult], count: int, canceled: Callable[[], bool]
+) -> Iterator[GrainFitResult]:
+    while count and not canceled():
+        try:
+            result = next_result(0.25)
+        except TimeoutError:
+            continue
+        yield result
+        count -= 1
+
+
 def fit_rows(
     table: np.ndarray, context: FitGrainsContext, workers: int,
     canceled: Callable[[], bool] | None = None, *, rolling: bool = False,
+    show_progress: bool = False,
 ) -> Generator[GrainFitResult, None, None]:
-    """Yield results in table order and isolate live detector threads from workers."""
-    if not len(table):
-        return
+    """Yield fits in table order and report each result after its caller consumes it."""
     workers = min(workers, len(table))
-    if workers == 1 and canceled is None:
-        yield from map(partial(_fit_row, context=context, rolling=rolling), table)
-        return
-    processes = get_context('spawn') if rolling else constants.mp_context
-    if processes.get_start_method() == 'fork':
-        for series in context.image_series.values():
-            adapter = getattr(series, '_adapter', None)
-            if getattr(adapter, '_budget', 0) is None:
-                series[0]  # Share eager frames through copy-on-write.
-    with processes.Pool(workers, _initialize_worker, (context, rolling)) as pool:
-        run = partial(_fit_row, rolling=rolling)
-        if canceled is None:
-            chunksize = max(1, min(4, len(table) // (4 * workers)))
-            yield from pool.imap(run, table, chunksize=chunksize)
+    with (
+        ExitStack() as stack,
+        progress_bar(total=len(table), unit='grain', disable=not show_progress) as bar,
+    ):
+        if not len(table):
             return
-        pending = pool.imap(run, table, chunksize=1)
-        remaining = len(table)
-        while remaining and not canceled():
-            try:
-                result = pending.next(timeout=0.25)
-            except TimeoutError:
-                continue
-            remaining -= 1
+        if workers == 1 and canceled is None:
+            rows: Iterator[GrainFitResult] = map(partial(_fit_row, context=context, rolling=rolling), table)
+        else:
+            processes = get_context('spawn') if rolling else constants.mp_context
+            if processes.get_start_method() == 'fork':
+                for series in context.image_series.values():
+                    adapter = getattr(series, '_adapter', None)
+                    if getattr(adapter, '_budget', 0) is None:
+                        series[0]  # Share eager frames through copy-on-write.
+            pool = stack.enter_context(processes.Pool(workers, _initialize_worker, (context, rolling)))
+            run = partial(_fit_row, rolling=rolling)
+            if canceled is None:
+                chunksize = max(1, min(4, len(table) // (4 * workers)))
+                rows = pool.imap(run, table, chunksize=chunksize)
+            else:
+                rows = _until_canceled(pool.imap(run, table).next, len(table), canceled)
+        for result in rows:
             yield result
+            report_fit(result.grain_id, result.completeness, result.chisq)
+            bar.update()
 
 
 def fit_grains(
@@ -422,20 +434,16 @@ def fit_grains(
         workers = min(experiment.max_workers, len(table))
         with (
             stage('Fit grains'),
-            closing(fit_rows(table, context, workers, check_if_canceled_func)) as rows,
-            progress_bar(total=len(table), unit='grain', disable=not show_progress) as progress,
+            closing(fit_rows(table, context, workers, check_if_canceled_func, show_progress=show_progress)) as rows,
         ):
             activity(f'Workers: {workers} · Tolerance passes: {len(context.settings.tolerance.iterations())}')
-            results = []
+            fits, spots = [], {}
             for result in rows:
-                results.append(result)
-                report_fit(result.grain_id, result.completeness, result.chisq)
-                progress.update()
-            if len(results) < len(table):
+                fits.append(result.as_tuple())
+                if result.spots is not None:
+                    spots[result.grain_id] = result.spots
+            if len(fits) < len(table):
                 logger.info('Fit grains canceled.')
                 return None
     logger.info('fitting took %f seconds', perf_counter() - started)
-    fits = [result.as_tuple() for result in results]
-    if return_pull_spots_data:
-        return fits, {r.grain_id: r.spots for r in results if r.spots is not None}
-    return fits
+    return (fits, spots) if return_pull_spots_data else fits

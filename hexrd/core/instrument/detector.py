@@ -4,7 +4,7 @@ import copy
 import logging
 import os
 from abc import abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Literal, overload
 
 import numba
@@ -943,126 +943,64 @@ class Detector:
             on_panel = (x >= -xlim) & (x <= xlim) & (y >= -ylim) & (y <= ylim)
         return xy[on_panel, :], on_panel
 
-    def interpolate_nearest(self, xy, img, pad_with_nans=True):
-        """
-        TODO: revisit normalization in here?
-
-        """
-        is_2d = img.ndim == 2
-        right_shape = img.shape[0] == self.rows and img.shape[1] == self.cols
-        assert is_2d and right_shape, "input image must be 2-d with shape (%d, %d)" % (
-            self.rows,
-            self.cols,
-        )
-
-        # initialize output with nans
-        if pad_with_nans:
-            int_xy = np.nan * np.ones(len(xy))
-        else:
-            int_xy = np.zeros(len(xy))
-
-        # clip away points too close to or off the edges of the detector
-        xy_clip, on_panel = self.clip_to_panel(xy, buffer_edges=True)
-
-        # get pixel indices of clipped points
-        i_src = cellIndices(self.row_pixel_vec, xy_clip[:, 1])
-        j_src = cellIndices(self.col_pixel_vec, xy_clip[:, 0])
-
-        # next interpolate across cols
-        int_vals = img[i_src, j_src]
-        int_xy[on_panel] = int_vals
-        return int_xy
+    def interpolate_nearest(
+        self, xy: np.ndarray, img: np.ndarray, pad_with_nans: bool = True
+    ) -> np.ndarray:
+        """Sample the image at panel coordinates in mm, padding outside the panel."""
+        assert img.shape == self.shape, f"input image must be 2-d with shape {self.shape}"
+        clipped, on_panel = self.clip_to_panel(xy, buffer_edges=True)
+        result = np.full(len(xy), np.nan if pad_with_nans else 0.0)
+        result[on_panel] = img[self._pixel_floors(clipped)]
+        return result
 
     def interpolate_bilinear(
-        self,
-        xy: NDArray[np.float64],
-        img: NDArray[np.float64],
-        pad_with_nans: bool = True,
-    ):
-        """
-        Interpolate an image array at the specified cartesian points.
+        self, xy: np.ndarray, img: np.ndarray, pad_with_nans: bool = True
+    ) -> np.ndarray:
+        """Interpolate intensities at panel coordinates in mm, padding with NaN or zero."""
+        return self._bilinear_sampler(xy, pad_with_nans)(img)
 
-        Parameters
-        ----------
-        xy : array_like, (n, 2)
-            Array of cartesian coordinates in the image plane at which
-            to evaluate intensity.
-        img : array_like
-            2-dimensional image array. The shape must match (rows, cols).
-        pad_with_nans : bool, optional
-            Toggle for assigning NaN to points that fall off the detector.
-            The default is True.
+    def _bilinear_sampler(
+        self, xy: np.ndarray, pad_with_nans: bool
+    ) -> Callable[[np.ndarray], np.ndarray]:
+        """Prepare the interpolation stencil once for all frames at these positions."""
+        clipped, on_panel = self.clip_to_panel(xy, buffer_edges=True)
+        indices = np.flatnonzero(on_panel)
+        weights = self._generate_bilinear_interp_dict(clipped)
 
-        Returns
-        -------
-        int_xy : array_like, (n,)
-            The array of interpolated intensities at each of the n input
-            coordinates.
+        def sample(img: np.ndarray) -> np.ndarray:
+            result = np.zeros(len(xy))
+            if pad_with_nans:
+                result[~on_panel] = np.nan
+            _interpolate_bilinear_in_place(
+                img, **weights, on_panel_idx=indices, output_img=result
+            )
+            return result
 
-        Notes
-        -----
-        TODO: revisit normalization in here?
-        """
-        fill_value = np.nan if pad_with_nans else 0
-        int_xy = np.full(len(xy), fill_value, dtype=float)
+        return sample
 
-        # clip away points too close to or off the detector edges
-        xy_clip, on_panel = self.clip_to_panel(xy, buffer_edges=True)
+    def _pixel_floors(self, xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        return (
+            cellIndices(self.row_pixel_vec, xy[:, 1]),
+            cellIndices(self.col_pixel_vec, xy[:, 0]),
+        )
 
-        # Generate the interpolation dict
-        interp_dict = self._generate_bilinear_interp_dict(xy_clip)
-
-        # Set the output and return
-        int_xy[on_panel] = _interpolate_bilinear(img, **interp_dict)
-        return int_xy
-
-    def _generate_bilinear_interp_dict(
-        self,
-        xy_clip: NDArray[np.float64],
-    ) -> dict[str, NDArray[np.float64]]:
-        """Compute bilinear interpolation multipliers and indices for the panel
-
-        If you are going to be using the same panel settings and performing
-        interpolation on multiple images, it is advised to run this beforehand
-        to precompute the interpolation parameters, so you can use them
-        repeatedly.
-        """
-        # grab fractional pixel indices of clipped points
-        ij_frac = self.cartToPixel(xy_clip)
-
-        # get floors/ceils from array of pixel _centers_
-        # and fix indices running off the pixel centers
-        # !!! notice we already clipped points to the panel!
-        i_floor = cellIndices(self.row_pixel_vec, xy_clip[:, 1])
-        i_floor_img = _fix_indices(i_floor, 0, self.rows - 1)
-
-        j_floor = cellIndices(self.col_pixel_vec, xy_clip[:, 0])
-        j_floor_img = _fix_indices(j_floor, 0, self.cols - 1)
-
-        # ceilings from floors
-        i_ceil = i_floor + 1
-        i_ceil_img = _fix_indices(i_ceil, 0, self.rows - 1)
-
-        j_ceil = j_floor + 1
-        j_ceil_img = _fix_indices(j_ceil, 0, self.cols - 1)
-
-        # Compute differences between raw coordinates to use for interpolation
-        j_ceil_sub = j_ceil - ij_frac[:, 1]
-        j_floor_sub = ij_frac[:, 1] - j_floor
-        i_ceil_sub = i_ceil - ij_frac[:, 0]
-        i_floor_sub = ij_frac[:, 0] - i_floor
-
+    def _generate_bilinear_interp_dict(self, xy_clip: np.ndarray) -> dict[str, np.ndarray]:
+        """Return interpolation weights and bounded indices for points on the panel."""
+        row, col = self.cartToPixel(xy_clip).T
+        i, j = self._pixel_floors(xy_clip)
+        i_next, j_next = i + 1, j + 1
+        # Weights use the raw floors and ceilings, even at a clipped edge.
+        left, right = j_next - col, col - j
+        top, bottom = i_next - row, row - i
         return {
-            # Compute interpolation multipliers for every pixel
-            'cc': j_ceil_sub * i_ceil_sub,
-            'fc': j_floor_sub * i_ceil_sub,
-            'cf': j_ceil_sub * i_floor_sub,
-            'ff': j_floor_sub * i_floor_sub,
-            # Store needed pixel indices
-            'i_floor_img': i_floor_img,
-            'j_floor_img': j_floor_img,
-            'i_ceil_img': i_ceil_img,
-            'j_ceil_img': j_ceil_img,
+            'cc': left * top,
+            'fc': right * top,
+            'cf': left * bottom,
+            'ff': right * bottom,
+            'i_floor_img': np.clip(i, 0, self.rows - 1),
+            'j_floor_img': np.clip(j, 0, self.cols - 1),
+            'i_ceil_img': np.clip(i_next, 0, self.rows - 1),
+            'j_ceil_img': np.clip(j_next, 0, self.cols - 1),
         }
 
     @overload
@@ -1829,15 +1767,6 @@ class Detector:
 # =============================================================================
 
 
-def _fix_indices(idx, lo, hi):
-    nidx = np.array(idx)
-    off_lo = nidx < lo
-    off_hi = nidx > hi
-    nidx[off_lo] = lo
-    nidx[off_hi] = hi
-    return nidx
-
-
 def _row_edge_vec(rows, pixel_size_row):
     return pixel_size_row * (0.5 * rows - np.arange(rows + 1))
 
@@ -1847,55 +1776,20 @@ def _col_edge_vec(cols, pixel_size_col):
 
 
 @numba.njit(nogil=True, cache=True)
-def _interpolate_bilinear(
-    img: NDArray[np.float64],
-    cc: NDArray[np.float64],
-    fc: NDArray[np.float64],
-    cf: NDArray[np.float64],
-    ff: NDArray[np.float64],
-    i_floor_img: NDArray[np.float64],
-    j_floor_img: NDArray[np.float64],
-    i_ceil_img: NDArray[np.float64],
-    j_ceil_img: NDArray[np.float64],
-) -> NDArray[np.float64]:
-    # The math is faster and uses the GIL less (which is more
-    # multi-threading friendly) when we run this code in numba.
-    result = np.zeros(i_floor_img.shape[0], dtype=np.float64)
-    on_panel_idx = np.arange(i_floor_img.shape[0])
-    _interpolate_bilinear_in_place(
-        img,
-        cc,
-        fc,
-        cf,
-        ff,
-        i_floor_img,
-        j_floor_img,
-        i_ceil_img,
-        j_ceil_img,
-        on_panel_idx,
-        result,
-    )
-    return result
-
-
-@numba.njit(nogil=True, cache=True)
 def _interpolate_bilinear_in_place(
     img: NDArray[np.float64],
     cc: NDArray[np.float64],
     fc: NDArray[np.float64],
     cf: NDArray[np.float64],
     ff: NDArray[np.float64],
-    i_floor_img: NDArray[np.float64],
-    j_floor_img: NDArray[np.float64],
-    i_ceil_img: NDArray[np.float64],
-    j_ceil_img: NDArray[np.float64],
-    on_panel_idx: NDArray[np.float64],
-    output_img: NDArray[np.float64],
-):
-    # The math is faster and uses the GIL less (which is more
-    # multi-threading friendly) when we run this code in numba.
-    # Running in-place eliminates some intermediary arrays for
-    # even faster performance.
+    i_floor_img: NDArray[np.intp],
+    j_floor_img: NDArray[np.intp],
+    i_ceil_img: NDArray[np.intp],
+    j_ceil_img: NDArray[np.intp],
+    on_panel_idx: NDArray[np.intp],
+    output_img: np.ndarray,
+) -> None:
+    """Accumulate a panel's interpolated intensities into selected output pixels."""
     for i in range(on_panel_idx.shape[0]):
         idx = on_panel_idx[i]
         output_img[idx] += (

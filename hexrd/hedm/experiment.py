@@ -69,6 +69,7 @@ class _AdapterImageSeries(ImageSeries):
     def pixel_chunks(self, row_of_frame: np.ndarray, max_pixels: int = 8_000_000,
                      threshold: float | None = None) -> Iterator[tuple[np.ndarray, ...]]:
         from scipy.sparse import csr_array
+        from hexrd.core.imageseries.baseclass import unwrap_image_series
         from hexrd.core.imageseries.imageseriesabc import ImageSeriesABC
         from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
         from hexrd.core.imageseries.process import ProcessedImageSeries
@@ -78,7 +79,7 @@ class _AdapterImageSeries(ImageSeries):
         if isinstance(self._series, ImageSeries):
             yield from self._series.pixel_chunks(row_of_frame, max_pixels, threshold)
             return
-        adapter = getattr(self._series, '_adapter', None)
+        adapter = unwrap_image_series(self._series)
         if isinstance(adapter, FrameCacheImageSeriesAdapter) and adapter._style == 'fch5':
             from concurrent.futures import ThreadPoolExecutor
             from hexrd.core.imageseries.load._fch5 import _column_reader, compact_frame
@@ -124,7 +125,7 @@ class _AdapterImageSeries(ImageSeries):
             return
 
         def sparse_frame(series: ImageSeriesABC, i: int) -> csr_array:
-            if isinstance(series, ProcessedImageSeries):
+            if type(series) is ProcessedImageSeries:
                 if any(k != series.RECT or series._opdict[k] != series._rectangle
                        for k, _ in series.oplist):
                     return csr_array(series[i])
@@ -132,12 +133,11 @@ class _AdapterImageSeries(ImageSeries):
                 for _, region in series.oplist:
                     frame = series._rectangle(frame, region)
                 return frame
-            if hasattr(series, '_adapter'):
-                return sparse_frame(series._adapter, i)
-            if isinstance(series, FrameCacheImageSeriesAdapter):
-                series._load_framelist_if_needed()
-                return series._framelist[i]
-            return csr_array(series[i])
+            adapter = unwrap_image_series(series)
+            if adapter is not series:
+                return sparse_frame(adapter, i)
+            read = getattr(series, 'sparse_frame', None)
+            return read(i) if callable(read) else csr_array(series[i])
 
         def pixels() -> Iterator[tuple[np.ndarray, np.ndarray]]:
             for i in range(len(self)):

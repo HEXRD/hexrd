@@ -15,13 +15,13 @@ from typing import Any, Callable, Iterable, Iterator, overload
 import numpy as np
 from scipy.sparse import csr_array
 
-from hexrd.core.imageseries.baseclass import ImageSeries
+from hexrd.core.imageseries.baseclass import ImageSeries, unwrap_image_series
 from hexrd.core.imageseries.imageseriesabc import RegionType
-from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
+from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, read_fch5_frame
 from hexrd.core.imageseries.load._fch5 import _column_reader, compact_frame
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm._progress import activity, check_cancelled
-from hexrd.hedm.experiment import HedmExperiment, _AdapterImageSeries
+from hexrd.hedm.experiment import HedmExperiment, ImageCache, _AdapterImageSeries
 
 
 class SparseImageSeries(ImageSeries):
@@ -67,12 +67,27 @@ class _FitImageSeries(SparseImageSeries):
     """
 
     def __init__(self, source: Any, cache_size_mb: float | None = None) -> None:
+        while isinstance(source, OmegaImageSeries):
+            source = source._adapter
+        if isinstance(source, _AdapterImageSeries):
+            source = source._series
         super().__init__(source)
-        self.frame_cache = getattr(source, '_adapter', source)
-        self._budget = None if cache_size_mb is None else int(cache_size_mb * 1024**2)
+        self.frame_cache = unwrap_image_series(source)
+        self._budget = None
+        if (cache_size_mb is not None and isinstance(self.frame_cache, FrameCacheImageSeriesAdapter)
+                and self.frame_cache._style == 'fch5'):
+            self._budget = int(cache_size_mb * 1024**2)
         self._frames: OrderedDict[int | tuple, csr_array | np.ndarray] = OrderedDict()
         self._bytes = 0
         self._lock = Lock()
+
+    @classmethod
+    def configured(cls, source: Any, cache: ImageCache) -> '_FitImageSeries':
+        return cls(source, cache.max_size_mb if cache.mode == 'lazy' else None)
+
+    @property
+    def can_index(self) -> bool:
+        return bool(self._budget) and self.dtype == np.float64
 
     def __reduce__(self) -> tuple:
         # Each spawned worker starts with an empty cache and its own HDF5 handle.
@@ -82,7 +97,8 @@ class _FitImageSeries(SparseImageSeries):
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Older pickled fit contexts stored the source and budget as a dict.
         self.__dict__.update(state)
-        self._lock = Lock()
+        megabytes = None if self._budget is None else self._budget / 1024**2
+        _FitImageSeries.__init__(self, self._adapter, megabytes)
 
     def _datasets(self) -> dict[str, Any]:
         source = getattr(self, '_source', None)
@@ -130,11 +146,9 @@ class _FitImageSeries(SparseImageSeries):
     def _frame(self, index: int, rows: np.ndarray | None = None) -> csr_array:
         index = range(len(self))[index]
         source = self.frame_cache
-        if not isinstance(source, FrameCacheImageSeriesAdapter):
-            return csr_array(self._adapter[index])
         if self._budget is None:
-            source._load_framelist_if_needed()
-            return source._framelist[index]
+            read = getattr(source, 'sparse_frame', None)
+            return read(index) if callable(read) else csr_array(self._adapter[index])
         with self._lock:
             cached = self._frames.get(index)
             if isinstance(cached, csr_array):
@@ -164,13 +178,7 @@ class _FitImageSeries(SparseImageSeries):
                 if isinstance(offsets, np.ndarray):
                     full_frame = False
                     start, stop = offsets[rows.min()], offsets[rows.max() + 1]
-            indices = group['indices'][start:stop]
-            frame = csr_array(
-                (group['data'][start:stop, 0], (indices[:, 0], indices[:, 1])),
-                shape=self.shape,
-                dtype=self.dtype,
-            )
-            frame.data.flags.writeable = False
+            frame = read_fch5_frame(group['data'], group['indices'], start, stop, self.shape, self.dtype)
             if full_frame:
                 self._remember(index, frame)
             return frame
@@ -193,24 +201,9 @@ class _FitImageSeries(SparseImageSeries):
 
 
 def fit_image_series(experiment: HedmExperiment) -> dict[str, OmegaImageSeries]:
-    result = {}
     cache = experiment.fit_grains.image_cache
-    for name, series in experiment.image_series.items():
-        source = series
-        while isinstance(source, OmegaImageSeries):
-            source = source._adapter
-        if isinstance(source, _AdapterImageSeries):
-            source = source._series
-        adapter = getattr(source, '_adapter', source)
-        lazy = (
-            isinstance(adapter, FrameCacheImageSeriesAdapter)
-            and adapter._style == 'fch5'
-            and cache.mode == 'lazy'
-        )
-        result[name] = OmegaImageSeries(
-            _FitImageSeries(source, cache.max_size_mb if lazy else None)
-        )
-    return result
+    return {name: OmegaImageSeries(_FitImageSeries.configured(series, cache))
+            for name, series in experiment.image_series.items()}
 
 
 def sample_pixels(frame: csr_array, key: tuple, *, flatten: bool = False) -> np.ndarray:
@@ -255,8 +248,9 @@ class SpotImageSeries(ImageSeries):
         super().__init__(source)
         self.path, self.offsets = path, offsets
 
-    def __reduce__(self) -> tuple:
-        return type(self), (self._adapter, self.path, self.offsets)
+    def __getstate__(self) -> dict[str, Any]:
+        # Workers reopen the pixel maps and start their own thread pool on demand.
+        return {k: v for k, v in vars(self).items() if k not in ('arrays', 'executor')}
 
     def close(self) -> None:
         pool = self.__dict__.pop('executor', None)
@@ -403,13 +397,10 @@ def indexed_frames(experiment: HedmExperiment, series: _AdapterImageSeries, rows
                    threshold: float, chunk_size: int) -> Iterator[tuple[np.ndarray, ...]]:
     """Yield map pixels and publish a single-use index for the following fit."""
     settings = experiment.fit_grains
-    adapter = getattr(series._series, '_adapter', None)
-    cut = settings.threshold
-    if (isinstance(adapter, FrameCacheImageSeriesAdapter) and adapter._style == 'fch5'
-            and isinstance(adapter._fname, (str, os.PathLike)) and series.dtype == np.float64
-            and cut is not None and 0 <= cut < threshold and settings.do_fit
-            and settings.image_cache.mode == 'lazy' and settings.image_cache.max_size_mb):
-        view = _FitImageSeries(series._series, settings.image_cache.max_size_mb)
+    view = _FitImageSeries.configured(series, settings.image_cache)
+    adapter, cut = view.frame_cache, settings.threshold
+    if (view.can_index and settings.do_fit and cut is not None and 0 <= cut < threshold
+            and isinstance(adapter._fname, (str, os.PathLike))):
         with ExitStack() as stack:
             stack.callback(view.close)
             try:
@@ -481,15 +472,7 @@ def foreground_cache(
         for name, omega in series.items():
             activity(f'{name} · {len(omega):,} frames')
             view = getattr(omega, '_adapter', None)
-            if not (
-                enabled
-                and threshold >= 0
-                and isinstance(view, _FitImageSeries)
-                and view._budget
-                and isinstance(view.frame_cache, FrameCacheImageSeriesAdapter)
-                and view.frame_cache._style == 'fch5'
-                and view.dtype == np.float64
-            ):
+            if not (enabled and threshold >= 0 and isinstance(view, _FitImageSeries) and view.can_index):
                 continue
             try:
                 if canceled and canceled():

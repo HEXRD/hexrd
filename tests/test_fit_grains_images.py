@@ -102,6 +102,24 @@ def test_cache_access_lifecycle(
             assert source.id.valid
 
 
+def test_sparse_frame_respects_custom_frame_processing(cache_file) -> None:
+    from hexrd.core.imageseries.baseclass import ImageSeries
+    from hexrd.hedm.experiment import _AdapterImageSeries
+
+    class Shifted(ImageSeries):
+        def __getitem__(self, index: int) -> np.ndarray:
+            return super().__getitem__(index) + 2
+
+    data = np.array([[[3, 0], [0, 7]]], dtype=np.uint16)
+    source = Shifted(reader(str(cache_file(data))).frame_cache)
+    np.testing.assert_array_equal(backend._FitImageSeries(source, 1)[0].toarray(), data[0] + 2)
+    mapped = _AdapterImageSeries.__new__(_AdapterImageSeries)
+    mapped._initialize('panel', source, 1)
+    ids, values, _, _ = next(mapped.pixel_chunks(np.array([0])))
+    np.testing.assert_array_equal(ids, np.arange(4))
+    np.testing.assert_array_equal(values, (data[0] + 2).ravel())
+
+
 @pytest.mark.parametrize('budget', [0.0, 1.0])
 def test_fch5_regions_match_eager_with_duplicates_and_unordered_indices(
     tmp_path, budget

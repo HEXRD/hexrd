@@ -31,7 +31,7 @@ Created on Fri Dec  9 13:05:27 2016
 @author: bernier2
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 import copy
 import logging
@@ -119,7 +119,6 @@ chi_DFLT = 0.0
 t_vec_s_DFLT = np.zeros(3)
 
 multi_ims_key = ct.shared_ims_key
-ims_classes = (ImageSeries, ProcessedImageSeries, OmegaImageSeries)
 
 buffer_key = 'buffer'
 distortion_key = 'distortion'
@@ -243,99 +242,41 @@ def chunk_instrument(instr, rects, labels, use_roi=False):
 
 
 def _parse_imgser_dict(
-    imgser_dict: Mapping[str, OmegaImageSeries | NDArray[np.float64]],
+    imgser_dict: Mapping[str, ImageSeries | np.ndarray],
     det_key: str,
-    roi: Optional[tuple[tuple[int, int], ...]] = None,
-    group: Optional[str] = None,
-) -> OmegaImageSeries | ProcessedImageSeries | NDArray[np.float64]:
+    roi: tuple[tuple[int, int], ...] | None = None,
+    group: str | None = None,
+) -> ImageSeries | np.ndarray:
+    """Return the panel image data, cropping shared input to its row and column ROI.
+
+    An exact panel key selects the entire input. Otherwise prefer the shared
+    key, then a unique key containing the panel name, then the detector group.
     """
-    Associates a dict of imageseries to the target panel(s).
-
-    Parameters
-    ----------
-    imgser_dict : dict[str, OmegaImageSeries | NDArray[np.float64]]
-        The input dict of imageseries.  Either `det_key` is in imgser_dict, or
-        the shared key is.  Entries can be an ImageSeries object or a 2- or 3-d
-        ndarray of images.
-    det_key : str
-        The target detector key.
-    roi : tuple or None, optional
-        The roi of the target images.  Format is
-            ((row_start, row_stop), (col_start, col_stop))
-        The stops are used in the normal sense of a slice. The default is None.
-    group : str or None, optional
-        The detector group name. Used as a fallback key when `det_key` is not
-        found in `imgser_dict`. The default is None.
-
-    Raises
-    ------
-    RuntimeError
-        If niether `det_key` nor the shared key is in the input imgser_dict;
-        Also, if the shared key is specified but the roi is None.
-
-    Returns
-    -------
-    ims : hexrd.core.imageseries
-        The desired imageseries object.
-
-    """
-    # grab imageseries for this detector
-    try:
-        ims = imgser_dict[det_key]
-    except KeyError:
-        matched_det_keys = [det_key in k for k in imgser_dict]
-        if multi_ims_key in imgser_dict:
-            images_in = imgser_dict[multi_ims_key]
-        elif np.any(matched_det_keys):
-            if sum(matched_det_keys) != 1:
-                raise RuntimeError(f"multiple entries found for '{det_key}'")
-            # use boolean array to index the proper key
-            # !!! these should be in the same order
-            img_keys: NDArray[np.str_] = np.asarray(list(imgser_dict.keys()))
-            matched_det_key = img_keys[matched_det_keys][0]
-            images_in = imgser_dict[matched_det_key]
+    if det_key in imgser_dict:
+        return imgser_dict[det_key]
+    if multi_ims_key in imgser_dict:
+        images = imgser_dict[multi_ims_key]
+    else:
+        matches = [key for key in imgser_dict if det_key in key]
+        if len(matches) > 1:
+            raise RuntimeError(f"multiple entries found for '{det_key}'")
+        if matches:
+            images = imgser_dict[matches[0]]
         elif group is not None and group in imgser_dict:
-            # match by detector group name
-            images_in = imgser_dict[group]
+            images = imgser_dict[group]
         else:
             raise RuntimeError(
-                f"neither '{det_key}' nor '{multi_ims_key}' found"
-                + 'in imageseries input'
+                f"neither '{det_key}' nor '{multi_ims_key}' found in imageseries input"
             )
 
-        # have images now
-        if roi is None:
-            raise RuntimeError("roi must be specified to use shared imageseries")
-
-        if isinstance(images_in, ims_classes):
-            # input is an imageseries of some kind
-            ims = ProcessedImageSeries(
-                images_in,
-                [
-                    ('rectangle', roi),
-                ],
-            )
-            if isinstance(images_in, OmegaImageSeries):
-                # if it was an OmegaImageSeries, must re-cast
-                assert isinstance(ims, ProcessedImageSeries)
-                ims = OmegaImageSeries(ims)
-        elif isinstance(images_in, np.ndarray):
-            # 2- or 3-d array of images
-            ndim = images_in.ndim
-            if ndim == 2:
-                ims = images_in[roi[0][0] : roi[0][1], roi[1][0] : roi[1][1]]
-            elif ndim == 3:
-                nrows = roi[0][1] - roi[0][0]
-                ncols = roi[1][1] - roi[1][0]
-                n_images = len(images_in)
-                ims = np.empty((n_images, nrows, ncols), dtype=images_in.dtype)
-                for i, image in images_in:  # TODO: Is this meant to be an enumerate?
-                    ims[i, :, :] = images_in[
-                        roi[0][0] : roi[0][1], roi[1][0] : roi[1][1]
-                    ]
-            else:
-                raise RuntimeError(f"image input dim must be 2 or 3; you gave {ndim}")
-    return ims
+    if roi is None:
+        raise RuntimeError("roi must be specified to use shared imageseries")
+    if isinstance(images, ImageSeries):
+        cropped = ProcessedImageSeries(images, [('rectangle', roi)])
+        return OmegaImageSeries(cropped) if isinstance(images, OmegaImageSeries) else cropped
+    if images.ndim not in (2, 3):
+        raise RuntimeError(f"image input dim must be 2 or 3; you gave {images.ndim}")
+    return images[..., slice(*roi[0]), slice(*roi[1])]
 
 
 def calc_beam_vec(azim, pola):
@@ -1751,10 +1692,9 @@ class HEDMInstrument(object):
                     patch_data = raw
                     if contains_signal and not check_only:
                         if interp == 'bilinear':
+                            sample = _bilinear_sampler(panel, xy_eval, pad_with_nans=False)
                             patch_data = np.stack([
-                                panel.interpolate_bilinear(
-                                    xy_eval, omega_image_series[i], pad_with_nans=False
-                                ).reshape(ijs[0].shape)
+                                sample(omega_image_series[i]).reshape(ijs[0].shape)
                                 for i in frame_indices
                             ])
                         peak = _spot_statistics(patch_data, raw, valid, threshold)
@@ -1897,6 +1837,15 @@ class HEDMInstrument(object):
 # =============================================================================
 # UTILITIES
 # =============================================================================
+
+
+def _bilinear_sampler(
+    panel: Detector, xy: np.ndarray, pad_with_nans: bool
+) -> Callable[[np.ndarray], np.ndarray]:
+    interpolate = panel.interpolate_bilinear
+    if getattr(interpolate, '__func__', None) is Detector.interpolate_bilinear:
+        return panel._bilinear_sampler(xy, pad_with_nans)
+    return partial(interpolate, xy, pad_with_nans=pad_with_nans)
 
 
 def _spot_frames(series: OmegaImageSeries, angles: np.ndarray) -> np.ndarray:
@@ -2396,25 +2345,13 @@ def _extract_ring_line_positions(
         else:
             ang_data = vtx_angs
 
-        prows, pcols = areas.shape
         area_fac = areas / float(native_area)
-
-        # interpolate
+        sample = _bilinear_sampler(panel, xy_eval, True) if do_interpolation else None
         if not collapse_tth:
             ims_data = []
-        for j_p in np.arange(len(images)):
-            # catch interpolation type
-            image = images[j_p]
-            if do_interpolation:
-                p_img = (
-                    panel.interpolate_bilinear(
-                        xy_eval,
-                        image,
-                    ).reshape(prows, pcols)
-                    * area_fac
-                )
-            else:
-                p_img = image[ijs[0], ijs[1]] * area_fac
+        for j_p, image in enumerate(images):
+            intensity = image[ijs] if sample is None else sample(image).reshape(areas.shape)
+            p_img = intensity * area_fac
 
             # catch flat spectrum data, which will cause
             # fitting to fail.

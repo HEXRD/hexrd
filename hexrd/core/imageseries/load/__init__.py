@@ -40,7 +40,7 @@ class ImageSeriesAdapter(ImageSeriesABC, metaclass=_RegisterAdapterClass):
         return {}
 
     @property
-    def shape(self) -> tuple[int, ...]:
+    def shape(self) -> tuple[int, ...] | np.ndarray:
         raise NotImplementedError()
 
     def option_values(self) -> dict:

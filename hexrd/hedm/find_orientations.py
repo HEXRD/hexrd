@@ -1325,6 +1325,14 @@ def _merge_duplicates(qbar: np.ndarray, qsym: np.ndarray, radius: float) -> np.n
 def write_results(results: FindOrientationsResult,
                   experiment: HedmExperiment) -> str:
     """Write standard orientation and grain files; return the analysis directory."""
+    _write_index_results(results, experiment)
+    return experiment.analysis_dir
+
+
+def _write_index_results(results: FindOrientationsResult, experiment: HedmExperiment) -> np.ndarray:
+    """Write the indexing outputs and return the grain table for immediate fitting."""
+    from hexrd.hedm.grain_data import grains_from_orientations
+
     qbar = np.atleast_2d(results.grain_orientations)
     analysis_dir = experiment.analysis_dir
     os.makedirs(analysis_dir, exist_ok=True)
@@ -1333,17 +1341,4 @@ def write_results(results: FindOrientationsResult,
     savez_compressed(
         experiment.scored_orientations_file,
         test_quaternions=results.test_orientations, score=results.completeness)
-    _write_grains_out(os.path.join(analysis_dir, 'grains.out'), qbar)
-    return analysis_dir
-
-
-def _write_grains_out(path: str, qbar: np.ndarray) -> np.ndarray:
-    """Write the shared grain-table format from scalar-first orientations."""
-    from contextlib import closing
-    from hexrd.hedm.grain_data import GrainDataWriter, grains_from_orientations
-
-    table = grains_from_orientations(qbar)
-    with closing(GrainDataWriter(filename=path)) as writer:
-        for row in table:
-            writer.dump_row([int(row[0]), *row[1:]])
-    return table
+    return grains_from_orientations(qbar, os.path.join(analysis_dir, 'grains.out'))

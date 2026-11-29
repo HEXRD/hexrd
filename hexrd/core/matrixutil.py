@@ -29,7 +29,7 @@
 import numpy as np
 
 from numpy.linalg import svd
-from numpy.typing import NDArray
+from numpy.typing import ArrayLike, NDArray
 
 
 from hexrd.core import constants
@@ -159,45 +159,26 @@ def blockSparseOfMatArray(matArray):
     return smat
 
 
-def symmToVecMV(A, scale=True):
-    """
-    convert from symmetric matrix to Mandel-Voigt vector
-    representation (JVB)
-    """
-    if scale:
-        fac = sqr2
-    else:
-        fac = 1.0
-    mvvec = np.zeros(6, dtype='float64')
-    mvvec[0] = A[0, 0]
-    mvvec[1] = A[1, 1]
-    mvvec[2] = A[2, 2]
-    mvvec[3] = fac * A[1, 2]
-    mvvec[4] = fac * A[0, 2]
-    mvvec[5] = fac * A[0, 1]
-    return mvvec
+def symmToVecMV(A: np.ndarray, scale: bool = True) -> NDArray[np.float64]:
+    """Pack a symmetric matrix in XX, YY, ZZ, YZ, XZ, XY order."""
+    fac = sqr2 if scale else 1.0
+    return np.fromiter(
+        (A[0, 0], A[1, 1], A[2, 2], fac * A[1, 2], fac * A[0, 2], fac * A[0, 1]),
+        dtype=np.float64,
+    )
 
 
-def vecMVToSymm(A, scale=True):
-    """
-    convert from Mandel-Voigt vector to symmetric matrix
-    representation (JVB)
-    """
-    A = np.atleast_1d(A).flatten()
-    if scale:
-        fac = sqr2
-    else:
-        fac = 1.0
-    symm_mat = np.zeros((3, 3), dtype='float64')
+def vecMVToSymm(A: ArrayLike, scale: bool = True) -> NDArray[np.float64]:
+    """Unpack a Mandel–Voigt vector into a symmetric 3×3 matrix."""
+    A = np.asanyarray(A).ravel()
+    fac = sqr2 if scale else 1.0
+    symm_mat = np.empty((3, 3), dtype=np.float64)
     symm_mat[0, 0] = A[0]
     symm_mat[1, 1] = A[1]
     symm_mat[2, 2] = A[2]
-    symm_mat[1, 2] = A[3] / fac
-    symm_mat[0, 2] = A[4] / fac
-    symm_mat[0, 1] = A[5] / fac
-    symm_mat[2, 1] = A[3] / fac
-    symm_mat[2, 0] = A[4] / fac
-    symm_mat[1, 0] = A[5] / fac
+    symm_mat[1, 2] = symm_mat[2, 1] = A[3] / fac
+    symm_mat[0, 2] = symm_mat[2, 0] = A[4] / fac
+    symm_mat[0, 1] = symm_mat[1, 0] = A[5] / fac
     return symm_mat
 
 

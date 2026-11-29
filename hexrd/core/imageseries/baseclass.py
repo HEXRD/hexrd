@@ -56,3 +56,10 @@ class ImageSeries(ImageSeriesABC):
             return {}
 
         return self._adapter.option_values()
+
+
+def unwrap_image_series(series: Any) -> Any:
+    """Expose the adapter only when frame reads delegate to it without processing."""
+    if isinstance(series, ImageSeries) and type(series).__getitem__ is ImageSeries.__getitem__:
+        return series._adapter
+    return series

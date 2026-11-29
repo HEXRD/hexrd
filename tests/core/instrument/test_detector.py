@@ -5,9 +5,7 @@ import numpy as np
 from hexrd.core import constants as ct
 from hexrd.core.instrument.detector import (
     Detector,
-    _fix_indices,
     _row_edge_vec,
-    _interpolate_bilinear,
     _interpolate_bilinear_in_place,
 )
 from hexrd.laue.simulation import simulate_laue_pattern_on_panel
@@ -410,13 +408,24 @@ def test_interpolate_nearest(base_detector):
     assert val_out[0] == 0.0
 
 
-def test_interpolate_bilinear(base_detector):
-    d = base_detector
-    img = np.ones((d.rows, d.cols))
+def test_interpolate_bilinear(base_detector, monkeypatch):
+    from hexrd.core.instrument.hedm_instrument import _bilinear_sampler
 
-    xy = np.array([[0.0, 0.0]])
-    val = d.interpolate_bilinear(xy, img)
-    assert val[0] == 1.0
+    d = base_detector
+    d.rows, d.cols = 6, 4
+    d.pixel_size_row = d.pixel_size_col = 1.0
+    img = np.arange(d.rows * d.cols).reshape(d.shape)
+    xy = np.array([d.corner_ul, d.corner_lr, [0, 0], [100, 100]])
+    np.testing.assert_array_equal(d.interpolate_bilinear(xy, img), [0, 23, 11.5, np.nan])
+    sample = _bilinear_sampler(d, xy, pad_with_nans=False)
+    for offset in (0, 10):
+        np.testing.assert_array_equal(
+            sample(img + offset), [offset, 23 + offset, 11.5 + offset, 0]
+        )
+    override = MagicMock(return_value=np.arange(len(xy)))
+    monkeypatch.setattr(d, "interpolate_bilinear", override)
+    assert _bilinear_sampler(d, xy, True)(img) is override.return_value
+    override.assert_called_once_with(xy, img, pad_with_nans=True)
 
 
 # --- Physics Calculations ---
@@ -474,10 +483,6 @@ def test_map_to_plane(base_detector):
 
 
 def test_utility_functions():
-    idx = np.array([-1, 0, 5, 6])
-    fixed = _fix_indices(idx, 0, 5)
-    np.testing.assert_array_equal(fixed, [0, 0, 5, 5])
-
     edges = _row_edge_vec(10, 0.1)
     assert len(edges) == 11
 
@@ -929,6 +934,11 @@ def test_calc_transmission_generic_and_phosphor():
 
 
 def test_interpolate_bilinear_single_and_multiple_points():
+    def interpolate(img, *stencil):
+        result = np.zeros(len(stencil[0]), dtype=float)
+        _interpolate_bilinear_in_place(img, *stencil, np.arange(len(result)), result)
+        return result
+
     img = np.array(
         [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=float
     )
@@ -943,7 +953,7 @@ def test_interpolate_bilinear_single_and_multiple_points():
     i_ceil = np.array([1], dtype=np.int64)
     j_ceil = np.array([1], dtype=np.int64)
 
-    res = _interpolate_bilinear(
+    res = interpolate(
         img, cc, fc, cf, ff, i_floor, j_floor, i_ceil, j_ceil
     )
     assert res.shape == (1,)
@@ -959,7 +969,7 @@ def test_interpolate_bilinear_single_and_multiple_points():
     i_ceil2 = np.array([1, 2], dtype=np.int64)
     j_ceil2 = np.array([2, 2], dtype=np.int64)
 
-    res2 = _interpolate_bilinear(
+    res2 = interpolate(
         img, cc2, fc2, cf2, ff2, i_floor2, j_floor2, i_ceil2, j_ceil2
     )
     assert res2.shape == (2,)
@@ -968,7 +978,7 @@ def test_interpolate_bilinear_single_and_multiple_points():
     np.testing.assert_allclose(res2, expected, rtol=1e-12, atol=0)
 
     # Integer detector images must not truncate the interpolated values
-    res3 = _interpolate_bilinear(
+    res3 = interpolate(
         img.astype(np.uint32), cc2, fc2, cf2, ff2, i_floor2, j_floor2, i_ceil2, j_ceil2
     )
     np.testing.assert_allclose(res3, expected, rtol=1e-12, atol=0)

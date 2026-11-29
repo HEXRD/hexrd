@@ -7,9 +7,10 @@ from hexrd.core.instrument.hedm_instrument import _parse_imgser_dict
 class TestParseImgserDictGroupFallback:
     """Test that _parse_imgser_dict falls back to the group name."""
 
-    def test_group_fallback_with_ndarray(self):
+    @pytest.mark.parametrize("shape", [(4, 5), (3, 4, 5)])
+    def test_group_fallback_with_ndarray(self, shape):
         # Image keyed by group name, not detector name
-        img = np.arange(20, dtype=np.float64).reshape(4, 5)
+        img = np.arange(np.prod(shape), dtype=np.float64).reshape(shape)
         imgser_dict = {'my_group': img}
         roi = ((1, 3), (0, 5))
 
@@ -17,7 +18,7 @@ class TestParseImgserDictGroupFallback:
             imgser_dict, det_key='det_0', roi=roi, group='my_group'
         )
 
-        expected = img[1:3, 0:5]
+        expected = img[..., 1:3, 0:5]
         np.testing.assert_array_equal(result, expected)
 
     def test_group_fallback_not_used_when_det_key_matches(self):

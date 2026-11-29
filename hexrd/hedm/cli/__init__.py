@@ -12,6 +12,24 @@ from hexrd.hedm._progress import Dashboard, quiet_progress
 logger = logging.getLogger('hexrd')
 
 
+def analysis_parser(
+    sub_parsers: argparse._SubParsersAction, name: str, description: str, *,
+    clean_help: str, epilog: str | None = None,
+) -> argparse.ArgumentParser:
+    """Register the arguments shared by indexing and fitting."""
+    parser = sub_parsers.add_parser(name, description=description, help=description, epilog=epilog)
+    parser.add_argument('yml', help='YAML configuration file')
+    parser.add_argument('--no-tui', action='store_true', help='use plain logs and exit on completion')
+    for short, flag, help_text in (
+        ('q', 'quiet', "don't report progress in terminal"),
+        ('f', 'force', 'overwrites existing analysis'),
+        ('c', 'clean', clean_help),
+        ('p', 'profile', 'runs the analysis with cProfile enabled'),
+    ):
+        parser.add_argument(f'-{short}', f'--{flag}', action='store_true', help=help_text)
+    return parser
+
+
 @contextmanager
 def _handler(handler: logging.Handler, level: int, fmt: str, datefmt: str) -> Iterator[None]:
     handler.setLevel(level)

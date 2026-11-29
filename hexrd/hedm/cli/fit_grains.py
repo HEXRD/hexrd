@@ -13,7 +13,7 @@ from typing import Any, TYPE_CHECKING
 import numpy as np
 
 from hexrd.hedm._progress import Dashboard, activity, diagnostic, stage
-from hexrd.hedm.cli import analysis_log, logger, run_cli
+from hexrd.hedm.cli import analysis_log, analysis_parser, logger, run_cli
 from hexrd.hedm.experiment import HedmExperiment
 
 if TYPE_CHECKING:
@@ -36,41 +36,32 @@ example = "hexrd fit-grains configuration.yml"
 
 
 def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
-    p = sub_parsers.add_parser('fit-grains', description=descr, help=descr)
-    p.add_argument('yml', type=str, help='YAML configuration file')
+    p = analysis_parser(sub_parsers, 'fit-grains', descr,
+                        clean_help='overwrites existing analysis, uses initial orientations')
     p.add_argument('-g', '--grains', help='comma-separated list of IDs to refine, defaults to all')
     p.add_argument('--realtime', metavar='ENDPOINT', help='fit rolling windows from an EIGER ZeroMQ stream')
     p.add_argument('--channel', help='Stream2 threshold channel (automatic for a single channel)')
     p.add_argument('--window', type=int, default=360, metavar='FRAMES', help='frames per rolling fit (default 360)')
     p.add_argument('--stride', type=int, default=100, metavar='FRAMES', help='minimum frames between rolling fits')
-    p.add_argument('--no-tui', action='store_true', help='use plain logs and exit on completion')
-    for short, name, help_text in (
-        ('q', 'quiet', "don't report progress in terminal"),
-        ('c', 'clean', 'overwrites existing analysis, uses initial orientations'),
-        ('f', 'force', 'overwrites existing analysis'),
-        ('p', 'profile', 'runs the analysis with cProfile enabled'),
-    ):
-        p.add_argument(f'-{short}', f'--{name}', action='store_true', help=help_text)
     p.set_defaults(func=execute)
 
 
 def _initial_grains(
     experiment: HedmExperiment, clean: bool, orientations: np.ndarray | None
 ) -> tuple[np.ndarray, np.ndarray | None]:
-    from hexrd.hedm.grain_data import load_grain_seeds
+    from hexrd.hedm.grain_data import grains_from_orientations, load_grain_seeds
 
     table, orientations = load_grain_seeds(experiment, clean, orientations)
     if table is not None:
         return table, orientations
-    from hexrd.hedm.find_orientations import _write_grains_out, find_orientations, write_results
-
-    path = Path(experiment.analysis_dir) / 'grains.out'
     if orientations is not None:
-        return _write_grains_out(str(path), orientations), orientations
+        return grains_from_orientations(orientations, Path(experiment.analysis_dir) / 'grains.out'), orientations
+
+    from hexrd.hedm.find_orientations import _write_index_results, find_orientations
+
     activity('Finding initial orientations')
     result = find_orientations(experiment)
-    write_results(result, experiment)
-    return np.loadtxt(path, ndmin=2).reshape(-1, 21), result.grain_orientations
+    return _write_index_results(result, experiment), result.grain_orientations
 
 
 def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) -> None:

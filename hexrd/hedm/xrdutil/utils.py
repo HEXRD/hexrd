@@ -30,7 +30,6 @@
 from concurrent.futures import Executor
 from functools import lru_cache
 from typing import Callable, Iterator, Literal, Optional, Union, Any, Sequence, overload
-from hexrd.core.material.crystallography import PlaneData
 from hexrd.core.distortion.distortionabc import DistortionABC
 
 import numba
@@ -241,7 +240,7 @@ def simulateOmeEtaMaps(
                 continue
             for axis, edges in ((1, eta), (2, omega)):
                 angles[:, axis] = rot.mapAngle(angles[:, axis], [edges[0], edges[0] + 2*np.pi])
-            angles, _ = _filter_hkls_eta_ome(reflections, angles, etaRanges, omeRanges)
+            angles = angles[_eta_omega_mask(angles, etaRanges, omeRanges)]
             rows = np.searchsorted(omega, angles[:, 2], side='right') - 1
             cols = np.searchsorted(eta, angles[:, 1], side='right') - 1
             valid = (rows >= 0) & (rows < nr) & (cols >= 0) & (cols < nc)
@@ -258,70 +257,50 @@ def _fetch_hkls_from_planedata(pd: PlaneData):
     return np.hstack(pd.getSymHKLs(withID=True)).T
 
 
+_AngleRanges = Sequence[tuple[float, float]]
+
+
+def _eta_omega_mask(
+    angles: np.ndarray, eta_ranges: _AngleRanges, omega_ranges: _AngleRanges
+) -> NDArray[np.bool_]:
+    """Select both angular coordinates, including wrapped and clockwise scan wedges."""
+    def allowed(values: np.ndarray, ranges: _AngleRanges) -> NDArray[np.bool_]:
+        if len(ranges) == 1:
+            return xfcapi.validate_angle_ranges(values, *ranges[0])
+        starts, stops = np.asarray(ranges).reshape(-1, 2).T
+        return xfcapi.validate_angle_ranges(values, starts, stops)
+
+    # A descending wedge sets the scan direction for all subsequent wedges.
+    bounds = []
+    clockwise = False
+    for start, stop in omega_ranges:
+        clockwise |= stop - start < 0
+        bounds.append((stop, start) if clockwise else (start, stop))
+    return allowed(angles[:, 1], eta_ranges) & allowed(angles[:, 2], bounds)
+
+
 @overload
-
-
 def _filter_hkls_eta_ome(
-    hkls: NDArray[np.float64],
-    angles: NDArray[np.float64],
-    eta_range: Sequence[tuple[float, float]],
-    ome_range: Sequence[tuple[float, float]],
+    hkls: np.ndarray, angles: np.ndarray, eta_range: _AngleRanges, ome_range: _AngleRanges,
     return_mask: Literal[False] = False,
-) -> tuple[NDArray[np.float64], NDArray[np.float64]]: ...
+) -> tuple[np.ndarray, np.ndarray]: ...
 
 
 @overload
+def _filter_hkls_eta_ome(
+    hkls: np.ndarray, angles: np.ndarray, eta_range: _AngleRanges, ome_range: _AngleRanges,
+    return_mask: Literal[True],
+) -> tuple[np.ndarray, np.ndarray, NDArray[np.bool_]]: ...
 
 
 def _filter_hkls_eta_ome(
-    hkls: NDArray[np.float64],
-    angles: NDArray[np.float64],
-    eta_range: Sequence[tuple[float, float]],
-    ome_range: Sequence[tuple[float, float]],
-    return_mask: Literal[True] = True,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]: ...
-
-
-def _filter_hkls_eta_ome(
-    hkls: NDArray[np.float64],
-    angles: NDArray[np.float64],
-    eta_range: Sequence[tuple[float, float]],
-    ome_range: Sequence[tuple[float, float]],
+    hkls: np.ndarray, angles: np.ndarray, eta_range: _AngleRanges, ome_range: _AngleRanges,
     return_mask: bool = False,
-) -> (
-    tuple[NDArray[np.float64], NDArray[np.float64]]
-    | tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]
-):
-    """
-    given a set of hkls and angles, filter them by the
-    eta and omega ranges
-    """
-    angMask_eta = np.zeros(len(angles), dtype=bool)
-    for etas in eta_range:
-        angMask_eta = np.logical_or(
-            angMask_eta,
-            xfcapi.validate_angle_ranges(angles[:, 1], etas[0], etas[1]),
-        )
-
-    ccw = True
-    angMask_ome = np.zeros(len(angles), dtype=bool)
-    for omes in ome_range:
-        if omes[1] - omes[0] < 0:
-            ccw = False
-        angMask_ome = np.logical_or(
-            angMask_ome,
-            xfcapi.validate_angle_ranges(angles[:, 2], omes[0], omes[1], ccw=ccw),
-        )
-
-    angMask = np.logical_and(angMask_eta, angMask_ome)
-
-    allAngs = angles[angMask, :]
-    allHKLs = np.vstack([hkls, hkls])[angMask, :]
-
-    if return_mask:
-        return allAngs, allHKLs, angMask
-    else:
-        return allAngs, allHKLs
+) -> tuple[np.ndarray, np.ndarray] | tuple[np.ndarray, np.ndarray, NDArray[np.bool_]]:
+    """Select angles and HKLs for both Bragg solutions, optionally returning their mask."""
+    mask = _eta_omega_mask(angles, eta_range, ome_range)
+    selected = angles[mask], np.vstack((hkls, hkls))[mask]
+    return (*selected, mask) if return_mask else selected
 
 
 def _dvec_to_angs(

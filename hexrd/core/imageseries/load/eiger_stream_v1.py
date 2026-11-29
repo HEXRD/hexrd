@@ -1,113 +1,97 @@
-"""HDF5 adapter class"""
+"""HDF5 recordings of EIGER detector frames."""
 
+from pathlib import Path
+from typing import Any, Iterator
 import warnings
 
 import h5py
 import numpy as np
+from scipy.sparse import csr_array, issparse, sparray, spmatrix
 
 from hexrd.core.utils.hdf5 import unwrap_h5_to_dict
-
 from ..imageseriesiter import ImageSeriesIterator
 from . import ImageSeriesAdapter
-from .eiger import decompress_frame
+from .eiger import dense, unpack_frame
 
 
 class EigerStreamV1ImageSeriesAdapter(ImageSeriesAdapter):
-
     format = 'eiger-stream-v1'
+    _first_entry = '0'
 
-    def __init__(self, fname, **kwargs) -> None:
-        if isinstance(fname, h5py.File):
-            self._h5name: str = fname.filename
-            self._h5file: h5py.File = fname
-        else:
-            self._h5name = fname
-            self._h5file = h5py.File(self._h5name, 'r')
-
+    def __init__(self, fname: str | Path | h5py.File, **kwargs: Any) -> None:
+        self._h5file = fname if isinstance(fname, h5py.File) else h5py.File(fname, 'r')
+        self._h5name = self._h5file.filename
         self._load_metadata()
 
-    def close(self):
+    def close(self) -> None:
         if self._h5file is not None:
             self._h5file.close()
             self._h5file = None
 
-    def __del__(self):
-        # !!! Note this is not ideal, as the use of __del__ is problematic.
-        #     However, it is highly unlikely that the usage of a ImageSeries
-        #     would pose a problem.  A warning will (hopefully) be emitted if
-        #     an issue arises at some point
+    def __del__(self) -> None:
         try:
             self.close()
         except Exception:
-            msg = "EigerStreamV1ImageSeriesAdapter could not close h5 file"
-            warnings.warn(msg)
+            warnings.warn(f'{type(self).__name__} could not close h5 file')
 
-    def __getitem__(self, key):
-        if isinstance(key, int):
-            idx = key
-            rest = None
-        else:
-            idx = key[0]
-            rest = key[1:]
-
-        entry = self._data_group[str(idx)]
-        d = {}
-        unwrap_h5_to_dict(entry, d)
-        data = decompress_frame(d)
-        if rest is None:
-            return data
-        else:
-            return data[rest]
-
-    def __iter__(self):
-        return ImageSeriesIterator(self)
-
-    def __len__(self):
-        return len(self._data_group)
-
-    def __getstate__(self):
+    def __getstate__(self) -> dict:
         state = self.__dict__.copy()
-        state.pop('_h5file')
-
+        del state['_h5file']
         return state
 
-    def __setstate__(self, state):
+    def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         self._h5file = h5py.File(self._h5name, 'r')
         self._load_metadata()
 
-    def _load_metadata(self):
-        self.__meta = self._get_metadata()
-
-    def _get_metadata(self):
-        d = {}
-        unwrap_h5_to_dict(self._h5file['/metadata'], d)
-        return d
+    def _load_metadata(self) -> None:
+        self._metadata: dict = {}
+        unwrap_h5_to_dict(self._h5file['metadata'], self._metadata)
 
     @property
-    def metadata(self):
-        """(read-only) Image sequence metadata
-
-        note: metadata loaded on open and allowed to be modified
-        """
-        return self.__meta
+    def metadata(self) -> dict:
+        return self._metadata
 
     @property
-    def _data_group(self):
+    def _data_group(self) -> h5py.Group:
         return self._h5file['data']
 
-    @property
-    def _first_data_entry(self):
-        return self._data_group['0']
+    def _read(self, key: str) -> np.ndarray | sparray | spmatrix:
+        entry: dict = {}
+        unwrap_h5_to_dict(self._data_group[key], entry)
+        return unpack_frame(entry)
+
+    def _frame(self, index: int) -> np.ndarray | sparray | spmatrix:
+        return self._read(str(index))
+
+    def __getitem__(self, key: int | tuple) -> np.ndarray:
+        if isinstance(key, int):
+            return dense(self._frame(key))
+        return dense(self._frame(key[0]))[key[1:]]
+
+    def sparse_frame(self, index: int) -> csr_array:
+        """Keep canonical detector counts sparse through fitting."""
+        frame = self._frame(index)
+        if issparse(frame) and frame.format == 'csr' and frame.dtype.kind in 'biu' and frame.has_canonical_format:
+            result = csr_array(frame)
+            result.eliminate_zeros()
+            return result
+        return csr_array(dense(frame))
+
+    def __iter__(self) -> Iterator[np.ndarray]:
+        return ImageSeriesIterator(self)
+
+    def __len__(self) -> int:
+        return len(self._data_group)
 
     @property
-    def dtype(self):
-        return np.dtype(self._first_data_entry['dtype'][()])
+    def dtype(self) -> np.dtype:
+        return np.dtype(self._data_group[self._first_entry]['dtype'][()])
 
     @dtype.setter
-    def dtype(self, value: np.dtype):
+    def dtype(self, value: np.dtype) -> None:
         self._dtype = value
 
     @property
-    def shape(self):
-        return tuple(self._first_data_entry['shape'][()])
+    def shape(self) -> tuple[int, ...]:
+        return tuple(self._data_group[self._first_entry]['shape'][()])

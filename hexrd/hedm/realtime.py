@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import cProfile
 from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
 from copy import copy
@@ -17,21 +18,12 @@ from threading import Event
 from time import monotonic
 
 import numpy as np
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import AliasChoices, BaseModel, Field, PositiveInt
 from scipy.sparse import csr_array
 
 from hexrd.core.imageseries.omega import OmegaImageSeries
-from hexrd.core.instrument import GrainDataWriter
 from hexrd.hedm._fit_images import SparseImageSeries, SpotImageSeries, store_frames
-from hexrd.hedm._progress import (
-    Dashboard,
-    activity,
-    check_cancelled,
-    diagnostic,
-    progress_bar,
-    report_fit,
-    stage,
-)
+from hexrd.hedm._progress import Dashboard, activity, check_cancelled, diagnostic, stage
 from hexrd.hedm.cli import analysis_log
 from hexrd.hedm.eiger_stream import Acquisition, Frame, frames
 from hexrd.hedm.experiment import HedmExperiment
@@ -42,13 +34,13 @@ from hexrd.hedm.fitgrains import (
     prepare_fit_grains,
     select_grains,
 )
-from hexrd.hedm.grain_data import GrainData, grains_from_orientations, load_grain_seeds
+from hexrd.hedm.grain_data import GrainData, GrainFit, grains_from_orientations, load_grain_seeds, write_fit_table
 
 logger = logging.getLogger(__name__)
 
 
 class RealtimeOptions(BaseModel):
-    endpoint: str = Field(min_length=1)
+    endpoint: str = Field(min_length=1, validation_alias=AliasChoices('endpoint', 'realtime'))
     window: int = Field(ge=2)
     stride: PositiveInt
     channel: str | None = None
@@ -105,9 +97,6 @@ class WindowImages(SparseImageSeries, SpotImageSeries):
         np.save(directory / 'omega.npy', [sorted(r.omega) for r in records])
         return cls(directory, shape)
 
-    def __reduce__(self) -> tuple:
-        return type(self), (Path(self.path), self.shape)
-
     def __len__(self) -> int:
         return len(self._omega)
 
@@ -159,38 +148,28 @@ def _refine_window(
     stopped: Event,
     path: Path,
 ) -> GrainData:
-    rows = np.empty((len(table), 21))
     partial_path = path.with_suffix('.partial.out')
-    with (partial_path.open('x', buffering=1) as stream,
-          closing(fit_rows(table, context, workers, rolling=True)) as results,
-          progress_bar(total=len(table), unit='grain', disable=True) as bar):
-        writer = GrainDataWriter(stream)
-        for i, result in enumerate(results):
-            check_cancelled()
-            if stopped.is_set():
-                raise KeyboardInterrupt
-            row = writer.grain_row(*result.as_tuple())
-            writer.dump_row(row)
-            rows[i] = row
-            if i == 0:
-                logger.info('First grain published to %s', partial_path.name)
-            report_fit(result.grain_id, result.completeness, result.chisq)
-            bar.update()
+
+    def fits() -> Iterator[GrainFit]:
+        with closing(fit_rows(table, context, workers, rolling=True)) as results:
+            for i, result in enumerate(results):
+                check_cancelled()
+                if stopped.is_set():
+                    raise KeyboardInterrupt
+                yield result.as_tuple()
+                if i == 0:
+                    logger.info('First grain published to %s', partial_path.name)
+
+    with partial_path.open('x', buffering=1) as stream, closing(fits()) as rows:
+        data = write_fit_table(stream, rows, len(table))
     partial_path.replace(path)
-    return GrainData.from_array(rows)
+    return data
 
 
 def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
     with stage('Configuration'):
-        options = RealtimeOptions(
-            endpoint=args.realtime,
-            window=args.window,
-            stride=args.stride,
-            channel=args.channel,
-        )
-        experiment = HedmExperiment(
-            args.yml, working_dir=os.getcwd(), load_images=False
-        )
+        options = RealtimeOptions.model_validate(vars(args))
+        experiment = HedmExperiment(args.yml, working_dir=os.getcwd(), load_images=False)
         if len(experiment.instrument.detectors) != 1 or experiment.studies:
             raise ValueError(
                 'A detector stream requires a single study and one calibrated detector'
@@ -276,11 +255,9 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
                 path.with_suffix('.out'),
             )
             temporary = path.with_suffix('.partial.npz')
-            try:
-                grains.save(temporary)
-                temporary.replace(path)
-            finally:
-                temporary.unlink(missing_ok=True)
+            stack.callback(temporary.unlink, missing_ok=True)
+            grains.save(temporary)
+            temporary.replace(path)
             published += 1
             message = f'frames {first}–{last} · {len(table)} grains · {monotonic()-snapshot[-1].received:.2f} s after arrival'
             diagnostic('Latest fit', message)
@@ -297,7 +274,7 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
             with dashboard.lock:
                 dashboard.analysis = 'Awaiting first fit'
         job: Future | None = None
-        last_submitted = -1
+        last_submitted = -options.stride
         try:
             hkls = tuple(map(tuple, projection.hkls.tolist()))
             with stage('Acquisition'):
@@ -343,10 +320,7 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
                     if (
                         job is None
                         and len(ring) == options.window
-                        and (
-                            last_submitted < 0
-                            or frame.number >= last_submitted + options.stride
-                        )
+                        and frame.number >= last_submitted + options.stride
                     ):
                         job = fitter.submit(copy_context().run, fit, tuple(ring))
                         last_submitted = frame.number

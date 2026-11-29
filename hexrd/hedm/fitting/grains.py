@@ -94,7 +94,7 @@ class GrainFitProblem:
                 measured = np.vstack((panel.distortion.apply(measured[:, :2]).T, measured[:, 2])).T
             self._panels[name] = _PanelData(
                 data.hkls, measured, np.dot(self.bmat, data.hkls), panel.rmat,
-                panel.tvec.copy(), self.instrument.chi, self.instrument.tvec.copy(),
+                panel.tvec.flatten(), self.instrument.chi, self.instrument.tvec.flatten(),
             )
         if not self._panels:
             raise ValueError('At least one measured reflection is required')
@@ -110,27 +110,24 @@ class GrainFitProblem:
         """Predict (x, y, omega) rows in the undistorted detector frame."""
         instrument = self.instrument
         rotation = xfcapi.make_rmat_of_expmap(parameters[:3])
-        centroid = parameters[3:6].reshape(3, 1)
-        stretch = mutil.vecMVToSymm(parameters[6:])
+        centroid, inverse_stretch = parameters[3:6], parameters[6:]
+        stretch = mutil.vecMVToSymm(inverse_stretch)
+        beam = instrument.beam_vector.ravel()
         wavelength = apply_correction_to_wavelength(
-            self.wavelength,
-            instrument.energy_correction,
-            instrument.tvec,
-            centroid,
+            self.wavelength, instrument.energy_correction, instrument.tvec, centroid
         )
         calculated = {}
         for name, data in self._panels.items():
-            sample = np.dot(stretch, np.dot(rotation, data.reciprocal))
-            crystal = np.dot(rotation.T, sample)
+            sample = stretch.dot(rotation.dot(data.reciprocal))
+            crystal = rotation.T.dot(sample)
             _, omega = matchOmegas(
                 data.measured, data.hkls, data.chi, rotation, self.bmat, wavelength,
-                vInv=parameters[6:], beamVec=instrument.beam_vector,
-                etaVec=instrument.eta_vector, omePeriod=omega_period,
+                vInv=inverse_stretch, beamVec=beam, etaVec=instrument.eta_vector,
+                omePeriod=omega_period,
             )
             calculated[name] = native._projectGrain(
                 crystal, omega, data.chi, data.detector_rotation, rotation,
-                data.detector_translation.ravel(), data.stage_translation.ravel(),
-                parameters[3:6], instrument.beam_vector.ravel(),
+                data.detector_translation, data.stage_translation, centroid, beam,
             )
         return calculated
 
@@ -187,7 +184,7 @@ class GrainFitProblem:
 
 
 bVec_ref, eta_ref = constants.beam_vec, constants.eta_vec
-vInv_ref = np.r_[1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
+vInv_ref = constants.identity_6x1.copy()
 
 
 def matchOmegas(
@@ -203,23 +200,22 @@ def matchOmegas(
     omePeriod: np.ndarray | list[float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Match each measured omega to the nearer oscillation-angle solution."""
-    measured = xyo_det[:, 2]
-    angles = native._grainOmegaSolutions(
-        hkls_idx.T, chi, rMat_c, bMat, wavelength, vInv_ref if vInv is None else np.ravel(vInv),
+    first, second = native._grainOmegaSolutions(
+        hkls_idx.T, chi, rMat_c, bMat, wavelength,
+        vInv_ref if vInv is None else np.ravel(vInv),
         np.ravel(beamVec), np.ravel(etaVec),
     )
-    if np.any(np.isnan(angles[0])):
-        invalid = np.flatnonzero(np.isnan(angles[0][:, 0]))
+    if np.isnan(first).any():
+        invalid = np.flatnonzero(np.isnan(first[:, 0]))
         families = ''.join('%d  %d  %d\n' % tuple(hkls_idx[:, i]) for i in invalid)
         raise RuntimeError(
             'Infeasible parameters for hkls:\n'
             + families
             + 'you may need to deselect this hkl family.'
         )
-    first, second = (angles[i][:, 2] for i in (0, 1))
-    if omePeriod is not None:
-        measured = rotations.mapAngle(measured, omePeriod)
-        first, second = rotations.mapAngle([first, second], omePeriod)
+    measured, first, second = xyo_det[:, 2], first[:, 2], second[:, 2]
     if measured.shape != first.shape:
         measured, first, second = np.broadcast_arrays(measured, first, second)
+    if omePeriod is not None:
+        measured, first, second = rotations.mapAngle((measured, first, second), omePeriod)
     return native._closestOmegas(measured, first, second)

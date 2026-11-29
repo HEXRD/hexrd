@@ -9,9 +9,9 @@ from threading import Lock
 import h5py
 import numpy as np
 from numpy.typing import NDArray
-from typing import Any
+from typing import Any, Never, overload
 import yaml
-from scipy.sparse import csr_array
+from scipy.sparse import csr_array, sparray
 
 from . import ImageSeriesAdapter, RegionType
 from ..imageseriesiter import ImageSeriesIterator
@@ -24,37 +24,26 @@ from concurrent.futures import ThreadPoolExecutor
 
 
 class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
-    """collection of images in HDF5 format"""
+    """A sequence of sparse frames stored in an NPZ, FCH5 or YAML-described cache."""
 
     format = 'frame-cache'
 
-    def __init__(self, fname, style='npz', **kwargs):
-        """Constructor for frame cache image series
-
-        *fname* - filename of the yml file
-        *kwargs* - keyword arguments (none required)
-        """
+    def __init__(self, fname: str | os.PathLike | h5py.Group, style: str = 'npz', **kwargs: Any) -> None:
         self._fname = fname
         # Optional group path when reading 'fch5' from an already-open file.
         self._path = kwargs.get('path')
-        self._framelist = []
+        self._framelist: list[csr_array] = []
         self._framelist_was_loaded = False
         self._load_framelist_lock = Lock()
-        # TODO extract style from filename ?
         self._style = style.lower()
-
-        ncpus = multiprocessing.cpu_count()
-        self._max_workers = kwargs.get('max_workers', ncpus)
-
-        if self._style in ('yml', 'yaml', 'test'):
-            self._from_yml = True
+        self._max_workers = kwargs.get('max_workers', multiprocessing.cpu_count())
+        self._from_yml = self._style in ('yml', 'yaml', 'test')
+        if self._from_yml:
             self._load_yml()
-        elif self._style == "npz":
-            self._from_yml = False
-            self._load_cache()
-        elif self._style == "fch5":
-            self._from_yml = False
-            self._load_cache()
+        elif self._style == 'npz':
+            self._load_cache_npz()
+        elif self._style == 'fch5':
+            self._load_cache_fch5()
         else:
             raise TypeError(
                 f"Unknown style format for loading data: {style}."
@@ -69,14 +58,8 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
         self._cache = datad['file']
         self._nframes: int = datad['nframes']
         self._shape: tuple[int, ...] = tuple(datad['shape'])
-        self._dtype: np.dtype = np.dtype(datad['dtype'])
+        self._dtype: np.dtype | None = np.dtype(datad['dtype'])
         self._meta: dict[str, NDArray[Any]] = yamlmeta(d['meta'], path=self._cache)
-
-    def _load_cache(self):
-        if self._style == 'fch5':
-            self._load_cache_fch5()
-        else:
-            self._load_cache_npz()
 
     def _fch5_group_cm(self) -> contextlib.AbstractContextManager:
         """Context manager yielding the h5py group holding the fch5 data.
@@ -89,17 +72,13 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
             return contextlib.nullcontext(group)
         return h5py.File(self._fname, "r")
 
-    def _load_cache_fch5(self):
+    def _load_cache_fch5(self) -> None:
         with self._fch5_group_cm() as file:
-            if 'HEXRD_FRAMECACHE_VERSION' not in file.attrs.keys():
-                raise NotImplementedError(
-                    "Unsupported file. " "HEXRD_FRAMECACHE_VERSION " "is missing!"
-                )
+            if 'HEXRD_FRAMECACHE_VERSION' not in file.attrs:
+                raise NotImplementedError("Unsupported file. HEXRD_FRAMECACHE_VERSION is missing!")
             version = file.attrs.get('HEXRD_FRAMECACHE_VERSION', 0)
             if version != 1:
-                raise NotImplementedError(
-                    "Framecache version is not " f"supported: {version}"
-                )
+                raise NotImplementedError(f"Framecache version is not supported: {version}")
 
             self._shape = file["shape"][()]
             self._nframes = file["nframes"][()]
@@ -107,106 +86,53 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
             self._meta = {}
             unwrap_h5_to_dict(file["metadata"], self._meta)
 
-    def _load_cache_npz(self):
+    def _load_cache_npz(self) -> None:
         with np.load(self._fname) as arrs:
-            self._load_cache_npz_arrays(arrs)
+            self._nframes = int(arrs['nframes'])
+            self._shape = tuple(int(x) for x in arrs['shape'])
+            descriptor = arrs['dtype']
+            self._dtype = np.dtype(str(descriptor) if descriptor.dtype.kind == 'U'
+                                   else descriptor.tobytes().decode())
+            reserved = {'nframes', 'shape', 'dtype'}
+            reserved.update(f'{i}_{s}' for i in range(self._nframes) for s in ('row', 'col', 'data'))
+            self._meta = {k: arrs[k] for k in arrs.keys() if k not in reserved}
 
-    def _load_cache_npz_arrays(self, arrs: np.lib.npyio.NpzFile) -> None:
-        self._nframes = int(arrs["nframes"])
-        self._shape = tuple(int(x) for x in arrs["shape"])
-
-        array_dtype: np.dtype[Any] = arrs["dtype"].dtype
-
-        if array_dtype.type is np.str_:
-            dtype_str: str = str(arrs["dtype"])
-        else:
-            dtype_str = arrs["dtype"].tobytes().decode()
-
-        self._dtype = np.dtype(dtype_str)
-
-        reserved = {
-            "nframes",
-            "shape",
-            "dtype",
-            *{f"{i}_{s}" for i in range(self._nframes) for s in ("row", "col", "data")},
-        }
-
-        self._meta = {k: arrs[k] for k in arrs.keys() if k not in reserved}
-
-    def _load_framelist(self):
-        """load into list of csr sparse matrices"""
+    def _load_framelist(self) -> list[csr_array]:
+        shape, dtype = tuple(self.shape), self.dtype
+        path = str(self._fname)
         if self._style == 'fch5':
-            self._load_framelist_fch5()
-        else:
-            self._load_framelist_npz()
+            workers = int(self._max_workers)
+            if isinstance(self._fname, h5py.Group):
+                with self._fch5_group_cm() as group:
+                    return _read_framecache_fch5_group(group, len(self), shape, dtype, workers)
+            return _load_framecache_fch5(path, len(self), shape, dtype, workers, *_stat_identity(path))
 
-    def _load_framelist_fch5(self):
-        if isinstance(self._fname, h5py.Group):
-            # Reading from an already-open group (e.g. a state file).
-            with self._fch5_group_cm() as group:
-                self._framelist = _read_framecache_fch5_group(
-                    group,
-                    int(self._nframes),
-                    tuple(self._shape),
-                    self._dtype,
-                    int(self._max_workers),
-                )
-            return
-
-        # Perform a memoized load, so that if multiple imageseries are
-        # utilizing the same file, they can all share the same csr matrices
-        mtime_ns, size = _stat_identity(str(self._fname))
-        self._framelist = _load_framecache_fch5(
-            filepath=str(self._fname),
-            num_frames=int(self._nframes),
-            shape=tuple(self._shape),
-            dtype=self._dtype,
-            max_workers=int(self._max_workers),
-            mtime_ns=mtime_ns,
-            size=size,
-        )
-
-    def _load_framelist_npz(self):
         if self._from_yml:
-            bpath = os.path.dirname(self._fname)
-            if os.path.isabs(self._cache):
-                cachepath = self._cache
-            else:
-                cachepath = os.path.join(bpath, self._cache)
-            filepath = cachepath
-        else:
-            filepath = self._fname
-
-        # Perform a memoized load, so that if multiple imageseries are
-        # utilizing the same file, they can all share the same csr matrices
-        mtime_ns, size = _stat_identity(str(filepath))
-        self._framelist = _load_framecache_npz(
-            filepath=str(filepath),
-            num_frames=int(self._nframes),
-            shape=tuple(self._shape),
-            dtype=self._dtype,
-            mtime_ns=mtime_ns,
-            size=size,
+            path = os.path.join(os.path.dirname(path), self._cache)
+        mtime_ns, size = _stat_identity(path)
+        return _load_framecache_npz(
+            filepath=str(path), num_frames=len(self), shape=shape, dtype=dtype,
+            mtime_ns=mtime_ns, size=size,
         )
+
+    def sparse_frame(self, index: int) -> csr_array:
+        """Read one CSR frame, sharing the frame list between accesses."""
+        if not self._framelist_was_loaded:
+            with self._load_framelist_lock:
+                if not self._framelist_was_loaded:
+                    self._framelist = self._load_framelist()
+                    self._framelist_was_loaded = True
+        return self._framelist[index]
 
     def get_region(self, frame_idx: int, region: RegionType) -> np.ndarray:
-        self._load_framelist_if_needed()
-        csr_frame = self._framelist[frame_idx]
-        r = region
-        return csr_frame[r[0][0] : r[0][1], r[1][0] : r[1][1]].toarray()
+        return self.sparse_frame(frame_idx)[slice(*region[0]), slice(*region[1])].toarray()
 
     @property
-    def metadata(self):
-        """(read-only) Image sequence metadata"""
+    def metadata(self) -> dict[str, Any]:
         return self._meta
 
-    def load_metadata(self, indict):
-        """(read-only) Image sequence metadata
-
-        Currently returns none
-        """
-        # TODO: Remove this. Currently not used;
-        # saved temporarily for np.array trigger
+    def load_metadata(self, indict: dict[str, Any]) -> dict[str, Any]:
+        """Resolve legacy array references in cache metadata."""
         metad = {}
         for k, v in list(indict.items()):
             if v == '++np.array':
@@ -218,73 +144,50 @@ class FrameCacheImageSeriesAdapter(ImageSeriesAdapter):
         return metad
 
     @property
-    def dtype(self):
+    def dtype(self) -> np.dtype | None:
         return self._dtype
 
     @dtype.setter
-    def dtype(self, value: np.dtype):
+    def dtype(self, value: np.dtype | None) -> None:
         self._dtype = value
 
     @property
-    def shape(self):
+    def shape(self) -> tuple[int, ...] | np.ndarray:
         return self._shape
 
-    def _load_framelist_if_needed(self):
-        if not self._framelist_was_loaded:
-            # Only one thread should load the framelist.
-            # Acquire the lock for loading the framelist.
-            with self._load_framelist_lock:
-                # It is possible that another thread already loaded
-                # the framelist by the time this lock was acquired.
-                # Check again.
-                if not self._framelist_was_loaded:
-                    self._load_framelist()
-                    self._framelist_was_loaded = True
+    @overload
+    def __getitem__(self, key: int) -> np.ndarray: ...
 
-    def __getitem__(self, key):
-        self._load_framelist_if_needed()
-        if not isinstance(key, int):
-            # Extract only what we need from the sparse array
-            # using fancy indexing before we convert it to a
-            # numpy array.
-            mat = self._framelist[key[0]]
-            if len(key) == 3:
-                # This is definitely used frequently and needs to
-                # be performant.
-                ind1 = key[1]
-                ind2 = key[2]
-                return mat[ind1.ravel(), ind2.ravel()].reshape(ind1.shape)
-            elif len(key) == 2:
-                # Not sure if this will actually be used.
-                return mat[key[1]].toarray()
+    @overload
+    def __getitem__(self, key: slice) -> Never: ...
 
+    @overload
+    def __getitem__(self, key: Any) -> np.ndarray | sparray: ...
+
+    def __getitem__(self, key: Any) -> np.ndarray | sparray:
+        if isinstance(key, int):
+            return self.sparse_frame(key).toarray()
+        frame = self.sparse_frame(key[0])
+        if len(key) == 3:
+            rows, cols = key[1], key[2]
+            return frame[rows.ravel(), cols.ravel()].reshape(rows.shape)
+        if len(key) == 2:
+            return frame[key[1]].toarray()
         return self._framelist[key].toarray()
 
-    def __iter__(self):
+    def __iter__(self) -> ImageSeriesIterator:
         return ImageSeriesIterator(self)
 
-    # @memoize
-    def __len__(self):
+    def __len__(self) -> int:
         return self._nframes
 
-    def __getstate__(self):
-        # Remove any non-pickleable attributes
-        to_remove = [
-            '_load_framelist_lock',
-        ]
-
-        # Make a copy of the dict to modify
+    def __getstate__(self) -> dict[str, Any]:
         state = self.__dict__.copy()
-
-        # Remove them
-        for attr in to_remove:
-            state.pop(attr)
-
+        state.pop('_load_framelist_lock', None)
         return state
 
-    def __setstate__(self, state):
+    def __setstate__(self, state: dict[str, Any]) -> None:
         self.__dict__.update(state)
-        # initialize lock after un-pickling
         self._load_framelist_lock = Lock()
 
 
@@ -315,37 +218,42 @@ def _load_framecache_npz(
     filepath: str,
     num_frames: int,
     shape: tuple[int, int],
-    dtype: np.dtype,
+    dtype: np.dtype | None,
     mtime_ns: int = 0,
     size: int = 0,
 ) -> list[csr_array]:
 
-    framelist = []
     with np.load(filepath) as arrs:
-        for i in range(num_frames):
-            row = arrs[f"{i}_row"]
-            col = arrs[f"{i}_col"]
-            data = arrs[f"{i}_data"]
-            frame = csr_array((data, (row, col)), shape=shape, dtype=dtype)
-
-            # Make the data unwriteable, so we can be sure it won't be modified
-            frame.data.flags.writeable = False
-
-            framelist.append(frame)
-
-    return framelist
+        return [
+            _readonly_frame(arrs[f"{i}_data"], arrs[f"{i}_row"], arrs[f"{i}_col"], shape, dtype)
+            for i in range(num_frames)
+        ]
 
 
-# This is memoized so that if multiple imageseries are sharing the
-# same file (such as 32 subpanel Eiger), all of the imageseries can
-# share the same sparse matrices. `mtime_ns` and `size` are part of the cache
-# key only (so re-saving the file invalidates the entry); they are not used.
+def _readonly_frame(
+    values: np.ndarray, rows: np.ndarray, cols: np.ndarray,
+    shape: tuple[int, int], dtype: np.dtype | None,
+) -> csr_array:
+    """Coalesce pixels in the source dtype and protect data shared by cached frames."""
+    frame = csr_array((values, (rows, cols)), shape=shape, dtype=dtype)
+    frame.data.flags.writeable = False
+    return frame
+
+
+def read_fch5_frame(
+    data: h5py.Dataset, indices: h5py.Dataset, start: int, stop: int,
+    shape: tuple[int, int], dtype: np.dtype | None,
+) -> csr_array:
+    coords = indices[start:stop]
+    return _readonly_frame(data[start:stop, 0], coords[:, 0], coords[:, 1], shape, dtype)
+
+
 @functools.lru_cache(maxsize=2)
 def _load_framecache_fch5(
     filepath: str,
     num_frames: int,
     shape: tuple[int, int],
-    dtype: np.dtype,
+    dtype: np.dtype | None,
     max_workers: int,
     mtime_ns: int = 0,
     size: int = 0,
@@ -360,33 +268,16 @@ def _read_framecache_fch5_group(
     file: h5py.Group,
     num_frames: int,
     shape: tuple[int, int],
-    dtype: np.dtype,
+    dtype: np.dtype | None,
     max_workers: int,
 ) -> list[csr_array]:
     """Read a frame cache from an open h5py group (file root or sub-group)."""
-    framelist = [None] * num_frames
+    bounds = file['frame_ids'][()].reshape(-1)
+    data, indices = file['data'], file['indices']
 
-    frame_id = file["frame_ids"]
-    data = file["data"]
-    indices = file["indices"]
-
-    def read_list_arrays_method_thread(i: int) -> None:
-        frame_data = data[frame_id[2 * i] : frame_id[2 * i + 1]]
-        frame_indices = indices[frame_id[2 * i] : frame_id[2 * i + 1]]
-        row = frame_indices[:, 0]
-        col = frame_indices[:, 1]
-        mat_data = frame_data[:, 0]
-        frame = csr_array((mat_data, (row, col)), shape=shape, dtype=dtype)
-
-        # Make the data unwriteable, so we can be sure it won't be modified
-        frame.data.flags.writeable = False
-
-        framelist[i] = frame
+    def read(i: int) -> csr_array:
+        start, stop = bounds[2 * i : 2 * i + 2]
+        return read_fch5_frame(data, indices, start, stop, shape, dtype)
 
     with ThreadPoolExecutor(max_workers) as executor:
-        # Evaluate the results via `list()`, so that if an exception is
-        # raised in a thread, it will be re-raised and visible to the
-        # user.
-        list(executor.map(read_list_arrays_method_thread, range(num_frames)))
-
-    return framelist
+        return list(executor.map(read, range(num_frames)))

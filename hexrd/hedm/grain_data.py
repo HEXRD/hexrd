@@ -5,8 +5,9 @@ from __future__ import annotations
 from contextlib import closing
 from dataclasses import fields
 from functools import cached_property
+from io import IOBase
 from pathlib import Path
-from typing import Sequence
+from typing import Iterable, Sequence
 
 import numpy as np
 from pydantic.dataclasses import dataclass
@@ -103,6 +104,17 @@ class GrainData:
         return type(self)(**{f.name: getattr(self, f.name)[keep] for f in fields(self)})
 
 
+def write_fit_table(path: Path | IOBase, fits: Iterable[GrainFit], count: int) -> GrainData:
+    """Publish each fit as it arrives and retain the same rows for NPZ output."""
+    table = np.empty((count, 21))
+    with closing(GrainDataWriter(path)) as writer:
+        for target, fit in zip(table, fits, strict=True):
+            row = writer.grain_row(*fit)
+            writer.dump_row(row)
+            target[:] = row
+    return GrainData.from_array(table)
+
+
 def write_results(
     fit_results: Sequence[GrainFit],
     experiment: HedmExperiment,
@@ -114,13 +126,8 @@ def write_results(
     directory.mkdir(parents=True, exist_ok=True)
     for name in experiment.instrument.detectors:
         (directory / name).mkdir(exist_ok=True)
-    table = np.zeros((len(fit_results), 21))
-    with closing(GrainDataWriter(directory / grains_filename)) as writer:
-        for i, result in enumerate(fit_results):
-            row = writer.grain_row(*result)
-            writer.dump_row(row)
-            table[i] = row
-    GrainData.from_array(table).save(directory / grains_npz)
+    data = write_fit_table(directory / grains_filename, fit_results, len(fit_results))
+    data.save(directory / grains_npz)
 
 
 def load_grain_seeds(
@@ -140,8 +147,8 @@ def load_grain_seeds(
     return None, orientations
 
 
-def grains_from_orientations(quaternions: np.ndarray) -> np.ndarray:
-    """Build a standard (n, 21) grain table from quaternion columns (4, n)."""
+def grains_from_orientations(quaternions: np.ndarray, path: str | Path | None = None) -> np.ndarray:
+    """Build a standard grain table from quaternion columns, optionally writing its text file."""
     quaternions = np.asarray(quaternions)
     if quaternions.ndim != 2 or quaternions.shape[0] != 4:
         raise ValueError('Orientations must have shape (4, n)')
@@ -149,6 +156,10 @@ def grains_from_orientations(quaternions: np.ndarray) -> np.ndarray:
     table[:, 0] = np.arange(len(table))
     table[:, 1] = 1.0
     table[:, 9:12] = 1.0
-    for row, quaternion in zip(table, quaternions.T):
-        row[3:6] = 2 * np.arccos(quaternion[0]) * xfcapi.unit_vector(quaternion[1:])
+    if len(table):
+        table[:, 3:6] = 2 * np.arccos(quaternions[0, :, None]) * xfcapi.unit_vector(quaternions[1:].T)
+    if path is not None:
+        with closing(GrainDataWriter(path)) as writer:
+            for row in table:
+                writer.dump_row([int(row[0]), *row[1:]])
     return table

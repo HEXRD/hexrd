@@ -11,7 +11,7 @@ import numpy as np
 from hexrd.hedm.experiment import HedmExperiment
 from hexrd.hedm.find_orientations import find_orientations, write_results
 from hexrd.hedm._progress import Dashboard, stage
-from hexrd.hedm.cli import analysis_log, logger, run_cli
+from hexrd.hedm.cli import analysis_log, analysis_parser, logger, run_cli
 
 descr = 'Process rotation image series to find grain orientations'
 example = """
@@ -20,29 +20,11 @@ examples:
 """
 
 
-def configure_parser(sub_parsers):
-    p = sub_parsers.add_parser(
-        'find-orientations', description=descr, help=descr,
-        epilog='Interactive terminals show a live stage dashboard; redirected '
-               'output uses plain logs.',
-    )
-    p.add_argument('yml', type=str, help='YAML configuration file')
-    p.add_argument('--no-tui', action='store_true',
-                   help='use plain logs and exit on completion (for batch runs)')
-    p.add_argument(
-        '-q', '--quiet',
-        action='store_true',
-        help="don't report progress in terminal",
-    )
-    p.add_argument(
-        '-f', '--force',
-        action='store_true',
-        help='overwrites existing analysis',
-    )
-    p.add_argument(
-        '-c', '--clean',
-        action='store_true',
-        help='overwrites existing analysis, including cached eta-omega maps',
+def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
+    p = analysis_parser(
+        sub_parsers, 'find-orientations', descr,
+        clean_help='overwrites existing analysis, including cached eta-omega maps',
+        epilog='Interactive terminals show a live stage dashboard; redirected output uses plain logs.',
     )
     p.add_argument(
         '--hkls',
@@ -52,11 +34,6 @@ def configure_parser(sub_parsers):
         help="""\
           list hkl entries in the materials file to use for fitting;
           if None, defaults to list specified in the yml file""",
-    )
-    p.add_argument(
-        '-p', '--profile',
-        action='store_true',
-        help='runs the analysis with cProfile enabled',
     )
     p.add_argument(
         '--study',
