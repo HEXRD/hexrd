@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -9,12 +10,12 @@ from hexrd.hedm.fitgrains import fit_grains
 
 
 @pytest.fixture
-def single_ge_path(example_repo_path):
+def single_ge_path(example_repo_path: Path) -> Path:
     return example_repo_path / 'NIST_ruby' / 'single_GE'
 
 
 @pytest.fixture
-def single_ge_include_path(single_ge_path):
+def single_ge_include_path(single_ge_path: Path) -> Path:
     return single_ge_path / 'include'
 
 
@@ -24,26 +25,28 @@ def grains_reference_file_path(single_ge_path: Path) -> Path:
 
 
 @pytest.fixture(params=['file', 'objects'])
-def test_config(single_ge_include_path: Path, request, monkeypatch) -> HedmExperiment:
-    experiment = HedmExperiment(str(single_ge_include_path / 'ruby_config.yml'))
+def load_ruby(
+    single_ge_include_path: Path, request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch,
+) -> Callable[..., HedmExperiment]:
     monkeypatch.chdir(single_ge_include_path)
-    if request.param == 'objects':
-        experiment = HedmExperiment.from_objects(
+
+    def load(filename: str, study: int | None = None) -> HedmExperiment:
+        experiment = HedmExperiment(str(single_ge_include_path / filename), study=study)
+        if request.param == 'file':
+            return experiment
+        return HedmExperiment.from_objects(
             experiment.instrument,
             experiment.image_series,
             experiment.get_active_material()._material.planeData,
             experiment.config,
         )
-    return experiment
+
+    return load
 
 
 def test_fit_grains(
-    test_config,
-    grains_reference_file_path,
-    monkeypatch,
-    test_data_dir,
-):
-
+    load_ruby: Callable[..., HedmExperiment], grains_reference_file_path: Path, test_data_dir: Path,
+) -> None:
     grains_table = np.loadtxt(grains_reference_file_path, ndmin=2)
     # Capture of the pre-refactor workflow at c40a4ab6. The old fitter mutated
     # grains_table, so comparing a view of it with the fit was a tautology.
@@ -52,7 +55,7 @@ def test_fit_grains(
         expected = baseline['fitted']
     initial = grains_table.copy()
     gresults = fit_grains(
-        test_config,
+        load_ruby('ruby_config.yml'),
         grains_table,
         write_spots_files=False,
     )
@@ -64,39 +67,41 @@ def test_fit_grains(
 
 @pytest.mark.parametrize('workers', [1, 2])
 def test_fit_grains_noncontiguous_ids(
-    test_config: HedmExperiment,
+    load_ruby: Callable[..., HedmExperiment],
     grains_reference_file_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     workers: int,
     test_data_dir: Path,
 ) -> None:
-    test_config.max_workers = workers
+    # The 1.00 Å study uses the same frames and both tolerance passes with fewer HKLs.
+    experiment = load_ruby('cstudy.yml', study=2)
+    experiment.max_workers = workers
     reference = np.loadtxt(grains_reference_file_path, ndmin=2)[0]
     table = np.vstack([reference, reference])
     table[:, 0] = [7, 3]
     table[0, 3:6] = 0  # A decoy orientation distinguishes the two rows.
 
-    for selection in (None, [3]):
+    expected = np.loadtxt(test_data_dir / 'fit_grains_pipeline/ruby_d1p00.txt')
+    for selection, grain_ids in ((None, [7, 3]), ([3], [3]), ([3, 7, 3], [7, 3])):
         results = fit_grains(
-            test_config, table.copy(), ids_to_refine=selection, write_spots_files=False
+            experiment, table.copy(), ids_to_refine=selection, write_spots_files=False
         )
-        assert [row[0] for row in results] == ([7, 3] if selection is None else [3])
-        with np.load(test_data_dir / 'fit_grains_pipeline/ruby.npz') as expected:
+        assert [row[0] for row in results] == grain_ids
+        for grain_id, completeness, chisq, parameters in results:
             np.testing.assert_allclose(
-                results[-1][-1], expected['fitted'][0, 3:15], rtol=1e-10, atol=1e-12
+                np.r_[completeness, chisq, parameters], expected[0 if grain_id == 7 else 1],
+                rtol=1e-10, atol=1e-12,
             )
 
 
 def test_fit_grains_return_pull_spots_data(
-    test_config: HedmExperiment,
+    load_ruby: Callable[..., HedmExperiment],
     grains_reference_file_path: Path,
-    monkeypatch,
 ) -> None:
 
     grains_table: np.ndarray = np.loadtxt(grains_reference_file_path, ndmin=2)
 
     result = fit_grains(
-        test_config,
+        load_ruby('ruby_config.yml'),
         grains_table,
         write_spots_files=False,
         return_pull_spots_data=True,
@@ -129,7 +134,7 @@ def test_fit_grains_return_pull_spots_data(
 
 
 def test_fit_grains_spawn(
-    test_config: HedmExperiment,
+    load_ruby: Callable[..., HedmExperiment],
     grains_reference_file_path: Path,
     test_data_dir: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -138,11 +143,12 @@ def test_fit_grains_spawn(
     from hexrd.hedm import fitgrains
 
     monkeypatch.setattr(fitgrains.constants, 'mp_context', mp.get_context('spawn'))
-    test_config.max_workers = 2
+    experiment = load_ruby('ruby_config.yml')
+    experiment.max_workers = 2
     table = np.repeat(np.loadtxt(grains_reference_file_path, ndmin=2), 2, axis=0)
     table[:, 0] = [7, 3]
     children = {p.pid for p in mp.active_children()}
-    fits = fit_grains(test_config, table, write_spots_files=False)
+    fits = fit_grains(experiment, table, write_spots_files=False)
     assert [r[0] for r in fits] == [7, 3]
     with np.load(test_data_dir / 'fit_grains_pipeline/ruby.npz') as reference:
         for row in fits:
@@ -154,7 +160,8 @@ def test_fit_grains_spawn(
 
 @pytest.mark.parametrize('initial_source', ['estimate', 'accepted', 'indexing'])
 def test_cli_initialization_profile_and_overwrite(
-    test_config, grains_reference_file_path, tmp_path, monkeypatch, initial_source
+    load_ruby: Callable[..., HedmExperiment], grains_reference_file_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, initial_source: str,
 ) -> None:
     from dataclasses import replace
     from types import SimpleNamespace
@@ -164,7 +171,7 @@ def test_cli_initialization_profile_and_overwrite(
     from hexrd.hedm import fitgrains as fg
     from hexrd.hedm.grain_data import GrainData
 
-    experiment = test_config
+    experiment = load_ruby('ruby_config.yml')
     experiment.studies = []
     experiment.analysis_dir = str(tmp_path)
     experiment.config['new_file_placement'] = True

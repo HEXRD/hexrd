@@ -16,44 +16,45 @@ from hexrd.wppf.texture import HarmonicModel, MarchDollaseModel
 from hexrd.rotations import quatOfAngleAxis, rotMatOfQuat
 
 
-@pytest.fixture
+@pytest.fixture(scope='module')
 def texture_examples_path(example_repo_path: Path) -> Path:
     return Path(example_repo_path) / 'tests/wppf/texture'
 
 
-@pytest.fixture
+@pytest.fixture(scope='module')
 def texture_instrument(texture_examples_path: Path) -> HEDMInstrument:
     filepath = texture_examples_path / 'config.hexrd'
     with h5py.File(filepath) as f:
         return HEDMInstrument(f)
 
 
-@pytest.fixture
-def texture_img_dict(
-    texture_examples_path: Path,
-    texture_instrument: HEDMInstrument,
-) -> dict[str : np.ndarray]:
+@pytest.fixture(scope='module')
+def texture_spectra(
+    texture_examples_path: Path, texture_instrument: HEDMInstrument,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Project the same detector exposures once for all texture models."""
+    images = {}
+    for name in texture_instrument.detectors:
+        with Image.open(texture_examples_path / f'{name}.tiff') as image:
+            images[name] = np.array(image)
+
+    polar = PolarView(
+        (2, 40), texture_instrument, eta_min=-180.0, eta_max=180.0,
+        pixel_size=(0.05, 0.1), cache_coordinate_map=True,
+    )
+    view = polar.warp_image(images, pad_with_nans=True, do_interpolation=True)
+    tth = np.degrees(polar.angular_grid[1][0, :])
+    lineout = np.nanmean(view, axis=0)
+    spectrum = np.vstack((tth[~lineout.mask], lineout.data[~lineout.mask])).T
+    binned = bin_polar_view(polar, view, azimuthal_interval=5, integration_range=1)
+    spectrum.setflags(write=False)
+    binned.setflags(write=False)
+    return spectrum, binned
+
+
+def test_wppf_texture(texture_instrument, texture_spectra, test_data_dir):
     instr = texture_instrument
-    img_dict = dict.fromkeys(instr.detectors.keys())
-    for k in img_dict:
-        path = texture_examples_path / f'{k}.tiff'
-        img_dict[k] = np.array(Image.open(path))
-    return img_dict
-
-
-def get_lineout(pv):
-    return np.nanmean(pv, axis=0)
-
-
-def test_wppf_texture(texture_instrument, texture_img_dict, test_data_dir):
-    # get the basic hexrd objects
-    # 1. instrument
-    # 2. image dictionary
-    # 3. material
-    # 4. polar view class
-
-    instr = texture_instrument
-    img_dict = texture_img_dict
+    expt_spec, pv_binned = texture_spectra
 
     q = quatOfAngleAxis(
         np.array([np.radians(22.5)]), np.atleast_2d(np.array([0, 1, 0])).T
@@ -67,43 +68,6 @@ def test_wppf_texture(texture_instrument, texture_img_dict, test_data_dir):
 
     matr = Material_Rietveld(material_obj=mat)
 
-    polar_obj = PolarView(
-        (2, 40),
-        instr,
-        eta_min=-180.0,
-        eta_max=180.0,
-        pixel_size=(0.05, 0.1),
-        cache_coordinate_map=True,
-    )
-
-    pv = polar_obj.warp_image(img_dict, pad_with_nans=True, do_interpolation=True)
-
-    ttharray = np.degrees(polar_obj.angular_grid[1][0, :])
-
-    lo_full = get_lineout(pv)
-
-    '''now we'll subdivide the generate polar view image
-    using coarser binning. as a start, we will subdivide
-    in steps of 5 degrees. The integrated intensity will
-    be given by a sum of +/- 1 degree around each 5 degree
-    azimuthal angle
-    '''
-    # define constants
-    azimuthal_interval = 5
-    integration_range = 1
-    pv_binned = bin_polar_view(
-        polar_obj,
-        pv,
-        azimuthal_interval,
-        integration_range,
-    )
-
-    '''generate instance of rietveld class with a texture model
-    attached to it
-    '''
-
-    # pf = get_pole_figures(instr, mat)
-
     kwargs = {
         'material': matr,
         'ssym': 'axial',
@@ -113,8 +77,6 @@ def test_wppf_texture(texture_instrument, texture_img_dict, test_data_dir):
         'sample_rmat': sample_rmat,
     }
     hm = HarmonicModel(**kwargs)
-
-    expt_spec = np.vstack((ttharray[~lo_full.mask], lo_full.data[~lo_full.mask])).T
 
     kwargs = {
         'expt_spectrum': expt_spec,
@@ -162,7 +124,7 @@ def test_wppf_texture(texture_instrument, texture_img_dict, test_data_dir):
         pv_binned,
         bvec=instr.beam_vector,
         evec=instr.eta_vector,
-        azimuthal_interval=azimuthal_interval,
+        azimuthal_interval=5,
     )
 
     R.params_vary_off()
@@ -216,25 +178,9 @@ def test_wppf_texture(texture_instrument, texture_img_dict, test_data_dir):
             assert np.allclose(d1[key], d2[key], equal_nan=True, rtol=2e-2)
 
 
-def test_wppf_march_dollase_texture(texture_instrument, texture_img_dict):
+def test_wppf_march_dollase_texture(texture_instrument, texture_spectra):
     instr = texture_instrument
-    img_dict = texture_img_dict
-
-    polar_obj = PolarView(
-        (2, 40),
-        instr,
-        eta_min=-180.0,
-        eta_max=180.0,
-        pixel_size=(0.05, 0.1),
-        cache_coordinate_map=True,
-    )
-
-    pv = polar_obj.warp_image(img_dict, pad_with_nans=True, do_interpolation=True)
-
-    ttharray = np.degrees(polar_obj.angular_grid[1][0, :])
-    lo_full = get_lineout(pv)
-
-    expt_spec = np.vstack((ttharray[~lo_full.mask], lo_full.data[~lo_full.mask])).T
+    expt_spec, _ = texture_spectra
 
     mat = Material(dmin=_angstrom(0.5), kev=_kev(instr.beam_energy))
     exc = np.zeros_like(mat.planeData.exclusions).astype(bool)
@@ -313,11 +259,11 @@ def test_wppf_march_dollase_texture(texture_instrument, texture_img_dict):
         assert np.all(vals == vals[0])
 
 
-def test_march_dollase_texture_factors(texture_instrument, texture_img_dict):
+def test_march_dollase_texture_factors(texture_instrument, texture_spectra):
     """Test that texture factors and calc_pf_rings produce correct values
     for a known P_MD, using recorded reference values."""
     instr = texture_instrument
-    img_dict = texture_img_dict
+    expt_spec, _ = texture_spectra
 
     mat = Material(dmin=_angstrom(0.5), kev=_kev(instr.beam_energy))
     exc = np.zeros_like(mat.planeData.exclusions).astype(bool)
@@ -341,17 +287,6 @@ def test_march_dollase_texture_factors(texture_instrument, texture_img_dict):
     assert np.allclose(md.texture_factors, expected_texture_factors, rtol=1e-6)
 
     # Build Rietveld to get params for calc_pf_rings
-    polar_obj = PolarView(
-        (2, 40), instr,
-        eta_min=-180.0, eta_max=180.0,
-        pixel_size=(0.05, 0.1),
-        cache_coordinate_map=True,
-    )
-    pv = polar_obj.warp_image(img_dict, pad_with_nans=True, do_interpolation=True)
-    ttharray = np.degrees(polar_obj.angular_grid[1][0, :])
-    lo_full = get_lineout(pv)
-    expt_spec = np.vstack((ttharray[~lo_full.mask], lo_full.data[~lo_full.mask])).T
-
     kwargs = {
         'expt_spectrum': expt_spec,
         'wavelength': {'XFEL': [_angstrom(instr.beam_wavelength), 1.0]},

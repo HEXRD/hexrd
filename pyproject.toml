@@ -26,10 +26,15 @@ line-length = 88
 [tool.ruff.format]
 quote-style = "preserve"
 
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
 [project.optional-dependencies]
 test = [
     "pytest",
+    "pytest-xdist",
     "coloredlogs",
+    "threadpoolctl",
 ]
 # faster frame-cache decompression (ISA-L); pure speed-up, results identical
 performance = [

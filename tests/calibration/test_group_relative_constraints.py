@@ -145,33 +145,6 @@ def test_group_relative_constraints(
 
     calibrator = make_calibrator(instr)
 
-    # Find all translations and rotation matrices relative to the
-    # first detector.
-    translation_suffixes = [
-        '_tvec_x',
-        '_tvec_y',
-        '_tvec_z',
-    ]
-    tilt_suffixes = [
-        '_euler_x',
-        '_euler_y',
-        '_euler_z',
-    ]
-
-    def detector_translation_keys(det_key: str) -> list[str]:
-        return [f'{det_key}{x}' for x in translation_suffixes]
-
-    def detector_tilt_keys(det_key: str) -> list[str]:
-        return [f'{det_key}{x}' for x in tilt_suffixes]
-
-    # Make all translations and tilts refinable.
-    for det_key in instr.detectors:
-        all_keys = detector_translation_keys(det_key) + detector_tilt_keys(
-            det_key
-        )
-        for key in all_keys:
-            calibrator.params[key].vary = True
-
     # Keep track of the original relative translations/tilts with respect
     # to the first detector. They should all vary after calibration.
     comparee_keys = {
@@ -212,9 +185,13 @@ def test_group_relative_constraints(
     orig_relative_translations = compute_relative_translations(instr)
     orig_relative_rmats = compute_relative_rmats(instr)
 
-    # FIXME: can we reduce quality to make this test faster?
-    calibration_options = {}
-    calibrator.run_calibration(calibration_options)
+    # Establish that the panels move independently when all six pose parameters
+    # vary. Forward differences save one residual evaluation per Jacobian column.
+    for panel in instr.detectors:
+        for transform in ('euler', 'tvec'):
+            for axis in 'xyz':
+                calibrator.params[f'{panel}_{transform}_{axis}'].vary = True
+    calibrator.run_calibration({'jac': '2-point'})
 
     # Find new translations and rmats
     new_relative_translations = compute_relative_translations(instr)
@@ -283,7 +260,7 @@ def test_group_relative_constraints(
         calibrator.params[tilt_name].vary = False
 
     # Run the calibration
-    calibrator.run_calibration(calibration_options)
+    calibrator.run_calibration({})
 
     # The new centers should not match
     for group in group_names:
@@ -350,7 +327,7 @@ def test_group_relative_constraints(
     }
 
     # Run the calibration
-    calibrator.run_calibration(calibration_options)
+    calibrator.run_calibration({})
 
     # The new centers should match
     for group in group_names:
@@ -437,7 +414,7 @@ def test_group_relative_constraints(
     }
 
     # Run the calibration
-    calibrator.run_calibration(calibration_options)
+    calibrator.run_calibration({})
 
     # The new centers should be different
     for group in group_names:

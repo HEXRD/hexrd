@@ -130,7 +130,7 @@ class TestFindOrientationsConfig(TestConfig):
         # HEDM calibration converts the overlay period back to degrees.
         period = np.degrees(np.radians([-0.125, 359.875]))
         for value in (period, period[::-1], [0, -360], [-0.125, np.nextafter(359.875, -np.inf)]):
-            with self.subTest(period=value):
+            with self.subTest(period=repr(value)):
                 np.testing.assert_array_equal(self._read_period(value), value)
 
     def test_omega_period_invalid(self) -> None:

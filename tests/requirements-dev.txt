@@ -1,4 +1,6 @@
 pytest
+pytest-xdist
 coloredlogs
+threadpoolctl
 coverage
 dectris-compression

@@ -91,30 +91,48 @@ def test_scoring_uses_map_omega_period(multiruby_experiment: HedmExperiment) -> 
         np.testing.assert_allclose(scores, 0.5, atol=0.01)
 
 
-def test_generate_eta_ome_maps(multiruby_experiment):
+@pytest.fixture(scope='module')
+def multiruby_polar_reference(example_repo_path: Path) -> tuple[np.ndarray, np.ndarray]:
+    """Calculate the independent full-scan histogram once for both input formats."""
     from hexrd.core import imageseries
     from hexrd.core.imageseries.omega import OmegaImageSeries
+
+    include = example_repo_path / 'NIST_ruby/multiruby_dexelas/include'
+    experiment = HedmExperiment(str(include / 'mruby_config_composite.yml'),
+                                working_dir=str(include), load_images=False)
+    experiment.max_workers = min(4, os.cpu_count() or 1)
+    plane_data = experiment.get_active_material()._material.planeData
+    settings = experiment.config['find_orientations']['orientation_maps']
+    images = experiment.config['image_series']
+    series = {spec['panel']: OmegaImageSeries(imageseries.open(
+        str(include / spec['file']), images['format'], **spec['args'])) for spec in images['data']}
+    reference, eta_edges = experiment.instrument.extract_polar_maps(
+        plane_data, series,
+        active_hkls=plane_data.getHKLID(settings['active_hkls'], master=True),
+        threshold=settings['threshold'],
+        tth_tol=experiment.active_material.two_theta_width)
+    expected = np.zeros_like(next(iter(reference.values())))
+    covered = np.zeros(expected.shape, dtype=bool)
+    for panel in reference.values():
+        measured = ~np.isnan(panel)
+        np.add(expected, panel, out=expected, where=measured)
+        covered |= measured
+    expected[~covered] = np.nan
+    expected.flags.writeable = eta_edges.flags.writeable = False
+    return expected, eta_edges
+
+
+def test_generate_eta_ome_maps(multiruby_experiment, multiruby_polar_reference):
     from hexrd.hedm.find_orientations import build_eta_omega_maps
 
     experiment = multiruby_experiment
-    material = experiment.get_active_material()
-    maps = build_eta_omega_maps(experiment, material.plane_data)
-    include = Path(experiment.config['working_dir'])
-    series = {spec['panel']: OmegaImageSeries(imageseries.open(
-        str(include / spec['file']), experiment.config['image_series']['format'],
-        **spec['args'])) for spec in experiment.config['image_series']['data']}
-    reference, eta_edges = experiment.instrument.extract_polar_maps(
-        material._material.planeData, series,
-        active_hkls=material.plane_data.master_hkl_ids[maps.ring_ids],
-        threshold=experiment.find_orientations.orientation_maps.threshold,
-        tth_tol=experiment.active_material.two_theta_width)
-    panels = np.array(list(reference.values()))
-    expected = np.nansum(panels, axis=0)
-    expected[np.isnan(panels).all(axis=0)] = np.nan
+    maps = build_eta_omega_maps(experiment, experiment.get_active_material().plane_data)
+    expected, eta_edges = multiruby_polar_reference
     np.testing.assert_array_equal(maps.ring_maps, expected)
     np.testing.assert_array_equal(maps.eta_edges, eta_edges)
 
     # Angular grids are independent of the archive's older calibration.
+    include = Path(experiment.config['working_dir'])
     with np.load(include.parent / 'results' /
                  'results_mruby_composite_hexrd06_py27_ruby_eta-ome_maps.npz') as ref:
         for actual, key in ((maps.eta_edges, 'etaEdges'),
