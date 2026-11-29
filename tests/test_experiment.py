@@ -481,7 +481,10 @@ def synthetic_config(tmp_path):
 
 
 def test_experiment_parses_synthetic_config(synthetic_config):
-    exp = HedmExperiment(str(synthetic_config))
+    from hexrd.hedm.workflow import _as_experiment
+
+    exp = _as_experiment(synthetic_config)
+    assert _as_experiment(exp) is exp
     assert list(exp.detectors) == ['p0']
     assert exp.beam_energy == 80.0
     assert exp.oscillation_stage.chi == 0.01
@@ -499,6 +502,118 @@ def test_experiment_parses_synthetic_config(synthetic_config):
     fo = exp.find_orientations
     assert fo.orientation_maps.eta_step == 5.0
     assert fo.clustering.completeness == 0.5
+
+
+@pytest.mark.parametrize('bound', [0., 1., 2.])
+def test_near_field_experiment(synthetic_config, ruby_materials_file, monkeypatch, bound):
+    from hexrd.core import rotations
+    from hexrd.hedm.grainmap import experiment as nf
+    from hexrd.hedm.grainmap.nfutil import gen_trial_exp_data
+
+    def unexpected_grid(instr):
+        pytest.fail('the supplied two-theta limit already determines the material cutoff')
+
+    monkeypatch.setattr(nf.instrument, 'max_tth', unexpected_grid)
+    grains = np.array([[0, 0.9, 1., 0.2, 0.3, 0.4], [1, 0.4, 0.5, 0.1, 0.1, 0.1],
+                       [2, 0.6, 0.8, 0.7, 0.8, 0.9]])
+    path = synthetic_config.parent / 'grains.out'
+    np.savetxt(path, grains if bound else grains[:1])
+    experiment, ids = gen_trial_exp_data(
+        path, synthetic_config.parent / 'instrument.yml', ruby_materials_file, 'ruby',
+        8., 0.4, 1.5, bound, 1., [(2., 9.)], 4, np.array([0., 0.]),
+    )
+    assert isinstance(experiment, nf.NearFieldExperiment)
+    assert (experiment.nrows, experiment.ncols) == (4, 6)
+    assert experiment.plane_data.tThMax == np.radians(8.)
+    np.testing.assert_array_equal(experiment.ome_edges, np.arange(5) * (7./4*np.pi/180) + 2*np.pi/180)
+    selected = [0, 2] if bound else [0]
+    step = np.pi / 180
+    angles = np.arange(-bound * step, bound * step + step * 0.999, step)
+    offsets = np.column_stack([v.ravel() for v in np.meshgrid(angles, angles, angles)])
+    expected = np.concatenate([grains[i, 3:6] + offsets for i in selected])
+    np.testing.assert_array_equal(experiment.exp_maps, expected)
+    np.testing.assert_array_equal(experiment.rMat_c, rotations.rotMatOfExpMap(expected.T))
+    np.testing.assert_array_equal(experiment.source_rows, np.repeat(selected, len(offsets)))
+    np.testing.assert_array_equal(ids, np.tile(selected, 27 * int(bound) if bound else 1))
+    experiment.row_dilation = 1
+    assert pickle.loads(pickle.dumps(experiment)).row_dilation == 1
+
+
+def test_near_field_packed_simulation(synthetic_config, ruby_materials_file):
+    from hexrd.hedm.grainmap import nfutil
+
+    directory = synthetic_config.parent
+    instrument = directory / 'instrument.yml'
+    geometry = yaml.safe_load(instrument.read_text())
+    geometry['detectors']['p0']['pixels'].update(rows=8, columns=25, size=[4., 4.])
+    instrument.write_text(yaml.safe_dump(geometry))
+    np.savetxt(directory / 'grains.out', [[0, 1., .1, .1, .2, .3]])
+    exp, _ = nfutil.gen_trial_exp_data(
+        directory / 'grains.out', instrument, ruby_materials_file, 'ruby', 8., .5, 1.5,
+        0., 1., [(0., 360.)], 36, [0., 0.],
+    )
+    grains = np.array([[.1, .2, .3, 0., 0., 0., 1., 1., 1., 0., 0., 0.]])
+    path = directory / 'simulated.npy'
+    packed = nfutil.get_simulate_diffractions(grains, exp, path)
+
+    instrument_model = nfutil.load_instrument(instrument)
+    _, _, angles, xy, _ = instrument_model.simulate_rotation_series(
+        exp.plane_data, grains, ome_ranges=exp.ome_range, ome_period=exp.ome_period,
+    )['p0']
+    x, y, frame = np.floor((np.c_[xy[0], angles[0][:, 2]] - exp.base) * exp.inv_deltas).astype(int).T
+    expected = np.zeros((exp.nframes, exp.nrows, exp.ncols), dtype=bool)
+    expected[frame, y, x] = True
+    assert expected.any()
+    np.testing.assert_array_equal(packed, np.packbits(expected, axis=-1))
+    np.testing.assert_array_equal(nfutil.get_simulate_diffractions(grains, exp, path), packed)
+
+
+@pytest.mark.parametrize('start_method', ['fork', 'spawn'])
+def test_near_field_worker_context(start_method, monkeypatch):
+    from argparse import Namespace
+    import multiprocessing
+    from hexrd.core.transforms import xfcapi
+    from hexrd.hedm.grainmap import nfutil
+
+    if start_method not in multiprocessing.get_all_start_methods():
+        pytest.skip(f'{start_method} is unavailable on this platform')
+    exp = Namespace(
+        rMat_d=np.eye(3), rMat_c=np.eye(3)[None], tVec_d=np.array([0., 0., -100.]),
+        tVec_s=np.zeros(3), base=np.array([-1., -1., 0.]), inv_deltas=np.array([5., 5., 1.]),
+        clip_vals=np.array([10, 10]), bsp=np.array([0., 0.]), distortion=None,
+        chi=0., n_grains=1,
+    )
+    angles = np.array([[.002, 0., 0.1], [.003, 1., 0.2]])
+    sample = xfcapi.make_sample_rmat(0., angles[:, 2])
+    precomp = [(nfutil._anglesToGVec(angles, sample, np.eye(3)), sample)]
+    coords = np.array([[0., 0., 0.], [.2, 0., 0.], [0., .2, 0.], [0., 0., .2], [.1, .2, 0.]])
+    images = np.indices((2, 10, 10)).sum(axis=0) % 2
+    args = (images, [angles], precomp, coords, exp)
+    _, expected = nfutil._grand_loop_inner(*args)
+    assert expected.max() > 0
+    context = multiprocessing.get_context().get_start_method()
+    with nfutil.grand_loop_pool(2, (1, *args), start_method) as pool:
+        results = pool.map(nfutil.multiproc_inner_loop, range(len(coords)))
+    np.testing.assert_array_equal(np.hstack([values for _, values in results]), expected)
+    assert multiprocessing.get_context().get_start_method() == context
+
+    if start_method == 'spawn':
+        # The parent rank owns [1, 4). Spawned workers see all five voxels.
+        monkeypatch.setattr(nfutil, 'get_offset_size', lambda total: (1, 3))
+        monkeypatch.setattr(nfutil, 'evaluate_diffraction_angles', lambda exp, controller: [angles])
+        controller = nfutil.ProcessController(nfutil.forgetful_result_handler(),
+                                              nfutil.null_progress_observer(), ncpus=2, chunk_size=2)
+        local = nfutil.test_orientations(images, exp, coords, controller, start_method)
+        np.testing.assert_array_equal(local, expected[:, 1:4])
+
+    def shift(xy, offset, *, invert):
+        assert invert
+        return xy + offset
+
+    exp.distortion = (shift, 10.)
+    assert not nfutil._grand_loop_inner(*args)[1].any()
+    exp.distortion = Namespace(apply_inverse=lambda xy: xy + 10.)
+    assert not nfutil._grand_loop_inner(*args)[1].any()
 
 
 def test_experiment_study_overlay(synthetic_config):
@@ -555,6 +670,19 @@ def test_experiment_from_objects(synthetic_config, ruby_materials_file, monkeypa
         build_eta_omega_maps(experiment, experiment.get_active_material().plane_data).ring_maps,
         build_eta_omega_maps(source, experiment.get_active_material().plane_data).ring_maps)
     assert source.image_series_list[0]._images is None
+    window = experiment.with_images(series, analysis_dir=synthetic_config.parent / 'window')
+    assert experiment.analysis_dir == source.analysis_dir
+    assert window.analysis_dir.endswith('window')
+    assert window.image_series is not experiment.image_series
+    assert window.image_series_list is not experiment.image_series_list
+    assert window.image_series['p0'] is experiment.image_series['p0']
+    assert window.instrument is instrument
+    assert window.get_active_material() is experiment.get_active_material()
+    assert window.fit_grains is experiment.fit_grains
+    monkeypatch.undo()
+    restored = pickle.loads(pickle.dumps(window.image_series_list[0]))
+    np.testing.assert_array_equal(restored[0].toarray(), csr_array(window.image_series['p0'][0]).toarray())
+
 
 
 @pytest.mark.parametrize('new_file_placement', [False, True])
@@ -587,7 +715,7 @@ def test_cli_workflow_paths(synthetic_config, tmp_path, monkeypatch, new_file_pl
 @pytest.mark.parametrize('workers', [1, 2])
 def test_map_cancellation_stops_inside_large_frame(synthetic_config, monkeypatch, workers):
     from types import SimpleNamespace
-    from hexrd.hedm import find_orientations as fo
+    from hexrd.hedm import eta_omega as fo
     from hexrd.hedm._progress import Dashboard, stage
 
     experiment = HedmExperiment(str(synthetic_config))
@@ -626,7 +754,7 @@ def test_map_cancellation_stops_inside_large_frame(synthetic_config, monkeypatch
 def test_parallel_maps_preserve_serial_bytes(synthetic_config, monkeypatch, repeated_rows, style):
     import threading
     from types import SimpleNamespace
-    from hexrd.hedm import find_orientations as fo
+    from hexrd.hedm import eta_omega as fo
 
     frames = np.zeros((3, 4, 6))
     frames[:, 1, 2] = [1e16, 1., 2.]
@@ -641,7 +769,7 @@ def test_parallel_maps_preserve_serial_bytes(synthetic_config, monkeypatch, repe
         cache = synthetic_config.parent / 'frames.fch5'
         imageseries.write(source, str(cache), 'frame-cache', style='fch5', threshold=0)
         experiment.image_series_list = [_AdapterImageSeries('p0', str(cache), 'frame-cache', {'style': 'fch5'})]
-        monkeypatch.setattr('hexrd.hedm.experiment._FCH5_PARALLEL_MIN_PIXELS', 0)
+        monkeypatch.setattr('hexrd.hedm._images._FCH5_PARALLEL_MIN_PIXELS', 0)
     plane = SimpleNamespace(unexcluded_hkls=np.tile([1, 1, 1], (65, 1)),
                             two_thetas=np.full(65, 0.002), exclusions=np.zeros(65, bool))
     if repeated_rows:
@@ -718,7 +846,7 @@ def test_registered_image_series_and_metadata_panel(synthetic_config, style, mon
     if style == 'fch5':
         assert not series._series._adapter._framelist_was_loaded
         assert series._series._adapter._framelist == []
-        monkeypatch.setattr('hexrd.hedm.experiment._FCH5_PARALLEL_MIN_PIXELS', 0)
+        monkeypatch.setattr('hexrd.hedm._images._FCH5_PARALLEL_MIN_PIXELS', 0)
         series._max_workers = 2
         parallel = list(series.pixel_chunks(np.arange(3), threshold=1.))
         assert sorted(int(chunk[3][0]) for chunk in parallel) == [0, 1, 2]
@@ -740,8 +868,23 @@ def test_registered_image_series_and_metadata_panel(synthetic_config, style, mon
         np.testing.assert_array_equal(values, np.full(len(rows), 40_000.))
         np.testing.assert_array_equal(offsets, np.arange(len(rows) + 1))
     np.testing.assert_array_equal(np.concatenate([chunk[3] for chunk in chunks]), np.arange(3))
-    assert np.array_equal(series[0].toarray(), frames[0])
-    assert series[0, 1:2, 2:3].item() == 40_000
+    if style == 'fch5':
+        with monkeypatch.context() as patch:
+            patch.setattr(series._series._adapter, '_load_framelist', no_bulk_load)
+            for i in range(len(series)):
+                assert experiment.image_series['p0'].get_region(i, ((1, 2), (2, 3))).item() == 40_000
+            assert not series._frames
+            first = series[0]
+            assert np.array_equal(first.toarray(), frames[0])
+            assert series[0, 1:2, 2:3].item() == series[0, 1, 2] == 40_000
+            assert series._images is None
+        first.data[0] = 41_000
+        assert series[0, 1, 2] == 41_000
+        assert series.images[0] is first
+        assert series[:1][0].data[0] == 41_000
+    else:
+        assert np.array_equal(series[0].toarray(), frames[0])
+        assert series[0, 1:2, 2:3].item() == 40_000
 
     # Explicit null means a shared series, even when metadata names a panel.
     config['image_series']['data'][0]['panel'] = None

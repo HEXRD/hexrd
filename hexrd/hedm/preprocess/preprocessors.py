@@ -1,7 +1,8 @@
 import logging
 import os
 import time
-from typing import Any, Optional, Union, Sequence, cast
+from functools import cached_property
+from typing import Any, Optional, Union, Sequence
 
 import h5py
 from numpy.typing import NDArray
@@ -20,7 +21,7 @@ from hexrd.hedm.preprocess.profiles import (
 logger = logging.getLogger(__name__)
 
 
-class PP_Base(object):
+class PP_Base:
     PROCFMT: Optional[str] = None
 
     def __init__(
@@ -31,14 +32,24 @@ class PP_Base(object):
         frame_start: int = 0,
         style: str = "npz",
         **kwargs: Any,
-    ):
+    ) -> None:
         self.fname = fname
         self.omwedges = omw
         self.panel_opts = panel_opts
         self.frame_start = frame_start
         self.style = style
         self.use_frame_list = False
-        self.raw = ImageSeries(adapter=None)
+        self.raw: ImageSeries
+
+    def _open_raw(self, format: str, **options: Any) -> None:
+        self.raw = imageseries.open(self.fname, format, **options)
+        self.use_frame_list = self.nframes != len(self.raw)
+        logger.info(
+            f"\nFile found at:      {self.fname}\n"
+            f"  File contains:    {len(self.raw)} frames\n"
+            f"  Frames requested: {self.nframes}\n"
+            f"  Skipping first:   {self.frame_start} frames"
+        )
 
     @property
     def oplist(self) -> list:
@@ -57,10 +68,7 @@ class PP_Base(object):
         return self.omwedges.omegas
 
     def processed(self) -> ProcessedImageSeries:
-        kw = {}
-        if self.use_frame_list:
-            kw = dict(frame_list=self.framelist)
-        return ProcessedImageSeries(self.raw, self.oplist, **kw)
+        return ProcessedImageSeries(self.raw, self.oplist, frame_list=self.framelist if self.use_frame_list else None)
 
     def _attach_metadata(self, metadata: dict) -> None:
         metadata["omega"] = self.omegas
@@ -97,7 +105,7 @@ class PP_Eiger(PP_Base):
         self,
         fname: str,
         omw: OmegaWedges,
-        panel_opts: list = [],
+        panel_opts: list | None = None,
         frame_start: int = 0,
         style: str = "npz",
         eiger_stream_v2_threshold: str = "threshold_1",
@@ -106,20 +114,13 @@ class PP_Eiger(PP_Base):
         super().__init__(
             fname=fname,
             omw=omw,
-            panel_opts=panel_opts,
+            panel_opts=[] if panel_opts is None else panel_opts,
             frame_start=frame_start,
             style=style,
         )
-        self.raw = imageseries.open(self.fname, format=self.rawfmt)
-        self.use_frame_list = self.nframes != len(self.raw)
+        self._open_raw(self.rawfmt)
         self.eiger_stream_v2_threshold = eiger_stream_v2_threshold
         self.eiger_stream_v2_multiplier = eiger_stream_v2_multiplier
-        logger.info(
-            f"\nFile found at:      {self.fname}\n"
-            f"  File contains:    {len(self.raw)} frames\n"
-            f"  Frames requested: {self.nframes}\n"
-            f"  Skipping first:   {self.frame_start} frames"
-        )
 
         if self.is_eiger_stream_v2:
             logger.info(
@@ -134,20 +135,11 @@ class PP_Eiger(PP_Base):
             self.raw.set_option('threshold_setting', self.eiger_stream_v2_threshold)
             self.raw.set_option('multiplier', self.eiger_stream_v2_multiplier)
 
-    @property
+    @cached_property
     def rawfmt(self) -> str:
-        # Open the file and check if it is eiger-stream-v1 or eiger-stream-v2
-        # Only check the format once. Cache it.
-        if not hasattr(self, '_rawfmt'):
-            v2_str = 'CHESS_EIGER_STREAM_V2'
-            fmt = 'eiger-stream-v1'
-            with h5py.File(self.fname, 'r') as f:
-                if f.attrs.get('version', None) == v2_str:
-                    fmt = 'eiger-stream-v2'
-
-            self._raw_fmt = fmt
-
-        return self._raw_fmt
+        with h5py.File(self.fname) as stream:
+            is_v2 = stream.attrs.get('version') == 'CHESS_EIGER_STREAM_V2'
+        return 'eiger-stream-v2' if is_v2 else 'eiger-stream-v1'
 
     @property
     def is_eiger_stream_v2(self) -> bool:
@@ -171,7 +163,7 @@ class PP_Dexela(PP_Base):
         frame_start: int = 0,
         style: str = "npz",
         raw_format: str = "hdf5",
-        dark: Union[NDArray, float32] = None,
+        dark: NDArray | float32 | None = None,
     ) -> None:
         super().__init__(
             fname=fname,
@@ -184,23 +176,9 @@ class PP_Dexela(PP_Base):
         self.rawfmt = "hdf5"
 
         self._panel_id = panel_id
-        # TODO is this logic applicable also for Eiger ?
-        if raw_format.lower() == "hdf5":
-            self.raw = imageseries.open(self.fname, self.rawfmt, path=self.RAWPATH)
-        else:
-            self.raw = imageseries.open(self.fname, raw_format.lower())
+        fmt = raw_format.lower()
+        self._open_raw(fmt, **({'path': self.RAWPATH} if fmt == 'hdf5' else {}))
         self._dark = dark
-
-        self.use_frame_list = self.nframes != len(
-            self.raw
-        )  # Framelist fix, DCP 6/18/18
-
-        logger.info(
-            f"\nFile found at:      {self.fname}\n"
-            f"  File contains:    {len(self.raw)} frames\n"
-            f"  Frames requested: {self.nframes}\n"
-            f"  Skipping first:   {self.frame_start} frames"
-        )
 
     def _attach_metadata(self, metadata: dict) -> None:
         super()._attach_metadata(metadata)
@@ -230,42 +208,23 @@ class PP_Dexela(PP_Base):
 
 
 def preprocess(args: HexrdPPScript_Arguments) -> None:
+    """Write frame caches for the selected detector profile and rotation wedge."""
+    if not isinstance(args, (Eiger_Arguments, Dexelas_Arguments)):
+        raise AttributeError(f"Unknown argument type: {type(args)}")
+    wedge = imageseries.omega.OmegaWedges(args.num_frames)
+    wedge.addwedge(args.ome_start, args.ome_end, args.num_frames)
     if isinstance(args, Eiger_Arguments):
-        omw = imageseries.omega.OmegaWedges(args.num_frames)
-        omw.addwedge(args.ome_start, args.ome_end, args.num_frames)
-        ppe = PP_Eiger(
-            fname=args.file_name,
-            omw=omw,
-            frame_start=args.start_frame,
-            style=args.style,
+        processor = PP_Eiger(
+            fname=args.file_name, omw=wedge, frame_start=args.start_frame, style=args.style,
             eiger_stream_v2_threshold=args.eiger_stream_v2_threshold,
             eiger_stream_v2_multiplier=args.eiger_stream_v2_multiplier,
         )
-        ppe.save_processed(args.output, args.threshold)
-    elif isinstance(args, Dexelas_Arguments):
-        omw = imageseries.omega.OmegaWedges(args.num_frames)
-        omw.addwedge(args.ome_start, args.ome_end, args.num_frames)
-        for file_name in args.file_names:
-            for key in args.panel_opts.keys():
-                if key.lower() in file_name:
-                    ppd = PP_Dexela(
-                        fname=file_name,
-                        omw=omw,
-                        panel_opts=args.panel_opts[key],
-                        panel_id=key,
-                        frame_start=args.start_frame,
-                        style=args.style,
-                    )
-
-                    samp_name = cast(str, args.samp_name)
-                    scan_number = cast(int, args.scan_number)
-                    output_name = (
-                        samp_name
-                        + "_"
-                        + str(scan_number)
-                        + "_"
-                        + file_name.split("/")[-1].split(".")[0]
-                    )
-                    ppd.save_processed(output_name, args.threshold)
+        processor.save_processed(args.output, args.threshold)
     else:
-        raise AttributeError(f"Unknown argument type: {type(args)}")
+        for file_name in args.file_names:
+            for key, options in args.panel_opts.items():
+                if key.lower() in file_name:
+                    panel = PP_Dexela(fname=file_name, omw=wedge, panel_opts=options, panel_id=key,
+                                      frame_start=args.start_frame, style=args.style)
+                    stem = file_name.split('/')[-1].split('.')[0]
+                    panel.save_processed(f'{args.samp_name}_{args.scan_number}_{stem}', args.threshold)

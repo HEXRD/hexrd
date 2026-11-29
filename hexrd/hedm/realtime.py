@@ -5,13 +5,11 @@ from __future__ import annotations
 import argparse
 import cProfile
 from collections import deque
-from collections.abc import Generator
+from collections.abc import Generator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextvars import copy_context
-from copy import copy
 from contextlib import ExitStack, closing
 import logging
-import os
 from pathlib import Path
 from tempfile import TemporaryDirectory, mkdtemp
 from threading import Event
@@ -22,11 +20,11 @@ from pydantic import AliasChoices, BaseModel, Field, PositiveInt
 from scipy.sparse import csr_array
 
 from hexrd.core.imageseries.omega import OmegaImageSeries
+from hexrd.core.material.material_data import Material
 from hexrd.hedm._fit_images import SparseImageSeries, SpotImageSeries, store_frames
-from hexrd.hedm._progress import Dashboard, activity, check_cancelled, diagnostic, stage
-from hexrd.hedm.cli import analysis_log
+from hexrd.hedm._progress import Dashboard, activity, analysis_log, check_cancelled, diagnostic, stage
 from hexrd.hedm.eiger_stream import Acquisition, Frame, frames
-from hexrd.hedm.experiment import HedmExperiment
+from hexrd.hedm.workflow import HedmExperiment, _as_experiment
 from hexrd.hedm.fitgrains import (
     FitGrainsContext,
     fit_rows,
@@ -41,8 +39,8 @@ logger = logging.getLogger(__name__)
 
 class RealtimeOptions(BaseModel):
     endpoint: str = Field(min_length=1, validation_alias=AliasChoices('endpoint', 'realtime'))
-    window: int = Field(ge=2)
-    stride: PositiveInt
+    window: int = Field(default=360, ge=2)
+    stride: PositiveInt = 100
     channel: str | None = None
 
 
@@ -50,13 +48,14 @@ class RingIntensities:
     """Integrate calibrated detector pixels for each active HKL, including overlaps."""
 
     def __init__(self, experiment: HedmExperiment, panel: str) -> None:
-        from hexrd.hedm.find_orientations import (
+        from hexrd.hedm.eta_omega import (
             _cached_panel_bin_data,
             _eta_bin_edges,
             _map_rings,
         )
 
-        plane = experiment.get_active_material().plane_data
+        self.material = experiment.get_active_material()
+        plane = self.material.plane_data
         rings, ranges = _map_rings(experiment, plane)
         self.hkls = plane.unexcluded_hkls[rings]
         settings = experiment.find_orientations.orientation_maps
@@ -120,20 +119,16 @@ class WindowImages(SparseImageSeries, SpotImageSeries):
 def _index_window(
     experiment: HedmExperiment,
     omega_series: dict[str, OmegaImageSeries],
-    ids: list[int] | None,
+    ids: Sequence[int] | None,
     output: Path,
+    material: Material | None = None,
 ) -> np.ndarray:
     """Index the fresh window with the configured crystal symmetry and search."""
-    from hexrd.hedm.find_orientations import (
-        _filter_maps,
-        build_eta_omega_maps,
-        find_orientations,
-    )
+    from hexrd.hedm.eta_omega import _filter_maps, build_eta_omega_maps
+    from hexrd.hedm.find_orientations import find_orientations
 
-    local = copy(experiment)
-    local._set_image_series(omega_series)
-    local.analysis_dir = str(output)
-    index_material = local.get_active_material()
+    local = experiment.with_images(omega_series, analysis_dir=output)
+    index_material = material or local.get_active_material()
     maps = build_eta_omega_maps(local, index_material.plane_data)
     filters = local.find_orientations.orientation_maps
     _filter_maps(maps, filters.filter_maps, filters.filter_fwhm)
@@ -166,18 +161,25 @@ def _refine_window(
     return data
 
 
-def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
+def stream(
+    experiment: HedmExperiment | str | Path, options: RealtimeOptions, *,
+    grain_ids: Sequence[int] | None = None, force: bool = False, clean: bool = False,
+    profile: bool = False, dashboard: Dashboard | None = None,
+) -> Path:
+    """Analyze one EIGER series and return the directory holding the rolling fit results.
+
+    Each received frame updates the ring intensities. Fits run on the latest eligible
+    window, and the final window is published before this call returns.
+    """
     with stage('Configuration'):
-        options = RealtimeOptions.model_validate(vars(args))
-        experiment = HedmExperiment(args.yml, working_dir=os.getcwd(), load_images=False)
+        experiment = _as_experiment(experiment, load_images=False)
         if len(experiment.instrument.detectors) != 1 or experiment.studies:
             raise ValueError(
                 'A detector stream requires a single study and one calibrated detector'
             )
         panel, detector = next(iter(experiment.instrument.detectors.items()))
         material = load_fit_material(experiment)
-        ids = None if args.grains is None else list(map(int, args.grains.split(',')))
-        initial, _ = load_grain_seeds(experiment, args.clean)
+        initial, _ = load_grain_seeds(experiment, clean)
         # Zero-valued detector pixels are implicit in the sparse image, including
         # when the configured fitter uses a negative detection threshold.
         threshold = max(0.0, experiment.fit_grains.require_threshold())
@@ -188,7 +190,7 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
                 threshold, max(0.0, np.nextafter(projection.threshold, -np.inf))
             )
         else:
-            initial = select_grains(initial, ids)
+            initial = select_grains(initial, grain_ids)
 
     ring: deque[Frame] = deque(maxlen=options.window)
     stopped = Event()
@@ -203,7 +205,7 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
                 'Choose a grain-fit window spanning at most one full rotation'
             )
         output = output / f'series-{series}'
-        if output.exists() and (args.force or args.clean):
+        if output.exists() and (force or clean):
             output = Path(mkdtemp(prefix=f'series-{series}-', dir=output.parent))
         else:
             output.mkdir(parents=True, exist_ok=False)
@@ -216,7 +218,7 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
         nonlocal published
         first, last = snapshot[0].number, snapshot[-1].number
         with stage('Rolling fit'), ExitStack() as stack:
-            if args.profile:
+            if profile:
                 profiler = cProfile.Profile()
                 stack.callback(
                     profiler.dump_stats, output / f'fit-{first:06d}-{last:06d}.prof'
@@ -230,7 +232,7 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
             omega_series = {panel: OmegaImageSeries(images)}
             table = initial
             if table is None:
-                table = _index_window(experiment, omega_series, ids, output)
+                table = _index_window(experiment, omega_series, grain_ids, output, projection.material)
             context = prepare_fit_grains(
                 experiment,
                 material,
@@ -345,3 +347,11 @@ def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
             logger.info('Published %d windows to %s', published, output)
         finally:
             stopped.set()
+    return output
+
+
+def run_realtime(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
+    """Compatibility entry point for callers passing the fit-grains CLI arguments."""
+    from hexrd.hedm.cli.fit_grains import _stream
+
+    _stream(args, dashboard)

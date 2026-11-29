@@ -4,14 +4,14 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from copy import copy
-from functools import cached_property
+from functools import cached_property, partial
 from shutil import disk_usage
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile
 import os
 from threading import Lock
-from typing import Any, Callable, Iterable, Iterator, overload
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Sequence, overload
 
 import numpy as np
 from scipy.sparse import csr_array
@@ -25,6 +25,10 @@ from hexrd.core.imageseries.load._fch5 import ColumnReader, _column, foreground_
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm._progress import activity, check_cancelled
 from hexrd.hedm.experiment import HedmExperiment, ImageCache, _AdapterImageSeries, _FCH5_PARALLEL_MIN_PIXELS
+
+
+if TYPE_CHECKING:
+    from hexrd.hedm.xrdutil.utils import Patch
 
 
 class SparseImageSeries(ImageSeries):
@@ -338,17 +342,15 @@ class SpotImageSeries(ImageSeries):
     def executor(self) -> ThreadPoolExecutor:
         return ThreadPoolExecutor(max_workers=4)
 
-    def _make_pixel_patches(self, *args: Any, **kwargs: Any) -> list:
+    def _make_pixel_patches(self, *args: Any, **kwargs: Any) -> 'Sequence[Patch]':
         from hexrd.hedm.xrdutil.utils import _PixelPatches, make_reflection_patches
 
         if getattr(self.get_peaks, '__func__', None) is not _native_get_peaks:
             return list(make_reflection_patches(*args, **kwargs))
-        patches = _PixelPatches()
-        patches.extend(make_reflection_patches(*args, _batch=patches, **kwargs))
-        return patches
+        return _PixelPatches(partial(make_reflection_patches, *args, **kwargs))
 
     def get_peaks(
-        self, patches: list, frames: np.ndarray, valid: np.ndarray, threshold: float
+        self, patches: Sequence, frames: np.ndarray, valid: np.ndarray, threshold: float
     ) -> np.ndarray:
         from hexrd.hedm._fit_kernels import batch_spots
         from hexrd.hedm.xrdutil.utils import _PixelPatches, _pixel_ranges

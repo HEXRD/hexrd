@@ -290,3 +290,24 @@ def test_failure_and_cancellation_cleanup(
         assert result is None
     assert {p.pid for p in mp.active_children()} == children
     assert fg._worker_context is None
+
+
+def test_columnar_spots_match_records_and_text(context: fg.FitGrainsContext, tmp_path: Path) -> None:
+    from hexrd.hedm.spots import SpotTable, _write_summaries
+
+    ids = np.array([-100, 1, 2])
+    intensity = np.array([np.nan, 11, 101])
+    angles = np.arange(9, dtype=float).reshape(3, 3)
+    xy = angles[:, :2]
+    table = SpotTable(ids, ids + .5, angles - .25, intensity, intensity, angles,
+                      angles, xy, xy, np.dtype(np.uint16))
+    records = table.records()
+    assert type(records[0][3]) is float and np.isnan(records[0][3])
+    assert isinstance(records[1][3], np.uint64) and isinstance(records[1][4], np.uint16)
+    for name, data in [('records', records), ('columns', table)]:
+        _write_summaries(tmp_path / name, data)
+    assert (tmp_path / 'columns').read_bytes() == (tmp_path / 'records').read_bytes()
+    obs = fg.determine_valid_reflections({'panel': table}, context.instrument, tmp_path)
+    assert obs.detected_count == 2 and obs.predicted_count == 3 and obs.count == 1
+    np.testing.assert_array_equal(obs.panels['panel'].hkls.T, table.hkls[1:2])
+    np.testing.assert_array_equal(obs.panels['panel'].xyo, table.measured_angles[1:2])

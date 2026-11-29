@@ -162,6 +162,8 @@ def test_packed_patch_pixels_match_clipped_sampling(monkeypatch: pytest.MonkeyPa
     packed = view._make_pixel_patches(*args, **options)
     rows, cols, shapes, starts = packed.buffers
     for i, expected in enumerate(make_reflection_patches(*args, **options)):
+        tth, eta = expected[0]
+        np.testing.assert_array_equal(packed.edges[i], [tth[0, 0], tth[0, 1], eta[0, 0], eta[1, 0]])
         assert tuple(shapes[i]) == expected[-1][0].shape
         for stored, size, raw in zip((rows, cols), panel.shape, expected[-1]):
             values = stored[starts[i] : starts[i + 1]]

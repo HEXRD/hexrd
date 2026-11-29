@@ -1,34 +1,31 @@
-"""
-Refactor of simulate_nf so that an experiment is mocked up.
-
-Also trying to minimize imports
-"""
+"""Near-field diffraction simulation, reconstruction, and detector scans."""
+from __future__ import annotations
 
 import os
 import logging
-import h5py
 
 import numpy as np
 import numba
-import yaml
-import argparse
 import timeit
 import contextlib
 import multiprocessing
 import tempfile
-import shutil
+from collections.abc import Callable, Iterator, Sequence
+from multiprocessing.pool import Pool
+from typing import Any, Protocol, TypedDict, TypeVar
 import socket
 import copy
 
-# import of hexrd modules
-# import hexrd
-from hexrd.core import constants
-from hexrd.core import instrument
-from hexrd.core import material
+from hexrd.core import constants, material
 from hexrd.core import rotations
 from hexrd.core.transforms import xfcapi
-from hexrd.core import valunits
+from hexrd.hed.xrdutil import _project_on_detector_plane
 from hexrd.hedm import xrdutil
+from hexrd.hedm.grainmap.volume import output_grain_map as output_grain_map
+from hexrd.hedm.grainmap.experiment import (
+    NearFieldExperiment, load_instrument as load_instrument,
+    load_near_field_experiment as gen_trial_exp_data,
+)
 
 from skimage.morphology import dilation as ski_dilation
 
@@ -56,19 +53,7 @@ except ImportError:
 import scipy.ndimage as img
 import skimage.filters as filters
 
-try:
-    import imageio as imgio
-except ImportError:
-    from skimage import io as imgio
-
-
-def load_instrument(yml):
-    with open(yml, 'r') as f:
-        icfg = yaml.load(f, Loader=yaml.FullLoader)
-    return instrument.HEDMInstrument(instrument_config=icfg)
-
-
-# %%
+from hexrd.hedm.grainmap.tomoutil import numbered_images
 
 
 beam = constants.beam_vec
@@ -81,59 +66,71 @@ vInv_ref = constants.identity_6x1
 # ==============================================================================
 
 
+class ProgressObserver(Protocol):
+    def start(self, name: str, count: int, /) -> None: ...
+    def update(self, value: int, /) -> None: ...
+    def finish(self) -> None: ...
+
+
+class ResultHandler(Protocol):
+    def handle_result(self, key: str, value: object, /) -> None: ...
+
+
+class _DilationParameters(Protocol):
+    row_dilation: int
+    col_dilation: int
+
+
+_Limit = TypeVar('_Limit')
+
+
 class ProcessController:
-    """This is a 'controller' that provides the necessary hooks to
-    track the results of the process as well as to provide clues of
-    the progress of the process"""
+    """Report stage progress and results, and set limits for voxel reconstruction."""
 
     def __init__(
-        self,
-        result_handler=None,
-        progress_observer=None,
-        ncpus=1,
-        chunk_size=100,
-    ):
-        self.rh = result_handler
-        self.po = progress_observer
+        self, result_handler: ResultHandler | None = None, progress_observer: ProgressObserver | None = None,
+        ncpus: int = 1, chunk_size: int = 100,
+    ) -> None:
+        self.rh = forgetful_result_handler() if result_handler is None else result_handler
+        self.po = null_progress_observer() if progress_observer is None else progress_observer
         self.ncpus = ncpus
         self.chunk_size = chunk_size
-        self.limits = {}
-        self.timing = []
+        self.limits: dict[str, Callable[[Any], Any]] = {}
+        self.timing: list[tuple[str, int, float]] = []
 
     # progress handling -------------------------------------------------------
 
-    def start(self, name, count):
+    def start(self, name: str, count: int) -> None:
         self.po.start(name, count)
         t = timeit.default_timer()
         self.timing.append((name, count, t))
 
-    def finish(self, name):
+    def finish(self, name: str) -> None:
         t = timeit.default_timer()
         self.po.finish()
         entry = self.timing.pop()
         assert name == entry[0]
         total = t - entry[2]
-        logger.info(
-            f"{entry[0]} took {total:8.3f}s ({total / entry[1]:8.6f}s per item)."
-        )
+        per_item = f" ({total / entry[1]:8.6f}s per item)" if entry[1] else ""
+        logger.info(f"{entry[0]} took {total:8.3f}s{per_item}.")
 
-    def update(self, value):
+    def update(self, value: int) -> None:
         self.po.update(value)
 
     # result handler ----------------------------------------------------------
 
-    def handle_result(self, key, value):
+    def handle_result(self, key: str, value: object) -> None:
         logger.debug("handle_result (%(key)s)", locals())
         self.rh.handle_result(key, value)
 
     # value limitting ---------------------------------------------------------
-    def set_limit(self, key, limit_function):
+    def set_limit(self, key: str, limit_function: Callable[[_Limit], _Limit]) -> None:
         if key in self.limits:
             logger.warning("Overwritting limit funtion for '%(key)s'", locals())
 
         self.limits[key] = limit_function
 
-    def limit(self, key, value):
+    def limit(self, key: str, value: _Limit) -> _Limit:
         try:
             value = self.limits[key](value)
         except KeyError:
@@ -145,66 +142,66 @@ class ProcessController:
 
     # configuration  ----------------------------------------------------------
 
-    def get_process_count(self):
+    def get_process_count(self) -> int:
         return self.ncpus
 
-    def get_chunk_size(self):
+    def get_chunk_size(self) -> int:
         return self.chunk_size
 
 
-def null_progress_observer():
+def null_progress_observer() -> ProgressObserver:
     class NullProgressObserver:
-        def start(self, name, count):
+        def start(self, name: str, count: int) -> None:
             pass
 
-        def update(self, value):
+        def update(self, value: int) -> None:
             pass
 
-        def finish(self):
+        def finish(self) -> None:
             pass
 
     return NullProgressObserver()
 
 
-def progressbar_progress_observer():
+def progressbar_progress_observer() -> ProgressObserver:
 
     class ProgressBarProgressObserver:
-        def start(self, name, count):
+        def start(self, name: str, count: int) -> None:
             from progressbar import ProgressBar, Percentage, Bar
 
             self.pbar = ProgressBar(widgets=[name, Percentage(), Bar()], maxval=count)
             self.pbar.start()
 
-        def update(self, value):
+        def update(self, value: int) -> None:
             self.pbar.update(value)
 
-        def finish(self):
+        def finish(self) -> None:
             self.pbar.finish()
 
     return ProgressBarProgressObserver()
 
 
-def forgetful_result_handler():
+def forgetful_result_handler() -> ResultHandler:
     class ForgetfulResultHandler:
-        def handle_result(self, key, value):
+        def handle_result(self, key: str, value: object) -> None:
             pass  # do nothing
 
     return ForgetfulResultHandler()
 
 
-def saving_result_handler(filename):
+def saving_result_handler(filename: str | os.PathLike[str]) -> ResultHandler:
     """returns a result handler that saves the resulting arrays into a file
     with name filename"""
 
     class SavingResultHandler:
-        def __init__(self, file_name):
+        def __init__(self, file_name: str | os.PathLike[str]) -> None:
             self.filename = file_name
-            self.arrays = {}
+            self.arrays: dict[str, Any] = {}
 
-        def handle_result(self, key, value):
+        def handle_result(self, key: str, value: object) -> None:
             self.arrays[key] = value
 
-        def __del__(self):
+        def __del__(self) -> None:
             logger.debug("Writing arrays in %(filename)s", self.__dict__)
             try:
                 np.savez_compressed(open(self.filename, "wb"), **self.arrays)
@@ -214,7 +211,7 @@ def saving_result_handler(filename):
     return SavingResultHandler(filename)
 
 
-def checking_result_handler(filename):
+def checking_result_handler(filename: str | os.PathLike[str]) -> ResultHandler:
     """returns a return handler that checks the results against a
     reference file.
 
@@ -227,12 +224,12 @@ def checking_result_handler(filename):
     """
 
     class CheckingResultHandler:
-        def __init__(self, reference_file):
+        def __init__(self, reference_file: str | os.PathLike[str]) -> None:
             """Checks the result against those save in 'reference_file'"""
             logger.info("Loading reference results from '%s'", reference_file)
             self.reference_results = np.load(open(reference_file, 'rb'))
 
-        def handle_result(self, key, value):
+        def handle_result(self, key: str, value: Any) -> None:
             if key in ['experiment', 'image_stack']:
                 return  # ignore these
 
@@ -279,12 +276,12 @@ def checking_result_handler(filename):
 
 # Some basic 3d algebra =======================================================
 @numba.njit(nogil=True, cache=True)
-def _v3_dot(a, b):
+def _v3_dot(a: np.ndarray, b: np.ndarray) -> float:
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 
 
 @numba.njit(nogil=True, cache=True)
-def _m33_v3_multiply(m, v, dst):
+def _m33_v3_multiply(m: np.ndarray, v: np.ndarray, dst: np.ndarray) -> np.ndarray:
     v0 = v[0]
     v1 = v[1]
     v2 = v[2]
@@ -296,7 +293,7 @@ def _m33_v3_multiply(m, v, dst):
 
 
 @numba.njit(nogil=True, cache=True)
-def _v3_normalized(src, dst):
+def _v3_normalized(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     v0 = src[0]
     v1 = src[1]
     v2 = src[2]
@@ -311,7 +308,7 @@ def _v3_normalized(src, dst):
 
 
 @numba.njit(nogil=True, cache=True)
-def _make_binary_rot_mat(src, dst):
+def _make_binary_rot_mat(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     v0 = src[0]
     v1 = src[1]
     v2 = src[2]
@@ -335,7 +332,7 @@ def _make_binary_rot_mat(src, dst):
 # This is equivalent to the transform module anglesToGVec, but written in
 # numba. This should end in a module to share with other scripts
 @numba.njit(nogil=True, cache=True)
-def _anglesToGVec(angs, rMat_ss, rMat_c):
+def _anglesToGVec(angs: np.ndarray, rMat_ss: np.ndarray, rMat_c: np.ndarray) -> np.ndarray:
     """From a set of angles return them in crystal space"""
     result = np.empty_like(angs)
     for i in range(len(angs)):
@@ -372,7 +369,10 @@ def _anglesToGVec(angs, rMat_ss, rMat_c):
 #
 # gvec_cs
 @numba.njit(nogil=True, cache=True)
-def _gvec_to_detector_array(vG_sn, rD, rSn, rC, tD, tS, tC):
+def _gvec_to_detector_array(
+    vG_sn: np.ndarray, rD: np.ndarray, rSn: np.ndarray, rC: np.ndarray,
+    tD: np.ndarray, tS: np.ndarray, tC: np.ndarray,
+) -> np.ndarray:
     """beamVec is the beam vector: (0, 0, -1) in this case"""
     ztol = xrdutil.epsf
     p3_l = np.empty((3,))
@@ -424,7 +424,10 @@ def _gvec_to_detector_array(vG_sn, rD, rSn, rC, tD, tS, tC):
 
 
 @numba.njit(nogil=True, cache=True)
-def _quant_and_clip_confidence(coords, angles, image, base, inv_deltas, clip_vals, bsp):
+def _quant_and_clip_confidence(
+    coords: np.ndarray, angles: np.ndarray, image: np.ndarray, base: np.ndarray,
+    inv_deltas: np.ndarray, clip_vals: np.ndarray, bsp: Sequence[float] | np.ndarray,
+) -> float:
     """quantize and clip the parametric coordinates in coords + angles
 
     coords - (..., 2) array: input 2d parametric coordinates
@@ -472,11 +475,6 @@ def _quant_and_clip_confidence(coords, angles, image, base, inv_deltas, clip_val
 
         x, y, z = int(xf), int(yf), int(zf)
 
-        # x_byte = x // 8
-        # x_off = 7 - (x % 8)
-        # if image[z, y, x_byte] & (1 << x_off):
-        #     matches += 1
-
         if image[z, y, x]:
             matches += 1
 
@@ -489,9 +487,12 @@ def _quant_and_clip_confidence(coords, angles, image, base, inv_deltas, clip_val
 
 
 def get_simulate_diffractions(
-    grain_params, experiment, cache_file='gold_cubes.npy', controller=None
-):
-    """getter functions that handles the caching of the simulation"""
+    grain_params: np.ndarray, experiment: NearFieldExperiment, cache_file: str | os.PathLike[str] = 'gold_cubes.npy',
+    controller: ProcessController | None = None,
+) -> np.ndarray:
+    """Load a cached bit-packed image stack or simulate it from the grain parameters."""
+    if controller is None:
+        controller = ProcessController()
     try:
         image_stack = np.load(cache_file, mmap_mode='r', allow_pickle=False)
     except Exception:
@@ -505,21 +506,22 @@ def get_simulate_diffractions(
     return image_stack
 
 
-def simulate_diffractions(grain_params, experiment, controller):
+def simulate_diffractions(
+    grain_params: np.ndarray, experiment: NearFieldExperiment, controller: ProcessController,
+) -> np.ndarray:
     """actual forward simulation of the diffraction"""
 
     # use a packed array for the image_stack
     array_dims = (
         experiment.nframes,
-        experiment.ncols,
-        ((experiment.nrows - 1) // 8) + 1,
+        experiment.nrows,
+        (experiment.ncols + 7) // 8,
     )
     image_stack = np.zeros(array_dims, dtype=np.uint8)
 
     count = len(grain_params)
     subprocess = 'simulate diffractions'
 
-    _project = xrdutil._project_on_detector_plane
     rD = experiment.rMat_d
     chi = experiment.chi
     tD = experiment.tVec_d
@@ -530,7 +532,7 @@ def simulate_diffractions(grain_params, experiment, controller):
         (-np.pi, np.pi),
     ]
     ome_range = experiment.ome_range
-    ome_period = (-np.pi, np.pi)
+    ome_period = experiment.ome_period
 
     full_hkls = xrdutil._fetch_hkls_from_planedata(experiment.plane_data)
     bMat = experiment.plane_data.latVecOps['B']
@@ -541,22 +543,23 @@ def simulate_diffractions(grain_params, experiment, controller):
         rC = xfcapi.make_rmat_of_expmap(grain_params[i][0:3])
         tC = np.ascontiguousarray(grain_params[i][3:6])
         vInv_s = np.ascontiguousarray(grain_params[i][6:12])
-        ang_list = np.vstack(
-            xfcapi.oscill_angles_of_hkls(
-                full_hkls[:, 1:], chi, rC, bMat, wlen, v_inv=vInv_s
-            )
+        all_angs, _ = xrdutil.rotation_series_angles(
+            full_hkls, bMat, rC, vInv_s, wlen, chi, beam, eta_range, ome_range,
         )
-        # hkls not needed here
-        all_angs, _ = xrdutil._filter_hkls_eta_ome(
-            full_hkls, ang_list, eta_range, ome_range
-        )
+        if not len(all_angs):
+            controller.update(i + 1)
+            continue
         all_angs[:, 2] = rotations.mapAngle(all_angs[:, 2], ome_period)
 
-        proj_pts = _project(all_angs, rD, rC, chi, tD, tC, tS, distortion)
-        det_xy = proj_pts[0]
+        det_xy, _, valid = _project_on_detector_plane(
+            all_angs, rD, rC, chi, tD, tC, tS, None if isinstance(distortion, tuple) else distortion,
+        )
+        if isinstance(distortion, tuple):
+            function, parameters = distortion
+            det_xy = function(det_xy, parameters, invert=True)
         _write_pixels(
             det_xy,
-            all_angs[:, 2],
+            all_angs[valid, 2],
             image_stack,
             experiment.base,
             experiment.inv_deltas,
@@ -575,8 +578,9 @@ def simulate_diffractions(grain_params, experiment, controller):
 
 
 def get_dilated_image_stack(
-    image_stack, experiment, controller, cache_file='gold_cubes_dilated.npy'
-):
+    image_stack: np.ndarray, experiment: _DilationParameters, controller: ProcessController,
+    cache_file: str | os.PathLike[str] = 'gold_cubes_dilated.npy',
+) -> np.ndarray:
 
     try:
         dilated_image_stack = np.load(cache_file, mmap_mode='r', allow_pickle=False)
@@ -587,9 +591,10 @@ def get_dilated_image_stack(
     return dilated_image_stack
 
 
-def dilate_image_stack(image_stack, experiment, controller):
-    # first, perform image dilation ===========================================
-    # perform image dilation (using scikit_image dilation)
+def dilate_image_stack(
+    image_stack: np.ndarray, experiment: _DilationParameters, controller: ProcessController,
+) -> np.ndarray:
+    """Dilate each bit-packed detector frame using the configured row and column radii."""
     subprocess = 'dilate image_stack'
     dilation_shape = np.ones(
         (2 * experiment.row_dilation + 1, 2 * experiment.col_dilation + 1),
@@ -609,18 +614,11 @@ def dilate_image_stack(image_stack, experiment, controller):
     return image_stack_dilated
 
 
-# This part is critical for the performance of simulate diffractions. It
-# basically "renders" the "pixels". It takes the coordinates, quantizes to an
-# image coordinate and writes to the appropriate image in the stack. Note
-# that it also performs clipping based on inv_deltas and clip_vals.
-#
-# Note: This could be easily modified so that instead of using an array of
-#       booleans, an array of uint8 could be used so the image is stored
-#       with a bit per pixel.
-
-
 @numba.njit(nogil=True, cache=True)
-def _write_pixels(coords, angles, image, base, inv_deltas, clip_vals):
+def _write_pixels(
+    coords: np.ndarray, angles: np.ndarray, image: np.ndarray,
+    base: np.ndarray, inv_deltas: np.ndarray, clip_vals: np.ndarray,
+) -> None:
     count = len(coords)
     for i in range(count):
         x = int(np.floor((coords[i, 0] - base[0]) * inv_deltas[0]))
@@ -635,12 +633,14 @@ def _write_pixels(coords, angles, image, base, inv_deltas, clip_vals):
 
         z = int(np.floor((angles[i] - base[2]) * inv_deltas[2]))
 
+        if z < 0 or z >= len(image):
+            continue
         x_byte = x // 8
         x_off = 7 - (x % 8)
         image[z, y, x_byte] |= 1 << x_off
 
 
-def get_offset_size(n_coords):
+def get_offset_size(n_coords: int) -> tuple[int, int]:
     offset = 0
     size = n_coords
     if USE_MPI:
@@ -654,7 +654,7 @@ def get_offset_size(n_coords):
     return (offset, size)
 
 
-def gather_confidence(controller, confidence, n_grains, n_coords):
+def gather_confidence(controller: ProcessController, confidence: np.ndarray, n_grains: int, n_coords: int) -> None:
     if rank == 0:
         global_confidence = np.empty(n_grains * n_coords, dtype=np.float64)
     else:
@@ -674,6 +674,7 @@ def gather_confidence(controller, confidence, n_grains, n_coords):
     comm.Gatherv(confidence.T.flatten(), (global_confidence, send_counts), root=0)
     if rank == 0:
         controller.finish('gather_confidence')
+        assert global_confidence is not None
         confidence = global_confidence.reshape(n_coords, n_grains).T
         controller.handle_result("confidence", confidence)
 
@@ -682,39 +683,15 @@ def gather_confidence(controller, confidence, n_grains, n_coords):
 # %% ORIENTATION TESTING
 # ==============================================================================
 def test_orientations(
-    image_stack,
-    experiment,
-    test_crds,
-    controller,
-    multiprocessing_start_method='fork',
-):
-    """grand loop precomputing the grown image stack
-
-    image-stack -- is the dilated image stack to be tested against.
-
-    experiment  -- A bunch of experiment related parameters.
-
-    test_crds  -- Coordinates to test orientations on, units mm.
-
-
-    controller  -- An external object implementing the hooks to notify progress
-                   as well as figuring out what to do with results.
-    """
-
-    # extract some information needed =========================================
-    # number of grains, number of coords (maybe limited by call), projection
-    # function to use, chunk size to use if multiprocessing and the number
-    # of cpus.
+    image_stack: np.ndarray, experiment: NearFieldExperiment, test_crds: np.ndarray,
+    controller: ProcessController,
+    multiprocessing_start_method: str = 'fork' if hasattr(os, 'fork') else 'spawn',
+) -> np.ndarray:
+    """Compute confidence for each trial grain at each voxel coordinate in mm."""
     n_grains = experiment.n_grains
     chunk_size = controller.get_chunk_size()
     ncpus = controller.get_process_count()
 
-    # generate angles =========================================================
-    # all_angles will be a list containing arrays for the different angles to
-    # use, one entry per grain.
-    #
-    # Note that the angle generation is driven by the exp_maps
-    # in the experiment
     all_angles = evaluate_diffraction_angles(experiment, controller)
 
     # generate coords =========================================================
@@ -725,9 +702,10 @@ def test_orientations(
     subprocess = 'precompute gVec_cs'
     controller.start(subprocess, len(all_angles))
     precomp = []
+    rotations_c = np.asarray(experiment.rMat_c).reshape(-1, 3, 3)
     for i, angs in enumerate(all_angles):
         rmat_ss = xfcapi.make_sample_rmat(experiment.chi, angs[:, 2])
-        gvec_cs = _anglesToGVec(angs, rmat_ss, experiment.rMat_c[i])
+        gvec_cs = _anglesToGVec(angs, rmat_ss, rotations_c[i])
         precomp.append((gvec_cs, rmat_ss))
     controller.finish(subprocess)
 
@@ -738,6 +716,7 @@ def test_orientations(
     # The near field simulation 'grand loop'. Where the bulk of computing is
     # performed. We are looking for a confidence matrix that has a n_grains
     chunks = range(offset, offset + size, chunk_size)
+    intervals = ((start, min(start + chunk_size, chunks.stop)) for start in chunks)
 
     subprocess = 'grand_loop'
     controller.start(subprocess, n_coords)
@@ -748,50 +727,20 @@ def test_orientations(
 
     logger.info('Checking confidence for %d coords, %d grains.', n_coords, n_grains)
     confidence = np.empty((n_grains, size))
-    if ncpus > 1:
-        global _multiprocessing_start_method
-        _multiprocessing_start_method = multiprocessing_start_method
-        logger.info(
-            'Running multiprocess %d processes (%s)',
-            ncpus,
-            _multiprocessing_start_method,
-        )
-        with grand_loop_pool(
-            ncpus=ncpus,
-            state=(
-                chunk_size,
-                image_stack,
-                all_angles,
-                precomp,
-                test_crds,
-                experiment,
-            ),
-        ) as pool:
-            for rslice, rvalues in pool.imap_unordered(multiproc_inner_loop, chunks):
-                count = rvalues.shape[1]
-                # We need to adjust this slice for the offset
-                rslice = slice(rslice.start - offset, rslice.stop - offset)
-                confidence[:, rslice] = rvalues
-                finished += count
-                controller.update(finished)
-    else:
-        logger.info('Running in a single process')
-        for chunk_start in chunks:
-            chunk_stop = min(n_coords, chunk_start + chunk_size)
-            rslice, rvalues = _grand_loop_inner(
-                image_stack,
-                all_angles,
-                precomp,
-                test_crds,
-                experiment,
-                start=chunk_start,
-                stop=chunk_stop,
-            )
-            count = rvalues.shape[1]
-            # We need to adjust this slice for the offset
-            rslice = slice(rslice.start - offset, rslice.stop - offset)
-            confidence[:, rslice] = rvalues
-            finished += count
+    state: _LoopState = (chunk_size, image_stack, all_angles, precomp, test_crds[:n_coords], experiment)
+    results: Iterator[tuple[slice, np.ndarray]]
+    with contextlib.ExitStack() as workers:
+        if ncpus > 1:
+            logger.info('Running multiprocess %d processes (%s)', ncpus, multiprocessing_start_method)
+            pool = workers.enter_context(grand_loop_pool(ncpus, state, multiprocessing_start_method))
+            results = pool.imap_unordered(multiproc_inner_loop, intervals)
+        else:
+            logger.info('Running in a single process')
+            results = (_grand_loop_inner(*state[1:], start=start, stop=stop)
+                       for start, stop in intervals)
+        for rslice, values in results:
+            confidence[:, rslice.start - offset:rslice.stop - offset] = values
+            finished += values.shape[1]
             controller.update(finished)
 
     controller.finish(subprocess)
@@ -805,7 +754,9 @@ def test_orientations(
     return confidence
 
 
-def evaluate_diffraction_angles(experiment, controller=None):
+def evaluate_diffraction_angles(
+    experiment: NearFieldExperiment, controller: ProcessController | None = None,
+) -> list[np.ndarray]:
     """Uses simulateGVecs to generate the angles used per each grain.
     returns a list containg one array per grain.
 
@@ -822,7 +773,9 @@ def evaluate_diffraction_angles(experiment, controller=None):
 
     panel_dims_expanded = [(-10, -10), (10, 10)]
     subprocess = 'evaluate diffraction angles'
-    pbar = controller.start(subprocess, len(exp_maps))
+    if controller is None:
+        controller = ProcessController()
+    controller.start(subprocess, len(exp_maps))
     all_angles = []
     ref_gparams = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
     for i, exp_map in enumerate(exp_maps):
@@ -845,685 +798,201 @@ def evaluate_diffraction_angles(experiment, controller=None):
 
 
 def _grand_loop_inner(
-    image_stack, angles, precomp, coords, experiment, start=0, stop=None
-):
-    """Actual simulation code for a chunk of data. It will be used both,
-    in single processor and multiprocessor cases. Chunking is performed
-    on the coords.
+    image_stack: np.ndarray, angles: Sequence[np.ndarray],
+    precomp: Sequence[tuple[np.ndarray, np.ndarray]], coords: np.ndarray,
+    experiment: NearFieldExperiment, start: int = 0, stop: int | None = None,
+) -> tuple[slice, np.ndarray]:
+    """Score each trial grain at the voxel coordinates in [start, stop)."""
+    stop = len(coords) if stop is None else min(len(coords), stop)
+    confidence = np.zeros((len(angles), stop - start))
+    distort: Callable[[np.ndarray], np.ndarray] | None = None
+    if experiment.distortion is not None:
+        if isinstance(experiment.distortion, tuple):
+            function, parameters = experiment.distortion
 
-    image_stack -- the image stack from the sensors
-    angles -- the angles (grains) to test
-    coords -- all the coords to test
-    precomp -- (gvec_cs, rmat_ss) precomputed for each grain
-    experiment -- bag with experiment parameters
-    start -- chunk start offset
-    stop -- chunk end offset
-    """
+            def distort(xy: np.ndarray) -> np.ndarray:
+                return function(xy, parameters, invert=True)
+        else:
+            distort = experiment.distortion.apply_inverse
 
-    t = timeit.default_timer()
-    n_coords = len(coords)
-    n_angles = len(angles)
-
-    # experiment geometric layout parameters
-    rD = experiment.rMat_d
-    rCn = experiment.rMat_c
-    tD = experiment.tVec_d
-    tS = experiment.tVec_s
-
-    # experiment panel related configuration
-    base = experiment.base
-    inv_deltas = experiment.inv_deltas
-    clip_vals = experiment.clip_vals
-    distortion = experiment.distortion
-    bsp = experiment.bsp  # beam stop vertical center and width
-
-    _to_detector = xfcapi.gvec_to_xy
-    # _to_detector = _gvec_to_detector_array
-    stop = min(stop, n_coords) if stop is not None else n_coords
-
-    # FIXME: distortion hanlding is broken!
-    distortion_fn = None
-    if distortion is not None and len(distortion > 0):
-        distortion_fn, distortion_args = distortion
-
-    acc_detector = 0.0
-    acc_distortion = 0.0
-    acc_quant_clip = 0.0
-    confidence = np.zeros((n_angles, stop - start))
-    grains = 0
-    crds = 0
-
-    if distortion_fn is None:
-        for igrn in range(n_angles):
-            angs = angles[igrn]
-            rC = rCn[igrn]
-            gvec_cs, rMat_ss = precomp[igrn]
-            grains += 1
-            for icrd in range(start, stop):
-                t0 = timeit.default_timer()
-                det_xy = _to_detector(gvec_cs, rD, rMat_ss, rC, tD, tS, coords[icrd])
-                t1 = timeit.default_timer()
-                c = _quant_and_clip_confidence(
-                    det_xy,
-                    angs[:, 2],
-                    image_stack,
-                    base,
-                    inv_deltas,
-                    clip_vals,
-                    bsp,
-                )
-                t2 = timeit.default_timer()
-                acc_detector += t1 - t0
-                acc_quant_clip += t2 - t1
-                crds += 1
-                confidence[igrn, icrd - start] = c
-    else:
-        for igrn in range(n_angles):
-            angs = angles[igrn]
-            rC = rCn[igrn]
-            gvec_cs, rMat_ss = precomp[igrn]
-            grains += 1
-            for icrd in range(start, stop):
-                t0 = timeit.default_timer()
-                tmp_xys = _to_detector(
-                    gvec_cs, rD, rMat_ss, rC, tD, tS, coords[icrd]
-                )  # changed to tmp_xys from det_xy, dcp 2021_05_30
-                t1 = timeit.default_timer()
-                det_xy = distortion_fn(tmp_xys, distortion_args, invert=True)
-                t2 = timeit.default_timer()
-                c = _quant_and_clip_confidence(
-                    det_xy,
-                    angs[:, 2],
-                    image_stack,
-                    base,
-                    inv_deltas,
-                    clip_vals,
-                    bsp,
-                )
-                t3 = timeit.default_timer()
-                acc_detector += t1 - t0
-                acc_distortion += t2 - t1
-                acc_quant_clip += t3 - t2
-                crds += 1
-                confidence[igrn, icrd - start] = c
-
-    t = timeit.default_timer() - t
+    rotations_c = np.asarray(experiment.rMat_c).reshape(-1, 3, 3)
+    for grain, (gvecs, sample_rotations) in enumerate(precomp):
+        omegas = angles[grain][:, 2]
+        for column, coordinate in enumerate(coords[start:stop]):
+            xy = xfcapi.gvec_to_xy(gvecs, experiment.rMat_d, sample_rotations,
+                                   rotations_c[grain], experiment.tVec_d, experiment.tVec_s,
+                                   coordinate)
+            if distort is not None:
+                xy = distort(xy)
+            confidence[grain, column] = _quant_and_clip_confidence(
+                xy, omegas, image_stack, experiment.base, experiment.inv_deltas,
+                experiment.clip_vals, experiment.bsp,
+            )
     return slice(start, stop), confidence
 
 
-def generate_test_grid(low, top, samples):
+def generate_test_grid(low: float, top: float, samples: int) -> np.ndarray:
     """generates a test grid of coordinates"""
     cvec_s = np.linspace(low, top, samples)
     Xs, Ys, Zs = np.meshgrid(cvec_s, cvec_s, cvec_s)
     return np.vstack([Xs.flatten(), Ys.flatten(), Zs.flatten()]).T
 
 
-# Multiprocessing bits ========================================================
-#
-# The parallellized part of test_orientations uses some big arrays as part of
-# the state that needs to be communicated to the spawn processes.
-#
-# On fork platforms, take advantage of process memory inheritance.
-#
-# On non fork platforms, rely on joblib dumping the state to disk and loading
-# back in the target processes, pickling only the minimal information to load
-# state back. Pickling the big arrays directly was causing memory errors and
-# would be less efficient in memory (as joblib memmaps by default the big
-# arrays, meaning they may be shared between processes).
+_LoopState = tuple[int, np.ndarray, Sequence[np.ndarray], Sequence[tuple[np.ndarray, np.ndarray]],
+                   np.ndarray, NearFieldExperiment]
+_mp_state: _LoopState
 
 
-def multiproc_inner_loop(chunk):
-    """function to use in multiprocessing that computes the simulation over the
-    task's alloted chunk of data"""
-
-    chunk_size = _mp_state[0]
-    n_coords = len(_mp_state[4])
-
-    (offset, size) = get_offset_size(n_coords)
-
-    chunk_stop = min(offset + size, chunk + chunk_size)
-    return _grand_loop_inner(*_mp_state[1:], start=chunk, stop=chunk_stop)
+def multiproc_inner_loop(chunk: int | tuple[int, int]) -> tuple[slice, np.ndarray]:
+    """Score the assigned voxel chunk in a worker."""
+    chunk_size, images, angles, precomp, coords, experiment = _mp_state
+    if isinstance(chunk, tuple):
+        start, stop = chunk
+    else:
+        offset, size = get_offset_size(len(coords))
+        start, stop = chunk, min(offset + size, chunk + chunk_size)
+    return _grand_loop_inner(images, angles, precomp, coords, experiment, start=start, stop=stop)
 
 
-def worker_init(id_state, id_exp):
-    """process initialization function. This function is only used when the
-    child processes are spawned (instead of forked). When using the fork model
-    of multiprocessing the data is just inherited in process memory."""
+def _set_worker_state(state: _LoopState) -> None:
+    global _mp_state
+    _mp_state = state
+
+
+def worker_init(id_state: str, id_exp: str) -> None:
+    """Open shared voxel and image arrays in a spawned worker."""
     import joblib
 
-    global _mp_state
-    state = joblib.load(id_state)
-    experiment = joblib.load(id_exp)
-    _mp_state = state + (experiment,)
+    _set_worker_state((*joblib.load(id_state, mmap_mode='c'), joblib.load(id_exp)))
 
 
 @contextlib.contextmanager
-def grand_loop_pool(ncpus, state):
-    """function that handles the initialization of multiprocessing. It handles
-    properly the use of spawned vs forked multiprocessing. The multiprocessing
-    can be either 'fork' or 'spawn', with 'spawn' being required in non-fork
-    platforms (like Windows) and 'fork' being preferred on fork platforms due
-    to its efficiency.
-    """
-    # state = ( chunk_size,
-    #           image_stack,
-    #           angles,
-    #           precomp,
-    #           coords,
-    #           experiment )
-    global _multiprocessing_start_method
-
-    try:
-        multiprocessing.set_start_method(_multiprocessing_start_method)
-    except:
-        logger.info('Multiprocessing context already set')
-
-    if _multiprocessing_start_method == 'fork':
-        # Use FORK multiprocessing.
-
-        # All read-only data can be inherited in the process. So we "pass" it
-        # as a global that the child process will be able to see. At the end of
-        # theprocessing the global is removed.
-        global _mp_state
-        _mp_state = state
-        pool = multiprocessing.Pool(ncpus)
-        yield pool
-        del _mp_state
+def grand_loop_pool(ncpus: int, state: _LoopState, start_method: str | None = None) -> Iterator[Pool]:
+    """Share the image stack by inheritance on fork and by memory mapping on spawn."""
+    context = multiprocessing.get_context(start_method)
+    if context.get_start_method() == 'fork':
+        with context.Pool(ncpus, _set_worker_state, (state,)) as pool:
+            yield pool
     else:
-        # Use SPAWN multiprocessing.
-
-        # As we can not inherit process data, all the required data is
-        # serialized into a temporary directory using joblib. The
-        # multiprocessing pool will have the "worker_init" as initialization
-        # function that takes the key for the serialized data, which will be
-        # used to load the parameter memory into the spawn process (also using
-        # joblib). In theory, joblib uses memmap for arrays if they are not
-        # compressed, so no compression is used for the bigger arrays.
         import joblib
 
-        tmp_dir = tempfile.mkdtemp(suffix='-nf-grand-loop')
-        try:
-            # dumb dumping doesn't seem to work very well.. do something ad-hoc
-            logger.info('Using "%s" as temporary directory.', tmp_dir)
-
-            id_exp = joblib.dump(
-                state[-1],
-                os.path.join(tmp_dir, 'grand-loop-experiment.gz'),
-                compress=True,
-            )
-            id_state = joblib.dump(state[:-1], os.path.join(tmp_dir, 'grand-loop-data'))
-            pool = multiprocessing.Pool(ncpus, worker_init, (id_state[0], id_exp[0]))
-            yield pool
-        finally:
-            logger.info('Deleting "%s".', tmp_dir)
-            shutil.rmtree(tmp_dir)
+        with tempfile.TemporaryDirectory(suffix='-nf-grand-loop') as directory:
+            data = joblib.dump(state[:-1], os.path.join(directory, 'data'))[0]
+            experiment = joblib.dump(state[-1], os.path.join(directory, 'experiment.gz'))[0]
+            with context.Pool(ncpus, worker_init, (data, experiment)) as pool:
+                yield pool
 
 
 # %% Test Grid Generation
 
 
-def gen_nf_test_grid(cross_sectional_dim, v_bnds, voxel_spacing):
-
-    Zs_list = np.arange(
-        -cross_sectional_dim / 2.0 + voxel_spacing / 2.0,
-        cross_sectional_dim / 2.0,
-        voxel_spacing,
-    )
-    Xs_list = np.arange(
-        -cross_sectional_dim / 2.0 + voxel_spacing / 2.0,
-        cross_sectional_dim / 2.0,
-        voxel_spacing,
-    )
-
-    if v_bnds[0] == v_bnds[1]:
-        Xs, Ys, Zs = np.meshgrid(Xs_list, v_bnds[0], Zs_list)
-    else:
-        Xs, Ys, Zs = np.meshgrid(
-            Xs_list,
-            np.arange(v_bnds[0] + voxel_spacing / 2.0, v_bnds[1], voxel_spacing),
-            Zs_list,
-        )
-        # note numpy shaping of arrays is goofy, returns(length(y),length(x),length(z))
-
-    test_crds = np.vstack([Xs.flatten(), Ys.flatten(), Zs.flatten()]).T
-    n_crds = len(test_crds)
-
-    return test_crds, n_crds, Xs, Ys, Zs
+def _voxel_grid(
+    x: np.ndarray, z: np.ndarray, v_bnds: Sequence[float], spacing: float,
+) -> tuple[np.ndarray, int, np.ndarray, np.ndarray, np.ndarray]:
+    low, high = v_bnds
+    y = [low] if low == high else np.arange(low + spacing / 2, high, spacing)
+    xs, ys, zs = np.meshgrid(x, y, z)
+    points = np.vstack((xs.ravel(), ys.ravel(), zs.ravel())).T
+    return points, len(points), xs, ys, zs
 
 
-def gen_nf_test_grid_tomo(x_dim_pnts, z_dim_pnts, v_bnds, voxel_spacing):
-
-    if v_bnds[0] == v_bnds[1]:
-        Xs, Ys, Zs = np.meshgrid(
-            np.arange(x_dim_pnts), v_bnds[0], np.arange(z_dim_pnts)
-        )
-    else:
-        Xs, Ys, Zs = np.meshgrid(
-            np.arange(x_dim_pnts),
-            np.arange(v_bnds[0] + voxel_spacing / 2.0, v_bnds[1], voxel_spacing),
-            np.arange(z_dim_pnts),
-        )
-        # note numpy shaping of arrays is goofy, returns(length(y),length(x),length(z))
-
-    Zs = (Zs - (z_dim_pnts / 2)) * voxel_spacing
-    Xs = (Xs - (x_dim_pnts / 2)) * voxel_spacing
-
-    test_crds = np.vstack([Xs.flatten(), Ys.flatten(), Zs.flatten()]).T
-    n_crds = len(test_crds)
-
-    return test_crds, n_crds, Xs, Ys, Zs
+def gen_nf_test_grid(
+    cross_sectional_dim: float, v_bnds: Sequence[float], voxel_spacing: float,
+) -> tuple[np.ndarray, int, np.ndarray, np.ndarray, np.ndarray]:
+    half = cross_sectional_dim / 2
+    axis = np.arange(-half + voxel_spacing / 2, half, voxel_spacing)
+    return _voxel_grid(axis, axis, v_bnds, voxel_spacing)
 
 
-# %%
+def gen_nf_test_grid_tomo(
+    x_dim_pnts: int, z_dim_pnts: int, v_bnds: Sequence[float], voxel_spacing: float,
+) -> tuple[np.ndarray, int, np.ndarray, np.ndarray, np.ndarray]:
+    x = (np.arange(x_dim_pnts) - x_dim_pnts / 2) * voxel_spacing
+    z = (np.arange(z_dim_pnts) - z_dim_pnts / 2) * voxel_spacing
+    return _voxel_grid(x, z, v_bnds, voxel_spacing)
 
 
 def gen_nf_dark(
-    data_folder,
-    img_nums,
-    num_for_dark,
-    nrows,
-    ncols,
-    dark_type='median',
-    stem='nf_',
-    num_digits=5,
-    ext='.tif',
-):
-
-    dark_stack = np.zeros([num_for_dark, nrows, ncols])
-
-    logger.info('Loading data for dark generation...')
-    for ii in np.arange(num_for_dark):
-        logger.info(f'Image #: {ii}')
-        dark_stack[ii, :, :] = imgio.imread(
-            data_folder + '%s' % (stem) + str(img_nums[ii]).zfill(num_digits) + ext
-        )
-        # image_stack[ii,:,:]=np.flipud(tmp_img>threshold)
-
+    data_folder: str, img_nums: Sequence[int], num_for_dark: int, nrows: int, ncols: int,
+    dark_type: str = 'median', stem: str = 'nf_', num_digits: int = 5, ext: str = '.tif',
+) -> np.ndarray:
+    numbers = (img_nums[i] for i in range(num_for_dark))
+    stack = np.empty((num_for_dark, nrows, ncols))
+    for slot, frame in zip(stack, numbered_images(data_folder, numbers, stem, num_digits, ext)):
+        slot[:] = frame
     if dark_type == 'median':
-        logger.info('Making median...')
-        dark = np.median(dark_stack, axis=0)
-    elif dark_type == 'min':
-        logger.info('Making min...')
-        dark = np.min(dark_stack, axis=0)
-
-    return dark
-
-
-# %%
+        return np.median(stack, axis=0, overwrite_input=True)
+    if dark_type == 'min':
+        return np.min(stack, axis=0)
+    raise ValueError(f'Unknown dark image reduction {dark_type!r}')
 
 
 def gen_nf_cleaned_image_stack(
-    data_folder,
-    img_nums,
-    dark,
-    nrows,
-    ncols,
-    process_type='gaussian',
-    process_args=[4.5, 5],
-    threshold=1.5,
-    ome_dilation_iter=1,
-    stem='nf_',
-    num_digits=5,
-    ext='.tif',
-):
-
-    image_stack = np.zeros([img_nums.shape[0], nrows, ncols], dtype=bool)
-
-    logger.info('Loading and Cleaning Images...')
-
-    if process_type == 'gaussian':
-        sigma = process_args[0]
-        size = process_args[1].astype(int)  # needs to be int
-
-        for ii in np.arange(img_nums.shape[0]):
-            logger.info(f'Image #: {ii}')
-            tmp_img = (
-                imgio.imread(
-                    data_folder
-                    + '%s' % (stem)
-                    + str(img_nums[ii]).zfill(num_digits)
-                    + ext
-                )
-                - dark
-            )
-            # image procesing
-            tmp_img = filters.gaussian(tmp_img, sigma=sigma)
-
-            tmp_img = img.morphology.grey_closing(tmp_img, size=(size, size))
-
-            binary_img = img.morphology.binary_fill_holes(tmp_img > threshold)
-            image_stack[ii, :, :] = binary_img
-
-    else:
-
-        num_erosions = process_args[0]
-        num_dilations = process_args[1]
-
-        for ii in np.arange(img_nums.shape[0]):
-            logger.info(f'Image #: {ii}')
-            tmp_img = (
-                imgio.imread(
-                    data_folder
-                    + '%s' % (stem)
-                    + str(img_nums[ii]).zfill(num_digits)
-                    + ext
-                )
-                - dark
-            )
-            # image procesing
-            image_stack[ii, :, :] = img.morphology.binary_erosion(
-                tmp_img > threshold, iterations=num_erosions
-            )
-            image_stack[ii, :, :] = img.morphology.binary_dilation(
-                image_stack[ii, :, :], iterations=num_dilations
-            )
-
-    # %A final dilation that includes omega
-    logger.info('Final Dilation Including Omega....')
-    image_stack = img.morphology.binary_dilation(
-        image_stack, iterations=ome_dilation_iter
-    )
-
-    return image_stack
-
-
-# %%
-
-
-def gen_trial_exp_data(
-    grain_out_file,
-    det_file,
-    mat_file,
-    mat_name,
-    max_tth,
-    comp_thresh,
-    chi2_thresh,
-    misorientation_bnd,
-    misorientation_spacing,
-    ome_range_deg,
-    nframes,
-    beam_stop_parms,
-):
-
-    logger.info('Loading Grain Data...')
-    # gen_grain_data
-    ff_data = np.loadtxt(grain_out_file)
-
-    # ff_data=np.atleast_2d(ff_data[2,:])
-
-    exp_maps = ff_data[:, 3:6]
-    t_vec_ds = ff_data[:, 6:9]
-
-    #
-    completeness = ff_data[:, 1]
-
-    chi2 = ff_data[:, 2]
-
-    n_grains = exp_maps.shape[0]
-
-    rMat_c = rotations.rotMatOfExpMap(exp_maps.T)
-
-    cut = np.where(np.logical_and(completeness > comp_thresh, chi2 < chi2_thresh))[0]
-    exp_maps = exp_maps[cut, :]
-    t_vec_ds = t_vec_ds[cut, :]
-    chi2 = chi2[cut]
-
-    # Add Misorientation
-    mis_amt = misorientation_bnd * np.pi / 180.0
-    spacing = misorientation_spacing * np.pi / 180.0
-
-    mis_steps = int(misorientation_bnd / misorientation_spacing)
-
-    ori_pts = np.arange(-mis_amt, (mis_amt + (spacing * 0.999)), spacing)
-    num_ori_grid_pts = ori_pts.shape[0] ** 3
-    num_oris = exp_maps.shape[0]
-
-    XsO, YsO, ZsO = np.meshgrid(ori_pts, ori_pts, ori_pts)
-
-    grid0 = np.vstack([XsO.flatten(), YsO.flatten(), ZsO.flatten()]).T
-
-    exp_maps_expanded = np.zeros([num_ori_grid_pts * num_oris, 3])
-    t_vec_ds_expanded = np.zeros([num_ori_grid_pts * num_oris, 3])
-
-    for ii in np.arange(num_oris):
-        pts_to_use = np.arange(num_ori_grid_pts) + ii * num_ori_grid_pts
-        exp_maps_expanded[pts_to_use, :] = grid0 + np.r_[exp_maps[ii, :]]
-        t_vec_ds_expanded[pts_to_use, :] = np.r_[t_vec_ds[ii, :]]
-
-    exp_maps = exp_maps_expanded
-    t_vec_ds = t_vec_ds_expanded
-
-    n_grains = exp_maps.shape[0]
-
-    rMat_c = rotations.rotMatOfExpMap(exp_maps.T)
-
-    logger.info('Loading Instrument Data...')
-    ome_period_deg = (
-        ome_range_deg[0][0],
-        (ome_range_deg[0][0] + 360.0),
-    )  # degrees
-    ome_step_deg = (ome_range_deg[0][1] - ome_range_deg[0][0]) / nframes  # degrees
-
-    ome_period = (
-        ome_period_deg[0] * np.pi / 180.0,
-        ome_period_deg[1] * np.pi / 180.0,
-    )
-    ome_range = [
-        (
-            ome_range_deg[0][0] * np.pi / 180.0,
-            ome_range_deg[0][1] * np.pi / 180.0,
-        )
-    ]
-    ome_step = ome_step_deg * np.pi / 180.0
-
-    ome_edges = np.arange(nframes + 1) * ome_step + ome_range[0][0]  # fixed 2/26/17
-
-    instr = load_instrument(det_file)
-    panel = next(iter(instr.detectors.values()))  # !!! there is only 1
-
-    # tranform paramters
-    #   Sample
-    chi = instr.chi
-    tVec_s = instr.tvec
-    #   Detector
-    rMat_d = panel.rmat
-    tilt_angles_xyzp = np.asarray(rotations.angles_from_rmat_xyz(rMat_d))
-    tVec_d = panel.tvec
-
-    # pixels
-    row_ps = panel.pixel_size_row
-    col_ps = panel.pixel_size_col
-    pixel_size = (row_ps, col_ps)
-    nrows = panel.rows
-    ncols = panel.cols
-
-    # panel dimensions
-    panel_dims = [tuple(panel.corner_ll), tuple(panel.corner_ur)]
-
-    x_col_edges = panel.col_edge_vec
-    y_row_edges = panel.row_edge_vec
-    rx, ry = np.meshgrid(x_col_edges, y_row_edges)
-
-    max_pixel_tth = instrument.max_tth(instr)
-
-    detector_params = np.hstack([tilt_angles_xyzp, tVec_d, chi, tVec_s])
-    distortion = panel.distortion  # !!! must be None for now
-
-    # a different parametrization for the sensor
-    # (makes for faster quantization)
-    base = np.array([x_col_edges[0], y_row_edges[0], ome_edges[0]])
-    deltas = np.array(
-        [
-            x_col_edges[1] - x_col_edges[0],
-            y_row_edges[1] - y_row_edges[0],
-            ome_edges[1] - ome_edges[0],
-        ]
-    )
-    inv_deltas = 1.0 / deltas
-    clip_vals = np.array([ncols, nrows])
-
-    # # dilation
-    # max_diameter = np.sqrt(3)*0.005
-    # row_dilation = int(np.ceil(0.5 * max_diameter/row_ps))
-    # col_dilation = int(np.ceil(0.5 * max_diameter/col_ps))
-
-    logger.info('Loading Materials Data...')
-    # crystallography data
-    beam_energy = valunits.valWUnit("beam_energy", "energy", instr.beam_energy, "keV")
-    beam_wavelength = constants.keVToAngstrom(beam_energy.getVal('keV'))
-    if max_tth is not None:
-        dmin = valunits.valWUnit(
-            "dmin",
-            "length",
-            0.5 * beam_wavelength / np.sin(0.5 * np.radians(max_tth)),
-            "angstrom",
-        )
-    else:
-        dmin = valunits.valWUnit(
-            "dmin",
-            "length",
-            0.5 * beam_wavelength / np.sin(0.5 * max_pixel_tth),
-            "angstrom",
-        )
-
-    # material loading
-    mats = material.load_materials_hdf5(mat_file, dmin=dmin, kev=beam_energy)
-    pd = mats[mat_name].planeData
-
-    if max_tth is not None:
-        pd.tThMax = np.amax(np.radians(max_tth))
-    else:
-        pd.tThMax = np.amax(max_pixel_tth)
-
-    logger.info('Final Assembly...')
-    experiment = argparse.Namespace()
-    # grains related information
-    experiment.n_grains = n_grains  # this can be derived from other values...
-    experiment.rMat_c = rMat_c  # n_grains rotation matrices (one per grain)
-    experiment.exp_maps = exp_maps  # n_grains exp_maps (one per grain)
-
-    experiment.plane_data = pd
-    experiment.detector_params = detector_params
-    experiment.pixel_size = pixel_size
-    experiment.ome_range = ome_range
-    experiment.ome_period = ome_period
-    experiment.x_col_edges = x_col_edges
-    experiment.y_row_edges = y_row_edges
-    experiment.ome_edges = ome_edges
-    experiment.ncols = ncols
-    experiment.nrows = nrows
-    experiment.nframes = nframes  # used only in simulate...
-    experiment.rMat_d = rMat_d
-    experiment.tVec_d = tVec_d
-    experiment.chi = chi  # note this is used to compute S... why is it needed?
-    experiment.tVec_s = tVec_s
-    experiment.rMat_c = rMat_c
-    # ns.row_dilation = 0 #done beforehand row_dilation, disabled
-    # experiemnt.col_dilation = 0 #col_dilation
-    experiment.distortion = distortion
-    experiment.panel_dims = panel_dims  # used only in simulate...
-    experiment.base = base
-    experiment.inv_deltas = inv_deltas
-    experiment.clip_vals = clip_vals
-    experiment.bsp = beam_stop_parms
-
-    if mis_steps == 0:
-        nf_to_ff_id_map = cut
-    else:
-        nf_to_ff_id_map = np.tile(cut, 3**3 * mis_steps)
-
-    return experiment, nf_to_ff_id_map
+    data_folder: str, img_nums: Sequence[int], dark: np.ndarray, nrows: int, ncols: int,
+    process_type: str = 'gaussian', process_args: Sequence[float] = (4.5, 5),
+    threshold: float = 1.5, ome_dilation_iter: int = 1, stem: str = 'nf_',
+    num_digits: int = 5, ext: str = '.tif',
+) -> np.ndarray:
+    stack = np.empty((len(img_nums), nrows, ncols), dtype=bool)
+    first, second = process_args[:2]
+    for slot, frame in zip(stack, numbered_images(data_folder, img_nums, stem, num_digits, ext)):
+        corrected = frame - dark
+        if process_type == 'gaussian':
+            smooth = filters.gaussian(corrected, sigma=first)
+            closed = img.grey_closing(smooth, size=(int(second), int(second)))
+            slot[:] = img.binary_fill_holes(closed > threshold)
+        else:
+            eroded = img.binary_erosion(corrected > threshold, iterations=int(first))
+            slot[:] = img.binary_dilation(eroded, iterations=int(second))
+    return img.binary_dilation(stack, iterations=ome_dilation_iter)
 
 
 def process_raw_confidence(
-    raw_confidence, vol_shape=None, id_remap=None, min_thresh=0.0
-):
-
-    logger.info('Compiling Confidence Map...')
-    if vol_shape == None:
-        confidence_map = np.max(raw_confidence, axis=0)
-        grain_map = np.argmax(raw_confidence, axis=0)
-    else:
-        confidence_map = np.max(raw_confidence, axis=0).reshape(vol_shape)
-        grain_map = np.argmax(raw_confidence, axis=0).reshape(vol_shape)
-
-    # fix grain indexing
-    not_indexed = np.where(confidence_map <= min_thresh)
-    grain_map[not_indexed] = -1
-
+    raw_confidence: np.ndarray, vol_shape: Sequence[int] | None = None,
+    id_remap: Sequence[int] | np.ndarray | None = None, min_thresh: float = 0.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    logger.info('Compiling confidence map...')
+    confidence = np.max(raw_confidence, axis=0)
+    grains = np.argmax(raw_confidence, axis=0)
+    if vol_shape is not None:
+        confidence, grains = confidence.reshape(vol_shape), grains.reshape(vol_shape)
+    grains[confidence <= min_thresh] = -1
     if id_remap is not None:
-        max_grain_no = np.max(grain_map)
-        grain_map_copy = copy.copy(grain_map)
-        logger.info('Remapping grain ids to ff...')
-        for ii in np.arange(max_grain_no):
-            this_grain = np.where(grain_map == ii)
-            grain_map_copy[this_grain] = id_remap[ii]
-        grain_map = grain_map_copy
-
-    return grain_map.astype(int), confidence_map
+        # Preserve the original remapping interval [0, largest indexed grain).
+        last = grains.max()
+        mask = (grains >= 0) & (grains < last)
+        grains[mask] = np.asarray(id_remap)[grains[mask]]
+    return grains, confidence
 
 
-# %%
-def save_raw_confidence(save_dir, save_stem, raw_confidence, id_remap=None):
-    logger.info('Saving raw confidence, might take a while...')
-    if id_remap is not None:
-        np.savez(
-            save_dir + save_stem + '_raw_confidence.npz',
-            raw_confidence=raw_confidence,
-            id_remap=id_remap,
-        )
-    else:
-        np.savez(
-            save_dir + save_stem + '_raw_confidence.npz',
-            raw_confidence=raw_confidence,
-        )
+class _OptionalMap(TypedDict, total=False):
+    id_remap: np.ndarray
+
+
+def save_raw_confidence(
+    save_dir: str, save_stem: str, raw_confidence: np.ndarray, id_remap: np.ndarray | None = None,
+) -> None:
+    logger.info('Saving raw confidence...')
+    extra: _OptionalMap = {} if id_remap is None else {'id_remap': id_remap}
+    np.savez(save_dir + save_stem + '_raw_confidence.npz', raw_confidence=raw_confidence, **extra)
 
 
 def save_nf_data(
-    save_dir,
-    save_stem,
-    grain_map,
-    confidence_map,
-    Xs,
-    Ys,
-    Zs,
-    ori_list,
-    id_remap=None,
-):
+    save_dir: str, save_stem: str, grain_map: np.ndarray, confidence_map: np.ndarray,
+    Xs: np.ndarray, Ys: np.ndarray, Zs: np.ndarray, ori_list: np.ndarray,
+    id_remap: np.ndarray | None = None,
+) -> None:
     logger.info('Saving grain map data...')
-    if id_remap is not None:
-        np.savez(
-            save_dir + save_stem + '_grain_map_data.npz',
-            grain_map=grain_map,
-            confidence_map=confidence_map,
-            Xs=Xs,
-            Ys=Ys,
-            Zs=Zs,
-            ori_list=ori_list,
-            id_remap=id_remap,
-        )
-    else:
-        np.savez(
-            save_dir + save_stem + '_grain_map_data.npz',
-            grain_map=grain_map,
-            confidence_map=confidence_map,
-            Xs=Xs,
-            Ys=Ys,
-            Zs=Zs,
-            ori_list=ori_list,
-        )
+    extra: _OptionalMap = {} if id_remap is None else {'id_remap': id_remap}
+    np.savez(save_dir + save_stem + '_grain_map_data.npz', grain_map=grain_map,
+             confidence_map=confidence_map, Xs=Xs, Ys=Ys, Zs=Zs, ori_list=ori_list, **extra)
 
 
 def scan_detector_parm(
-    image_stack,
-    experiment,
-    test_crds,
-    controller,
-    parm_to_opt,
-    parm_range,
-    slice_shape,
-    ang='deg',
-):
+    image_stack: np.ndarray, experiment: NearFieldExperiment, test_crds: np.ndarray,
+    controller: ProcessController, parm_to_opt: int, parm_range: Sequence[float] | np.ndarray,
+    slice_shape: Sequence[int], ang: str = 'deg',
+) -> tuple[np.ndarray, np.ndarray]:
     # 0-distance
     # 1-x center
     # 2-y center
@@ -1542,14 +1011,7 @@ def scan_detector_parm(
 
     multiprocessing_start_method = 'fork' if hasattr(os, 'fork') else 'spawn'
 
-    # current detector parameters, note the value for the actively optimized
-    # parameters will be ignored
-    distance = experiment.detector_params[5]  # mm
-    x_cen = experiment.detector_params[3]  # mm
-    y_cen = experiment.detector_params[4]  # mm
-    xtilt = experiment.detector_params[0]
-    ytilt = experiment.detector_params[1]
-    ztilt = experiment.detector_params[2]
+    tilt = np.array(experiment.detector_params[:3], dtype=float)
     ome_range = copy.copy(experiment.ome_range)
     ome_period = copy.copy(experiment.ome_period)
     ome_edges = copy.copy(experiment.ome_edges)
@@ -1562,26 +1024,11 @@ def scan_detector_parm(
     for jj in np.arange(num_parm_pts):
         logger.info(f'cycle {jj + 1} of {num_parm_pts}')
 
-        # overwrite translation vector components
-        if parm_to_opt == 0:
-            tmp_td[2] = parm_vector[jj]
-
-        if parm_to_opt == 1:
-            tmp_td[0] = parm_vector[jj]
-
-        if parm_to_opt == 2:
-            tmp_td[1] = parm_vector[jj]
-
-        if parm_to_opt == 3:
-            rMat_d_tmp = xfcapi.make_detector_rmat([parm_vector[jj], ytilt, ztilt])
-        elif parm_to_opt == 4:
-            rMat_d_tmp = xfcapi.make_detector_rmat([xtilt, parm_vector[jj], ztilt])
-        elif parm_to_opt == 5:
-            rMat_d_tmp = xfcapi.make_detector_rmat([xtilt, ytilt, parm_vector[jj]])
-        else:
-            rMat_d_tmp = xfcapi.make_detector_rmat([xtilt, ytilt, ztilt])
-
-        experiment.rMat_d = rMat_d_tmp
+        if parm_to_opt in (0, 1, 2):  # distance, x center, y center
+            tmp_td[(2, 0, 1)[int(parm_to_opt)]] = parm_vector[jj]
+        elif parm_to_opt in (3, 4, 5):
+            tilt[int(parm_to_opt) - 3] = parm_vector[jj]
+        experiment.rMat_d = xfcapi.make_detector_rmat(tilt)
         experiment.tVec_d = tmp_td
 
         if parm_to_opt == 6:
@@ -1612,7 +1059,10 @@ def scan_detector_parm(
     return trial_data, parm_vector
 
 
-def plot_ori_map(grain_map, confidence_map, exp_maps, layer_no, mat, id_remap=None):
+def plot_ori_map(
+    grain_map: np.ndarray, confidence_map: np.ndarray, exp_maps: np.ndarray, layer_no: int,
+    mat: material.Material, id_remap: Sequence[int] | np.ndarray | None = None,
+) -> None:
 
     grains_plot = np.squeeze(grain_map[layer_no, :, :])
     conf_plot = np.squeeze(confidence_map[layer_no, :, :])
@@ -1623,7 +1073,7 @@ def plot_ori_map(grain_map, confidence_map, exp_maps, layer_no, mat, id_remap=No
     )
     rgb_image[:, :, 3] = 1.0
 
-    for ii in np.arange(n_grains):
+    for ii in range(n_grains):
         if id_remap is not None:
             this_grain = np.where(np.squeeze(grains_plot) == id_remap[ii])
         else:
@@ -1642,26 +1092,25 @@ def plot_ori_map(grain_map, confidence_map, exp_maps, layer_no, mat, id_remap=No
             rgb_image[this_grain[0], this_grain[1], 1] = rgb[0][1]
             rgb_image[this_grain[0], this_grain[1], 2] = rgb[0][2]
 
-    fig1 = plt.figure()
+    plt.figure()
     plt.imshow(rgb_image, interpolation='none')
     plt.title('Layer %d Grain Map' % layer_no)
-    plt.hold(True)
     plt.imshow(
         conf_plot,
         vmin=0.0,
         vmax=1.0,
         interpolation='none',
-        cmap=plt.cm.gray,
+        cmap='gray',
         alpha=0.5,
     )
     plt.title('Layer %d Confidence Map' % layer_no)
     plt.show()
 
 
-def build_controller(check=None, generate=None, ncpus=2, chunk_size=10, limit=None):
-    # builds the controller to use based on the args
-
-    # result handle
+def build_controller(
+    check: str | os.PathLike[str] | None = None, generate: str | os.PathLike[str] | None = None,
+    ncpus: int = 2, chunk_size: int = 10, limit: int | None = None,
+) -> ProcessController:
     try:
         import progressbar
 
@@ -1689,185 +1138,3 @@ def build_controller(check=None, generate=None, ncpus=2, chunk_size=10, limit=No
         controller.set_limit('coords', lambda x: min(x, limit))
 
     return controller
-
-
-def output_grain_map(
-    data_location,
-    data_stems,
-    output_stem,
-    vol_spacing,
-    top_down=True,
-    save_type=['npz'],
-):
-
-    num_scans = len(data_stems)
-
-    confidence_maps = [None] * num_scans
-    grain_maps = [None] * num_scans
-    Xss = [None] * num_scans
-    Yss = [None] * num_scans
-    Zss = [None] * num_scans
-
-    if len(vol_spacing) == 1:
-        vol_shifts = np.arange(0, vol_spacing[0] * num_scans + 1e-12, vol_spacing[0])
-    else:
-        vol_shifts = vol_spacing
-
-    for ii in np.arange(num_scans):
-        logger.info(f'Loading Volume {ii} ....')
-        conf_data = np.load(
-            os.path.join(data_location, data_stems[ii] + '_grain_map_data.npz')
-        )
-
-        confidence_maps[ii] = conf_data['confidence_map']
-        grain_maps[ii] = conf_data['grain_map']
-        Xss[ii] = conf_data['Xs']
-        Yss[ii] = conf_data['Ys']
-        Zss[ii] = conf_data['Zs']
-
-    # assumes all volumes to be the same size
-    num_layers = grain_maps[0].shape[0]
-
-    total_layers = num_layers * num_scans
-
-    num_rows = grain_maps[0].shape[1]
-    num_cols = grain_maps[0].shape[2]
-
-    grain_map_stitched = np.zeros((total_layers, num_rows, num_cols))
-    confidence_stitched = np.zeros((total_layers, num_rows, num_cols))
-    Xs_stitched = np.zeros((total_layers, num_rows, num_cols))
-    Ys_stitched = np.zeros((total_layers, num_rows, num_cols))
-    Zs_stitched = np.zeros((total_layers, num_rows, num_cols))
-
-    for ii in np.arange(num_scans):
-        if top_down == True:
-            grain_map_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = grain_maps[num_scans - 1 - ii]
-            confidence_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = confidence_maps[num_scans - 1 - ii]
-            Xs_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = Xss[num_scans - 1 - ii]
-            Zs_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = Zss[num_scans - 1 - ii]
-            Ys_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = (Yss[num_scans - 1 - ii] + vol_shifts[ii])
-        else:
-
-            grain_map_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = grain_maps[ii]
-            confidence_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = confidence_maps[ii]
-            Xs_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = Xss[ii]
-            Zs_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = Zss[ii]
-            Ys_stitched[
-                ((ii) * num_layers) : ((ii) * num_layers + num_layers), :, :
-            ] = (Yss[ii] + vol_shifts[ii])
-
-    for ii in np.arange(len(save_type)):
-
-        if save_type[ii] == 'hdf5':
-            logger.info('Writing HDF5 data...')
-
-            hf = h5py.File(output_stem + '_assembled.h5', 'w')
-            hf.create_dataset('grain_map', data=grain_map_stitched)
-            hf.create_dataset('confidence', data=confidence_stitched)
-            hf.create_dataset('Xs', data=Xs_stitched)
-            hf.create_dataset('Ys', data=Ys_stitched)
-            hf.create_dataset('Zs', data=Zs_stitched)
-
-        elif save_type[ii] == 'npz':
-            logger.info('Writing NPZ data...')
-
-            np.savez(
-                output_stem + '_assembled.npz',
-                grain_map=grain_map_stitched,
-                confidence=confidence_stitched,
-                Xs=Xs_stitched,
-                Ys=Ys_stitched,
-                Zs=Zs_stitched,
-            )
-
-        elif save_type[ii] == 'vtk':
-            logger.info('Writing VTK data...')
-            # VTK Dump
-            Xslist = Xs_stitched[:, :, :].ravel()
-            Yslist = Ys_stitched[:, :, :].ravel()
-            Zslist = Zs_stitched[:, :, :].ravel()
-
-            grainlist = grain_map_stitched[:, :, :].ravel()
-            conflist = confidence_stitched[:, :, :].ravel()
-
-            num_pts = Xslist.shape[0]
-            num_cells = (total_layers - 1) * (num_rows - 1) * (num_cols - 1)
-
-            f = open(os.path.join(output_stem + '_assembled.vtk'), 'w')
-
-            f.write('# vtk DataFile Version 3.0\n')
-            f.write('grainmap Data\n')
-            f.write('ASCII\n')
-            f.write('DATASET UNSTRUCTURED_GRID\n')
-            f.write('POINTS %d double\n' % (num_pts))
-
-            for i in np.arange(num_pts):
-                f.write('%e %e %e \n' % (Xslist[i], Yslist[i], Zslist[i]))
-
-            scale2 = num_cols * num_rows
-            scale1 = num_cols
-
-            f.write('CELLS %d %d\n' % (num_cells, 9 * num_cells))
-            for k in np.arange(Xs_stitched.shape[0] - 1):
-                for j in np.arange(Xs_stitched.shape[1] - 1):
-                    for i in np.arange(Xs_stitched.shape[2] - 1):
-                        base = scale2 * k + scale1 * j + i
-                        p1 = base
-                        p2 = base + 1
-                        p3 = base + 1 + scale1
-                        p4 = base + scale1
-                        p5 = base + scale2
-                        p6 = base + scale2 + 1
-                        p7 = base + scale2 + scale1 + 1
-                        p8 = base + scale2 + scale1
-
-                        f.write(
-                            '8 %d %d %d %d %d %d %d %d \n'
-                            % (p1, p2, p3, p4, p5, p6, p7, p8)
-                        )
-
-            f.write('CELL_TYPES %d \n' % (num_cells))
-            for i in np.arange(num_cells):
-                f.write('12 \n')
-
-            f.write('POINT_DATA %d \n' % (num_pts))
-            f.write('SCALARS grain_id int \n')
-            f.write('LOOKUP_TABLE default \n')
-            for i in np.arange(num_pts):
-                f.write('%d \n' % (grainlist[i]))
-
-            f.write('FIELD FieldData 1 \n')
-            f.write('confidence 1 %d float \n' % (num_pts))
-            for i in np.arange(num_pts):
-                f.write('%e \n' % (conflist[i]))
-
-            f.close()
-
-        else:
-            logger.error(f'{save_type[ii]} is not a valid: hdf5, npz, vtk allowed.')
-
-    return (
-        grain_map_stitched,
-        confidence_stitched,
-        Xs_stitched,
-        Ys_stitched,
-        Zs_stitched,
-    )

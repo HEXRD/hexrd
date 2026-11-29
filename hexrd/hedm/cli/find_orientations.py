@@ -3,15 +3,14 @@
 import argparse
 import os
 import sys
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack
 from dataclasses import replace
 
 import numpy as np
 
 from hexrd.hedm.experiment import HedmExperiment
-from hexrd.hedm.find_orientations import find_orientations, write_results
 from hexrd.hedm._progress import Dashboard, stage
-from hexrd.hedm.cli import analysis_log, analysis_parser, logger, run_cli
+from hexrd.hedm.cli import analysis_log, analysis_parser, logger, profile_run, run_cli
 
 descr = 'Process rotation image series to find grain orientations'
 example = """
@@ -49,6 +48,8 @@ def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) ->
 
 
 def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
+    from hexrd.hedm.workflow import index
+
     with ExitStack() as stack:
         logger.info('=== begin find-orientations ===')
 
@@ -59,8 +60,6 @@ def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
                 working_dir=os.getcwd(),
                 new_file_placement=False,
             )
-            if experiment.active_material.dmin is None:
-                experiment.active_material.dmin = 0.5
             hkls = getattr(args, 'hkls', None)
             if isinstance(hkls, str):
                 hkls = [int(i) for i in hkls.split(',') if i]
@@ -86,22 +85,6 @@ def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
             logger.info('logging to %s', logfile)
             stack.enter_context(analysis_log(logfile))
 
-        if getattr(args, 'profile', False):
-            import cProfile
-            import io
-            import pstats
-
-        with cProfile.Profile() if getattr(args, 'profile', False) else nullcontext() as profile:
-            results = find_orientations(experiment, clean=args.clean)
-            with stage('Write results'):
-                output_dir = write_results(results, experiment)
-        if profile is not None:
-            summary = io.StringIO()
-            pstats.Stats(profile, stream=summary).sort_stats('cumulative').print_stats(50)
-            logger.info('%s', summary.getvalue())
-        logger.info(
-            'found %d grain(s); results written to %s',
-            results.num_grains, output_dir,
-        )
-
+        with profile_run(getattr(args, 'profile', False)):
+            index(experiment, clean=args.clean)
         logger.info('=== end find-orientations ===')

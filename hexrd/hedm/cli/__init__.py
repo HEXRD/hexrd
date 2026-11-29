@@ -4,10 +4,9 @@ import argparse
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, ExitStack
 import logging
-from pathlib import Path
 import sys
 
-from hexrd.hedm._progress import Dashboard, quiet_progress
+from hexrd.hedm._progress import Dashboard, _handler, analysis_log as analysis_log, quiet_progress
 
 logger = logging.getLogger('hexrd')
 
@@ -31,22 +30,21 @@ def analysis_parser(
 
 
 @contextmanager
-def _handler(handler: logging.Handler, level: int, fmt: str, datefmt: str) -> Iterator[None]:
-    handler.setLevel(level)
-    handler.setFormatter(logging.Formatter(fmt, datefmt))
-    logger.addHandler(handler)
-    try:
+def profile_run(enabled: bool, file: logging.FileHandler | None = None) -> Iterator[None]:
+    """Report cumulative call times after a successful profiled analysis."""
+    if not enabled:
         yield
-    finally:
-        logger.removeHandler(handler)
-        handler.close()
+        return
+    import cProfile
+    from io import StringIO
+    import pstats
 
-
-@contextmanager
-def analysis_log(path: str | Path) -> Iterator[logging.FileHandler]:
-    file = logging.FileHandler(path, mode='w')
-    with _handler(file, logger.level, '%(asctime)s - %(name)s - %(message)s', '%m-%d %H:%M:%S'):
-        yield file
+    with cProfile.Profile() as profiler:
+        yield
+    summary = StringIO()
+    pstats.Stats(profiler, stream=file.stream if file else summary).sort_stats('cumulative').print_stats(50)
+    if file is None:
+        logger.info('%s', summary.getvalue())
 
 
 def run_cli(

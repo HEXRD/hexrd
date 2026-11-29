@@ -3,17 +3,14 @@
 from __future__ import annotations
 
 import argparse
-import cProfile
-from contextlib import nullcontext
 import os
 from pathlib import Path
-import pstats
 from typing import Any, TYPE_CHECKING
 
 import numpy as np
 
-from hexrd.hedm._progress import Dashboard, activity, diagnostic, stage
-from hexrd.hedm.cli import analysis_log, analysis_parser, logger, run_cli
+from hexrd.hedm._progress import Dashboard, diagnostic, stage
+from hexrd.hedm.cli import analysis_log, analysis_parser, logger, profile_run, run_cli
 from hexrd.hedm.experiment import HedmExperiment
 
 if TYPE_CHECKING:
@@ -46,34 +43,27 @@ def configure_parser(sub_parsers: argparse._SubParsersAction) -> None:
     p.set_defaults(func=execute)
 
 
-def _initial_grains(
-    experiment: HedmExperiment, clean: bool, orientations: np.ndarray | None
-) -> tuple[np.ndarray, np.ndarray | None]:
-    from hexrd.hedm.grain_data import load_grain_seeds
-
-    table, orientations = load_grain_seeds(
-        experiment, clean, orientations, output=Path(experiment.analysis_dir) / 'grains.out'
-    )
-    if table is not None:
-        return table, orientations
-
-    from hexrd.hedm.find_orientations import _write_index_results, find_orientations
-
-    activity('Finding initial orientations')
-    result = find_orientations(experiment)
-    return _write_index_results(result, experiment), result.grain_orientations
-
-
 def execute(args: argparse.Namespace, parser: argparse.ArgumentParser | None) -> None:
     if getattr(args, 'realtime', None):
-        from hexrd.hedm.realtime import run_realtime
-        run_cli(args, run_realtime, fitting=True)
+        run_cli(args, _stream, fitting=True)
     else:
         run_cli(args, _execute, fitting=True)
 
 
+def _grain_ids(args: argparse.Namespace) -> list[int] | None:
+    return None if args.grains is None else list(map(int, args.grains.split(',')))
+
+
+def _stream(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
+    from hexrd.hedm.realtime import RealtimeOptions, stream
+
+    experiment = HedmExperiment(args.yml, working_dir=os.getcwd(), load_images=False)
+    stream(experiment, RealtimeOptions.model_validate(vars(args)), grain_ids=_grain_ids(args),
+           force=args.force, clean=args.clean, profile=args.profile, dashboard=dashboard)
+
+
 def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
-    from hexrd.hedm.fitgrains import fit_grains, load_fit_material, write_results
+    from hexrd.hedm.workflow import _initial_grains, refine
 
     with stage('Configuration'):
         base = HedmExperiment(args.yml, working_dir=os.getcwd())
@@ -81,7 +71,7 @@ def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
             HedmExperiment(args.yml, study=i, working_dir=os.getcwd())
             for i in range(len(base.studies))
         ]
-        ids = None if args.grains is None else list(map(int, args.grains.split(',')))
+        ids = _grain_ids(args)
     orientations = None
     for i, experiment in enumerate(experiments, 1):
         directory = Path(experiment.analysis_dir)
@@ -95,28 +85,16 @@ def _execute(args: argparse.Namespace, dashboard: Dashboard | None) -> None:
         directory.mkdir(parents=True, exist_ok=True)
         with analysis_log(directory / 'fit-grains.log') as logfile:
             logger.info('*** begin analysis "%s" ***', experiment.analysis_name)
-            with cProfile.Profile() if args.profile else nullcontext() as profiler:
-                with stage('Initial grains'):
-                    table, orientations = _initial_grains(experiment, args.clean, orientations)
-                with stage('Fit material'):
-                    material = load_fit_material(experiment)
-                    count = np.count_nonzero(~material._material.planeData.exclusions)
-                    activity(f'{material.name} · {count} HKLs')
-                    logger.info('using %d HKLs', count)
-                fits = fit_grains(
-                    experiment, table, material, show_progress=not args.quiet, ids_to_refine=ids,
-                    check_if_canceled_func=dashboard.cancelled.is_set if dashboard else None,
-                )
+            with profile_run(args.profile, logfile):
+                table, orientations = _initial_grains(experiment, args.clean, orientations)
+                grains = refine(experiment, table, grain_ids=ids, show_progress=not args.quiet,
+                                canceled=dashboard.cancelled.is_set if dashboard else None)
                 if dashboard:
                     dashboard.check_cancelled()
-                assert isinstance(fits, list)
-                with stage('Write results'):
-                    write_results(fits, experiment)
-                    if dashboard:
-                        diagnostic('Grains written', len(fits))
-                        mean = f'{np.mean([r[1] for r in fits]):.1%}' if fits else '—'
-                        diagnostic('Mean completeness', mean)
-                        diagnostic('Output directory', directory)
-            if profiler is not None:
-                pstats.Stats(profiler, stream=logfile.stream).sort_stats('cumulative').print_stats(50)
-            logger.info('Wrote %d grains to %s', len(fits), directory)
+                assert grains is not None
+                if dashboard:
+                    diagnostic('Grains written', grains.num_grains)
+                    mean = f'{np.mean(grains.completeness):.1%}' if grains.num_grains else '—'
+                    diagnostic('Mean completeness', mean)
+                    diagnostic('Output directory', directory)
+            logger.info('Wrote %d grains to %s', grains.num_grains, directory)

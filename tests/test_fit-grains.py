@@ -208,3 +208,39 @@ def test_cli_initialization_profile_and_overwrite(
     args.clean = False
     with pytest.raises(FileExistsError):
         cli.execute(args, None)
+
+
+def test_configured_workflow_from_path(
+    single_ge_include_path: Path, grains_reference_file_path: Path, test_data_dir: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import yaml
+    from hexrd.hedm import workflow
+    from hexrd.hedm.fitgrains import load_fit_material
+    from hexrd.hedm.grain_data import GrainData
+
+    with (single_ge_include_path / 'cstudy.yml').open() as source:
+        config = next(yaml.safe_load_all(source))
+    config.update(working_dir=str(single_ge_include_path), analysis_name=str(tmp_path / 'run'),
+                  new_file_placement=True, multiprocessing=1)
+    estimate = np.repeat(np.loadtxt(grains_reference_file_path, ndmin=2), 2, axis=0)
+    estimate[:, 0] = [21, 7]
+    np.savetxt(tmp_path / 'estimate.out', estimate)
+    config['fit_grains']['estimate'] = str(tmp_path / 'estimate.out')
+    filename = tmp_path / 'study.yml'
+    filename.write_text(yaml.safe_dump(config))
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
+
+    indexed = workflow.index(filename, clean=True)
+    expected = np.load(test_data_dir / 'find_orientations_pipeline/ruby_qbar.npy')
+    np.testing.assert_allclose(indexed.grain_orientations, expected, rtol=0, atol=1e-12)
+    experiment = HedmExperiment(str(filename))
+    np.testing.assert_array_equal(np.loadtxt(experiment.accepted_orientations_file),
+                                  indexed.grain_orientations[:, 0])
+    fitted = workflow.refine(filename, grain_ids=[7], write_spots_files=False)
+    assert fitted is not None and fitted.id.tolist() == [7]
+    saved = GrainData.load(tmp_path / 'run' / 'grains.npz')
+    row, = fit_grains(experiment, estimate[1:], load_fit_material(experiment), write_spots_files=False)
+    np.testing.assert_array_equal(fitted.expmap[0], row[3][:3])
+    np.testing.assert_array_equal(saved.expmap, fitted.expmap)
+    assert workflow.refine(experiment, estimate, canceled=lambda: True) is None

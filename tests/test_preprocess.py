@@ -92,3 +92,18 @@ def test_save_load_dexelas():
     assert eargs == args
     with pytest.raises(RuntimeError):  # many required arguments are missing
         args.validate_arguments()
+
+
+def test_preprocess_uses_config_file(ceria_examples_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+    from hexrd.hedm.cli import preprocess as cli
+    from hexrd.hedm.preprocess import preprocessors
+
+    profile = Eiger_Arguments(absolute_path=str(ceria_examples_path), num_frames=3)
+    config = tmp_path / 'profile.pp'
+    config.write_text(profile.dump_config())
+    received = []
+    monkeypatch.setattr(preprocessors, 'preprocess', received.append)
+    with config.open() as stream:
+        cli.execute(argparse.Namespace(config=stream, generate_default_config=False), argparse.ArgumentParser())
+    assert received == [profile]

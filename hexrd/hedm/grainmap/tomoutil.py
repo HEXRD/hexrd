@@ -1,238 +1,108 @@
+from collections.abc import Iterable, Iterator
 import logging
 
 import numpy as np
 import scipy.ndimage as img
 
 try:
-    import imageio as imgio
+    from imageio import v2 as imgio
 except ImportError:
-    from skimage import io as imgio
+    from skimage import io as imgio  # type: ignore[no-redef]
 
 import skimage.transform as xformimg
 
 logger = logging.getLogger(__name__)
 
 
-def gen_bright_field(
-    tbf_data_folder,
-    tbf_img_start,
-    tbf_num_imgs,
-    nrows,
-    ncols,
-    stem='nf_',
-    num_digits=5,
-    ext='.tif',
-):
-
-    tbf_img_nums = np.arange(tbf_img_start, tbf_img_start + tbf_num_imgs, 1)
-
-    tbf_stack = np.zeros([tbf_num_imgs, nrows, ncols])
-
-    logger.info('Loading data for median bright field...')
-    for ii in np.arange(tbf_num_imgs):
-        logger.info(f'Image #: {ii}')
-        tbf_stack[ii, :, :] = imgio.imread(
-            tbf_data_folder
-            + '%s' % (stem)
-            + str(tbf_img_nums[ii]).zfill(num_digits)
-            + ext
-        )
-    logger.info('making median...')
-
-    return np.median(tbf_stack, axis=0)
+def numbered_images(
+    folder: str, numbers: Iterable[int], stem: str, digits: int, extension: str,
+) -> Iterator[np.ndarray]:
+    for number in numbers:
+        logger.info('Reading image %s', number)
+        yield imgio.imread(folder + stem + str(number).zfill(digits) + extension)
 
 
-# TODO: Zack asks whether this function is identical to gen_bright_field.
 def gen_median_image(
-    data_folder,
-    img_start,
-    num_imgs,
-    nrows,
-    ncols,
-    stem='nf_',
-    num_digits=5,
-    ext='.tif',
-):
+    data_folder: str, img_start: int, num_imgs: int, nrows: int, ncols: int,
+    stem: str = 'nf_', num_digits: int = 5, ext: str = '.tif',
+) -> np.ndarray:
+    numbers = range(img_start, img_start + num_imgs)
+    stack = np.empty((num_imgs, nrows, ncols))
+    for slot, frame in zip(stack, numbered_images(data_folder, numbers, stem, num_digits, ext)):
+        slot[:] = frame
+    return np.median(stack, axis=0, overwrite_input=True)
 
-    img_nums = np.arange(img_start, img_start + num_imgs, 1)
 
-    stack = np.zeros([num_imgs, nrows, ncols])
-
-    logger.info('Loading data for median image...')
-    for ii in np.arange(num_imgs):
-        logger.info(f'Image #: {ii}')
-        stack[ii, :, :] = imgio.imread(
-            data_folder + '%s' % (stem) + str(img_nums[ii]).zfill(num_digits) + ext
-        )
-    logger.info('making median...')
-
-    return np.median(stack, axis=0)
+def gen_bright_field(
+    tbf_data_folder: str, tbf_img_start: int, tbf_num_imgs: int, nrows: int, ncols: int,
+    stem: str = 'nf_', num_digits: int = 5, ext: str = '.tif',
+) -> np.ndarray:
+    return gen_median_image(tbf_data_folder, tbf_img_start, tbf_num_imgs, nrows, ncols,
+                            stem, num_digits, ext)
 
 
 def gen_attenuation_rads(
-    tomo_data_folder,
-    tbf,
-    tomo_img_start,
-    tomo_num_imgs,
-    nrows,
-    ncols,
-    stem='nf_',
-    num_digits=5,
-    ext='.tif',
-    tdf=None,
-):
-    # Reconstructs a single tompgrahy layer to find the extent of the sample
-    tomo_img_nums = np.arange(tomo_img_start, tomo_img_start + tomo_num_imgs, 1)
-
-    # if tdf==None:
-    if len(tdf) == None:
-        tdf = np.zeros([nrows, ncols])
-
-    rad_stack = np.zeros([tomo_num_imgs, nrows, ncols])
-
-    logger.info('Loading and Calculating Absorption Radiographs ...')
-    for ii in np.arange(tomo_num_imgs):
-        logger.info(f'Image #: {ii}')
-        tmp_img = imgio.imread(
-            tomo_data_folder
-            + '%s' % (stem)
-            + str(tomo_img_nums[ii]).zfill(num_digits)
-            + ext
-        )
-
-        rad_stack[ii, :, :] = -np.log(
-            (tmp_img.astype(float) - tdf) / (tbf.astype(float) - tdf)
-        )
-
-    return rad_stack
+    tomo_data_folder: str, tbf: np.ndarray, tomo_img_start: int, tomo_num_imgs: int,
+    nrows: int, ncols: int, stem: str = 'nf_', num_digits: int = 5,
+    ext: str = '.tif', tdf: np.ndarray | None = None,
+) -> np.ndarray:
+    dark = 0.0 if tdf is None else tdf
+    bright = tbf.astype(float) - dark
+    stack = np.empty((tomo_num_imgs, nrows, ncols))
+    numbers = range(tomo_img_start, tomo_img_start + tomo_num_imgs)
+    for slot, frame in zip(stack, numbered_images(tomo_data_folder, numbers, stem, num_digits, ext)):
+        slot[:] = -np.log((frame.astype(float) - dark) / bright)
+    return stack
 
 
 def tomo_reconstruct_layer(
-    rad_stack,
-    cross_sectional_dim,
-    layer_row=1024,
-    start_tomo_ang=0.0,
-    end_tomo_ang=360.0,
-    tomo_num_imgs=360,
-    center=0.0,
-    pixel_size=0.00148,
-):
+    rad_stack: np.ndarray, cross_sectional_dim: float, layer_row: int = 1024,
+    start_tomo_ang: float = 0.0, end_tomo_ang: float = 360.0, tomo_num_imgs: int = 360,
+    center: float = 0.0, pixel_size: float = 0.00148,
+) -> np.ndarray:
     sinogram = np.squeeze(rad_stack[:, layer_row, :])
-
-    rotation_axis_pos = -int(np.round(center / pixel_size))
-    # rotation_axis_pos=13
-
+    shift = -2 * int(np.round(center / pixel_size))
+    aligned = sinogram[:, shift:] if shift >= 0 else sinogram[:, :shift]
     theta = np.linspace(start_tomo_ang, end_tomo_ang, tomo_num_imgs, endpoint=False)
-
-    max_rad = int(
-        cross_sectional_dim / pixel_size / 2.0 * 1.1
-    )  # 10% slack to avoid edge effects
-
-    if rotation_axis_pos >= 0:
-        sinogram_cut = sinogram[:, 2 * rotation_axis_pos :]
-    else:
-        sinogram_cut = sinogram[:, : (2 * rotation_axis_pos)]
-
-    dist_from_edge = np.round(sinogram_cut.shape[1] / 2.0).astype(int) - max_rad
-
-    sinogram_cut = sinogram_cut[:, dist_from_edge:-dist_from_edge]
-
-    logger.info('Inverting Sinogram....')
-    reconstruction_fbp = xformimg.iradon(sinogram_cut.T, theta=theta, circle=True)
-
-    reconstruction_fbp = np.rot90(
-        reconstruction_fbp, 3
-    )  # Rotation to get the result consistent with hexrd, needs to be checked
-
-    return reconstruction_fbp
+    max_radius = int(cross_sectional_dim / pixel_size / 2.0 * 1.1)
+    edge = int(np.round(aligned.shape[1] / 2.0)) - max_radius
+    logger.info('Inverting sinogram...')
+    return np.rot90(xformimg.iradon(aligned[:, edge:-edge].T, theta=theta, circle=True), 3)
 
 
 def threshold_and_clean_tomo_layer(
-    reconstruction_fbp,
-    recon_thresh,
-    noise_obj_size,
-    min_hole_size,
-    edge_cleaning_iter=None,
-    erosion_iter=1,
-    dilation_iter=4,
-):
-    binary_recon = reconstruction_fbp > recon_thresh
-
-    # hard coded cleaning, grinding sausage...
-    binary_recon = img.morphology.binary_dilation(
-        binary_recon, iterations=dilation_iter
-    )
-    binary_recon = img.morphology.binary_erosion(binary_recon, iterations=erosion_iter)
-
-    labeled_img, num_labels = img.label(binary_recon)
-
-    logger.info('Cleaning and removing Noise...')
-    for ii in np.arange(1, num_labels):
-        obj1 = np.where(labeled_img == ii)
-        if obj1[0].shape[0] < noise_obj_size:
-            binary_recon[obj1[0], obj1[1]] = 0
-
-    labeled_img, num_labels = img.label(binary_recon != 1)
-
-    logger.info('Closing Holes...')
-    for ii in np.arange(1, num_labels):
-
-        obj1 = np.where(labeled_img == ii)
-        if obj1[0].shape[0] >= 1 and obj1[0].shape[0] < min_hole_size:
-            binary_recon[obj1[0], obj1[1]] = 1
-
+    reconstruction_fbp: np.ndarray, recon_thresh: float, noise_obj_size: int,
+    min_hole_size: int, edge_cleaning_iter: int | None = None, erosion_iter: int = 1,
+    dilation_iter: int = 4,
+) -> np.ndarray:
+    binary = img.binary_dilation(reconstruction_fbp > recon_thresh, iterations=dilation_iter)
+    binary = img.binary_erosion(binary, iterations=erosion_iter)
+    for foreground, limit in ((True, noise_obj_size), (False, min_hole_size)):
+        labels, last = img.label(binary if foreground else ~binary)
+        small = np.bincount(labels.ravel(), minlength=last + 1) < limit
+        # Match the historical component interval [1, last).
+        small[0] = small[last] = False
+        binary[small[labels]] = not foreground
     if edge_cleaning_iter is not None:
-        binary_recon = img.morphology.binary_erosion(
-            binary_recon, iterations=edge_cleaning_iter
-        )
-        binary_recon = img.morphology.binary_dilation(
-            binary_recon, iterations=edge_cleaning_iter
-        )
-
-    return binary_recon
+        binary = img.binary_erosion(binary, iterations=edge_cleaning_iter)
+        binary = img.binary_dilation(binary, iterations=edge_cleaning_iter)
+    return binary
 
 
 def crop_and_rebin_tomo_layer(
-    binary_recon,
-    recon_thresh,
-    voxel_spacing,
-    pixel_size,
-    cross_sectional_dim,
-    circular_mask_rad=None,
-):
+    binary_recon: np.ndarray, recon_thresh: float, voxel_spacing: float, pixel_size: float,
+    cross_sectional_dim: float, circular_mask_rad: float | None = None,
+) -> np.ndarray:
     scaling = voxel_spacing / pixel_size
-
-    rows = binary_recon.shape[0]
-    cols = binary_recon.shape[1]
-
-    new_rows = np.round(rows / scaling).astype(int)
-    new_cols = np.round(cols / scaling).astype(int)
-
-    tmp_resize = xformimg.resize(
-        binary_recon, [new_rows, new_cols], preserve_range=True
-    )
-    # tmp_resize_norm=tmp_resize/255
-    tmp_resize_norm_force = np.floor(tmp_resize)
-
-    binary_recon_bin = tmp_resize_norm_force.astype(bool)
-
-    cut_edge = int(
-        np.round(
-            (binary_recon_bin.shape[0] * voxel_spacing - cross_sectional_dim)
-            / 2.0
-            / voxel_spacing
-        )
-    )
-
-    binary_recon_bin = binary_recon_bin[cut_edge:-cut_edge, cut_edge:-cut_edge]
-
+    shape = np.round(np.array(binary_recon.shape) / scaling).astype(int)
+    resized = xformimg.resize(binary_recon, shape, preserve_range=True)
+    binary = np.floor(resized).astype(bool)
+    edge = int(np.round((binary.shape[0] * voxel_spacing - cross_sectional_dim) / 2.0 / voxel_spacing))
+    binary = binary[edge:-edge, edge:-edge]
     if circular_mask_rad is not None:
-        center = binary_recon_bin.shape[0] / 2
+        center = binary.shape[0] / 2
         radius = np.round(circular_mask_rad / voxel_spacing)
-        nx, ny = binary_recon_bin.shape
+        nx, ny = binary.shape
         y, x = np.ogrid[-center : nx - center, -center : ny - center]
-        mask = x * x + y * y > radius * radius
-
-        binary_recon_bin[mask] = 0
-
-    return binary_recon_bin
+        binary[x*x + y*y > radius*radius] = False
+    return binary

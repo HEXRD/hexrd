@@ -681,11 +681,14 @@ def test_four_orientation_scoring_matches_matrix_path(count, positive_maps, pair
     if paired:
         args[1] = np.vstack((args[1], -args[1]))
         args[11] = np.tile(args[11], 2)
-    args[10] = np.random.default_rng(14).random((2, 8, 8))
+    # Include partial tiles in both directions, with an odd eta-bin count.
+    rows, cols = (10, 13) if paired else (8, 8)
+    args[10] = np.random.default_rng(14).random((2, rows, cols))
     args[10][:, ::3, ::2] = np.nan
     args[12] = args[13] = 0
-    args[5] = np.linspace(-np.pi, np.pi, 9)
-    args[6] = np.linspace(0., 2*np.pi, 9) if positive_maps else args[5].copy()
+    args[5] = np.linspace(-np.pi, np.pi, cols+1)
+    args[6] = (np.linspace(0., 2*np.pi, rows+1) if positive_maps
+               else np.linspace(-np.pi, np.pi, rows+1))
     args[7] = args[8] = np.array([-np.pi, np.pi])
     status = _hit_status_maps(args[10], args[12], args[13], args[14])
     expected = native.scoreOrientations(*args, status)
@@ -702,6 +705,15 @@ def test_four_orientation_scoring_matches_matrix_path(count, positive_maps, pair
     counts = _paired_hit_counts(status, *args[5:9])
     np.testing.assert_array_equal(native.scoreOrientations(*args, _pack_hit_status(status), None, counts),
                                   expected)
+    # Legacy callers may still pass one padded byte per (ring, omega, eta).
+    erows, ecols = (rows+7)//8, (cols+7)//8
+    tiles = np.stack((counts & 15, counts >> 4), axis=-1).reshape(2, erows, ecols, 8, 8)
+    cells = tiles.transpose(0, 1, 3, 2, 4).reshape(2, erows*8, ecols*8)[:, :rows, :cols]
+    legacy = np.pad(np.where(cells == 15, 32, cells).ravel(), (0, 3))
+    np.testing.assert_array_equal(native.scoreOrientations(*args, _pack_hit_status(status), None, legacy),
+                                  expected)
+    with pytest.raises(ValueError):
+        native.scoreOrientations(*args, _pack_hit_status(status), None, counts[:, :-1])
     q *= 1. + 1e-12
     args[0] = native.quaternionRotations(np.ascontiguousarray(q.T))
     expected = native.scoreOrientations(*args, status)
@@ -829,8 +841,34 @@ def test_unavailable_fingerprint_disables_cache(tmp_path):
     assert load_array_cache(path, key) is None
 
 
+@pytest.mark.parametrize('ranges', [[[.8, 1.], [0, .2]], [[0, .5], [.5, 1.]]])
+def test_shared_ring_histogram_matches_numpy(ranges):
+    from hexrd.hedm.eta_omega import _histogram_plan
+
+    tth = np.resize([0., .1, .5, .8, 1.], (256, 256))
+    eta = np.linspace(-np.pi, np.pi, tth.size).reshape(tth.shape)
+    panel = SimpleNamespace(pixel_angles=lambda: (tth, eta), panel_buffer=abs(eta) > .1, shape=tth.shape)
+    edges = np.linspace(-np.pi, np.pi, 150)
+    plan, coverage = _histogram_plan(panel, np.array(ranges), edges)
+    assert len(plan.lookups) == (2 if ranges[0][1] == ranges[1][0] else 1)
+    pixels = np.arange(0, tth.size, 3)
+    for scale in (0.5, 0.1234, None):
+        values = (pixels % 101) * (scale or .5)
+        if scale is None:
+            values[100] = np.nan
+        result = np.full((2, 1, len(edges)-1), np.nan)
+        plan.accumulate(pixels, values, np.array([0, len(pixels)]), np.array([0]), 2., coverage, result)
+        dense = np.zeros(tth.size)
+        dense[pixels] = np.where(values < 2., 0., values)
+        for r, (lo, hi) in enumerate(ranges):
+            selected = (lo <= tth) & (tth <= hi) & panel.panel_buffer
+            expected = np.histogram(eta[selected], bins=edges, weights=dense.reshape(tth.shape)[selected])[0]
+            expected[~coverage[r]] = np.nan
+            np.testing.assert_array_equal(result[r, 0], expected)
+
+
 def test_geometry_cache_invalidates_inputs(tmp_path, monkeypatch):
-    import hexrd.hedm.find_orientations as fo
+    import hexrd.hedm.eta_omega as fo
 
     detector = Detector.from_dict('p', {
         'pixels': {'rows': 3, 'columns': 4, 'size': [0.2, 0.2]},

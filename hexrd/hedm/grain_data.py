@@ -120,14 +120,15 @@ def write_results(
     experiment: HedmExperiment,
     grains_filename: str = 'grains.out',
     grains_npz: str = 'grains.npz',
-) -> None:
-    """Write the standard grain files, preserving table order and formatting."""
+) -> GrainData:
+    """Write the standard grain files and return the same ordered data."""
     directory = Path(experiment.analysis_dir)
     directory.mkdir(parents=True, exist_ok=True)
     for name in experiment.instrument.detectors:
         (directory / name).mkdir(exist_ok=True)
     data = write_fit_table(directory / grains_filename, fit_results, len(fit_results))
     data.save(directory / grains_npz)
+    return data
 
 
 def load_grain_seeds(

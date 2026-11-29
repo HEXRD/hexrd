@@ -28,8 +28,8 @@
 
 
 from concurrent.futures import Executor
-from functools import lru_cache, partial
-from itertools import chain, pairwise
+from functools import cached_property, lru_cache, partial
+from itertools import pairwise
 from typing import Callable, Iterator, Literal, Optional, Union, Any, Sequence, overload
 from hexrd.core.distortion.distortionabc import DistortionABC
 
@@ -74,7 +74,7 @@ nans_1x2 = np.nan * np.ones((1, 2))
 # =============================================================================
 
 
-def _zproject(x: np.ndarray, y: np.ndarray):
+def _zproject(x: np.ndarray, y: np.ndarray) -> np.ndarray:
     return np.cos(x) * np.sin(y) - np.sin(x) * np.cos(y)
 
 
@@ -254,7 +254,7 @@ def simulateOmeEtaMaps(
     return maps
 
 
-def _fetch_hkls_from_planedata(pd: PlaneData):
+def _fetch_hkls_from_planedata(pd: PlaneData) -> np.ndarray:
     return np.hstack(pd.getSymHKLs(withID=True)).T
 
 
@@ -575,16 +575,18 @@ def _planar_pixels(
 @numba.njit(cache=True, nogil=True)
 def _project_pixel_batch(
     angles: np.ndarray, origins: np.ndarray, buffers: tuple, projection: tuple,
-    bounds: tuple[int, int],
-) -> list[_PixelGrid]:
+    edges: np.ndarray, safe: np.ndarray, bounds: tuple[int, int],
+) -> None:
     rows, cols, shapes, offsets = buffers
-    grids = []
     for i in range(*bounds):
         section = slice(offsets[i], offsets[i + 1])
         shape = (shapes[i, 0], shapes[i, 1])
-        grids.append(_planar_pixels(angles[i], origins[i], rows[section].reshape(shape),
-                                    cols[section].reshape(shape), *projection))
-    return grids
+        if not shape[0] or not shape[1]:
+            raise ValueError("invalid spot patch dimensions")
+        tth, eta, _, _, safe[i] = _planar_pixels(
+            angles[i], origins[i], rows[section].reshape(shape), cols[section].reshape(shape), *projection
+        )
+        edges[i, 0], edges[i, 1], edges[i, 2], edges[i, 3] = tth[0], tth[1], eta[0], eta[1]
 
 
 def _pixel_ranges(offsets: np.ndarray) -> list[tuple[int, int]]:
@@ -593,22 +595,49 @@ def _pixel_ranges(offsets: np.ndarray) -> list[tuple[int, int]]:
     return [(a, b) for a, b in pairwise([0, *cuts, len(offsets) - 1]) if a < b]
 
 
-class _PixelPatches(list[Patch]):
-    """A batch of nearest-neighbor patches with contiguous, in-bounds pixel grids."""
+class _PixelPatches(Sequence[Patch]):
+    """Contiguous sampling grids and angular edges; materialize individual patches on demand."""
 
     buffers: tuple[np.ndarray, ...] | None = None
+    edges: np.ndarray | None = None
+
+    def __init__(self, build: Callable[..., Iterator[Patch]]) -> None:
+        self._build = build
+        remaining = list(build(_batch=self))
+        if self.buffers is None:
+            self.records = remaining
+
+    @cached_property
+    def records(self) -> list[Patch]:
+        return list(self._build())
+
+    @overload
+    def __getitem__(self, index: int) -> Patch: ...
+
+    @overload
+    def __getitem__(self, index: slice) -> list[Patch]: ...
+
+    def __getitem__(self, index: int | slice) -> Patch | list[Patch]:
+        return self.records[index]
+
+    def __len__(self) -> int:
+        return len(self.edges) if self.edges is not None else len(self.records)
 
     def project(
         self, shapes: np.ndarray, angles: np.ndarray, origins: np.ndarray,
         projection: tuple, executor: Executor | None,
-    ) -> Iterator[_PixelGrid]:
+    ) -> np.ndarray:
         offsets = np.r_[0, np.cumsum(shapes.prod(axis=1))]
         rows = np.empty(offsets[-1], dtype=np.int32)
         self.buffers = rows, np.empty_like(rows), shapes, offsets
-        run = partial(_project_pixel_batch, angles, origins, self.buffers, projection)
+        self.edges = np.empty((len(angles), 4))
+        safe = np.empty(len(angles), dtype=bool)
+        run = partial(_project_pixel_batch, angles, origins, self.buffers, projection, self.edges, safe)
         if executor is None or offsets[-1] < 65536:
-            return iter(run((0, len(angles))))
-        return chain.from_iterable(executor.map(run, _pixel_ranges(offsets)))
+            run((0, len(angles)))
+        else:
+            list(executor.map(run, _pixel_ranges(offsets)))
+        return np.flatnonzero(~safe)
 
 
 def make_reflection_patches(
@@ -701,29 +730,32 @@ def make_reflection_patches(
         scale = 1 + np.sum(np.abs(tvec_c)) + np.sum(np.abs(tvec_s)) + np.sum(np.abs(tvec_d))
         error = 1e-10 * scale / min(abs(pixel_step))
         projection = (rmat_d, pixel_step, edge, (nrows, ncols), error, tth_tol, eta_tol)
-        pixel_grids: Iterator[_PixelGrid]
-        if _batch is None:
-            pixel_grids = (
-                _planar_pixels(angles, origin, np.empty((neta, ntth), np.int32),
-                               np.empty((neta, ntth), np.int32), *projection)
-                for (ntth, neta), angles, origin in zip(shapes, full_angs, origins)
+        def fallback(i: int) -> Patch:
+            return next(make_reflection_patches(
+                instr_cfg, tth_eta[i:i+1], ang_pixel_size[i:i+1], omega[i:i+1], tth_tol,
+                eta_tol, rmat_c, tvec_c, npdiv, full_output=False,
+            ))
+
+        if _batch is not None:
+            for i in _batch.project(shapes[:, ::-1], full_angs, origins, projection, executor):
+                patch = fallback(i)
+                assert _batch.buffers is not None and _batch.edges is not None
+                rows, cols, _, offsets = _batch.buffers
+                section = slice(offsets[i], offsets[i + 1])
+                np.clip(patch[-1][0].ravel(), 0, nrows - 1, out=rows[section])
+                np.clip(patch[-1][1].ravel(), 0, ncols - 1, out=cols[section])
+                tth, eta = patch[0]
+                _batch.edges[i] = tth[0, 0], tth[0, 1], eta[0, 0], eta[1, 0]
+            return
+        for i, ((ntth, neta), angles, origin) in enumerate(zip(shapes, full_angs, origins)):
+            tth, eta, rows, cols, safe = _planar_pixels(
+                angles, origin, np.empty((neta, ntth), np.int32), np.empty((neta, ntth), np.int32), *projection
             )
-        else:
-            pixel_grids = _batch.project(shapes[:, ::-1], full_angs, origins, projection, executor)
-        for i, (tth, eta, rows, cols, safe) in enumerate(pixel_grids):
             if safe:
                 empty = np.empty(0)
-                yield ((tth[None, :], eta[:, None]), (empty, empty), empty, empty,
-                       (empty, empty), (rows, cols))
+                yield ((tth[None, :], eta[:, None]), (empty, empty), empty, empty, (empty, empty), (rows, cols))
             else:
-                patch = next(make_reflection_patches(
-                    instr_cfg, tth_eta[i:i+1], ang_pixel_size[i:i+1], omega[i:i+1],
-                    tth_tol, eta_tol, rmat_c, tvec_c, npdiv, full_output=False,
-                ))
-                if _batch is not None:
-                    np.clip(patch[-1][0], 0, nrows - 1, out=rows)
-                    np.clip(patch[-1][1], 0, ncols - 1, out=cols)
-                yield patch
+                yield fallback(i)
         return
 
     patches = grids() if full_output else list(grids())

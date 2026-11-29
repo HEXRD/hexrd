@@ -1,3 +1,4 @@
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -202,3 +203,22 @@ def test_custom_bulk_mask_applies_to_fallback(monkeypatch: pytest.MonkeyPatch) -
     grain = np.r_[np.zeros(6), np.ones(3), np.zeros(3)]
     flags, _ = instrument.pull_spots(material, grain, {panel: scan}, threshold=0)
     assert flags and not any(flags)
+
+
+def test_interrupted_spot_extraction_closes_hdf5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hexrd.core.instrument.hedm_instrument import GrainDataWriter_h5
+
+    instrument, panel, detector, material = make_instrument()
+    scan = make_omega_imageseries(np.broadcast_to(np.uint16(10), (4, *detector.shape)), delta_omega=90)
+    grain = np.r_[np.zeros(6), np.ones(3), np.zeros(3)]
+    writers = []
+
+    def interrupt(writer: GrainDataWriter_h5, *record: object) -> None:
+        writers.append(writer)
+        raise RuntimeError('interrupted')
+
+    monkeypatch.setattr(GrainDataWriter_h5, 'dump_patch', interrupt)
+    with pytest.raises(RuntimeError, match='interrupted'):
+        instrument.pull_spots(material, grain, {panel: scan}, dirname=str(tmp_path),
+                              filename='spots', output_format='hdf5')
+    assert len(writers) == 1 and not writers[0].fid.id.valid

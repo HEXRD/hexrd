@@ -1360,250 +1360,14 @@ class HEDMInstrument(object):
         interp: Literal['nearest', 'bilinear'] = 'nearest',
         quiet: Optional[Any] = None,
     ) -> tuple[list[np.bool_], defaultdict[str, list[Any]]]:
-        """Extract spots from panel-to-OmegaImageSeries inputs.
+        """Extract HEDM reflection patches. See hexrd.hedm.spots.measure_spots."""
+        from hexrd.hedm.spots import measure_spots
 
-        Grain parameters are exponential-map orientation (3), centroid (3),
-        inverse stretch (6 Mandel components). Tolerances use degrees; eta/omega
-        ranges use radians. The first series determines a missing omega period.
-
-        Return signal flags and per-detector records. Summary fields are
-        [peak_id, hkl_id, hkl, sum_intensity, max_intensity, predicted_angles,
-        measured_angles, measured_xy, predicted_xy]; full records follow the
-        HDF5 dump_patch order. Negative peak IDs indicate missing peaks.
-        check_only returns coarse (rows, cols, frame_indices) without writing.
-
-        npdiv controls subpixel sampling. Buffered pixels never count as signal;
-        bilinear stencils may include buffered neighbors, unlike nearest sampling.
-        filename enables text under dirname/panel or HDF5 under dirname.
-        """
-        if quiet is not None:
-            logger.warning("'quiet' is deprecated and marked for removal.")
-
-        if not check_only:
-            if filename is not None and not isinstance(filename, str):
-                raise TypeError("filename must be a string type")
-            if not isinstance(output_format, str):
-                raise TypeError("output_format must be a string type")
-        write_hdf5 = not check_only and filename is not None and output_format == 'hdf5'
-        write_text = not check_only and filename is not None and output_format == 'text'
-
-        full_record = write_hdf5 or return_spot_list
-        rMat_c = make_rmat_of_expmap(grain_params[:3])
-        tVec_c = np.asarray(grain_params[3:6])
-
-        oims0 = next(iter(imgser_dict.values()))
-        omega_ranges = [
-            np.radians([i['ostart'], i['ostop']]) for i in oims0.omegawedges.wedges
-        ]
-        if ome_period is None:
-            ome_period = np.radians(oims0.omega[0, 0] + np.array([0.0, 360.0]))
-
-        delta_omega = oims0.omega[0, 1] - oims0.omega[0, 0]
-
-        _, ome_grid = make_tolerance_grid(
-            delta_omega, ome_tol, 1, adjust_window=True
-        )
-
-        sim_results = self.simulate_rotation_series(
-            plane_data,
-            [grain_params],
-            eta_ranges=eta_ranges,
-            ome_ranges=omega_ranges,
-            ome_period=ome_period,
-        )
-
-        if write_hdf5:
-            writer_hdf5 = GrainDataWriter_h5(
-                Path(dirname) / str(filename),
-                self.write_config(),
-                grain_params,
-            )
-
-        next_invalid_peak_id = -100
-        patch_has_signal = []
-        output: defaultdict[str, list[Any]] = defaultdict(list)
-        for detector_id, panel in self.detectors.items():
-            predictions = sim_results[detector_id]
-            det_xy, mask = self._get_panel_mask(
-                tth_tol, eta_tol, predictions[2][0], panel, rMat_c, tVec_c
-            )
-            omega_image_series = _parse_imgser_dict(
-                imgser_dict, detector_id, roi=panel.roi, group=panel.group
-            )
-            assert isinstance(omega_image_series, OmegaImageSeries)
-            evaluated = np.degrees(predictions[2][0][mask, 2, None]) + ome_grid
-            frames = _spot_frames(omega_image_series, evaluated)
-            # Original patch IDs are part of the spot table and overlap files.
-            # Clip incomplete scan windows before projecting their sampling grids.
-            complete = np.all(frames != -1, axis=1)
-            patch_ids = np.flatnonzero(complete)
-            if len(patch_ids) != len(frames):
-                for hkl in predictions[1][0][mask][~complete]:
-                    logger.warning("window for %s falls outside omega range", hkl)
-                frames, evaluated = frames[complete], evaluated[complete]
-                mask[mask] = complete
-            hkl_ids, hkls_p, ang_centers, xy_centers, ang_pixel_size = (
-                item[0][mask] for item in predictions
-            )
-            nrows, ncols = panel.shape
-            adapter = omega_image_series._adapter
-            unmasked = panel.panel_buffer is None
-            panel_buffer = np.broadcast_to(True, panel.shape) if unmasked else panel_buffer_as_2d_array(panel)
-            bulk = getattr(adapter, 'get_peaks', None)
-            if bulk and (not len(frames) or tuple(omega_image_series.shape) != panel.shape
-                         or interp != 'nearest' or check_only or full_record
-                         or np.any(frames >= len(omega_image_series))):
-                bulk = None
-            make_patches = xrdutil.make_reflection_patches
-            if bulk:
-                make_patches = getattr(adapter, '_make_pixel_patches', make_patches)
-            patches: Iterable[Any] = (
-                det_xy.reshape(-1, 4, 2)[mask]
-                if check_only
-                else make_patches(
-                    panel.config_dict(
-                        self.chi,
-                        self.tvec,
-                        beam_energy=self.beam_energy,
-                        beam_vector=self.beam_vector,
-                        panel_buffer=[0.0, 0.0],
-                        style='hdf5',
-                    ),
-                    ang_centers[:, :2],
-                    ang_pixel_size,
-                    omega=ang_centers[:, 2],
-                    tth_tol=tth_tol,
-                    eta_tol=eta_tol,
-                    rmat_c=rMat_c,
-                    tvec_c=tVec_c,
-                    npdiv=npdiv,
-                    full_output=False,
-                    executor=getattr(omega_image_series._adapter, 'executor', None),
-                    pixels_only=interp == 'nearest' and not full_record,
-                )
-            )
-
-            peaks = None
-            integer_dtype = getattr(omega_image_series._adapter, 'integer_dtype', None)
-            if bulk:
-                if not isinstance(patches, list):
-                    patches = list(patches)
-                valid = panel_buffer
-                if unmasked:
-                    from hexrd.hedm._fit_images import _native_get_peaks
-
-                    # The native sampler accepts an empty mask. Other adapters
-                    # receive the usual writable, full-sized detector mask.
-                    if getattr(bulk, '__func__', None) is _native_get_peaks:
-                        valid = np.empty(0, dtype=bool)
-                    else:
-                        panel_buffer = valid = panel_buffer.copy()
-                peaks = bulk(patches, frames, valid, threshold)
-            elif not check_only and not full_record and interp == 'nearest':
-                prefetch = getattr(adapter, '_prefetch_spot_rows', None)
-                if prefetch is not None:
-                    prefetch(frames)
-            measured = np.full((len(frames), 3), np.nan)
-            xy = np.full((len(frames), 2), np.nan)
-            # Records hold views into these arrays. Project all detected centroids
-            # together, except when streaming a full patch directly to HDF5.
-            pending: list[int] = []
-            edges = np.empty((len(frames), 4))
-            text_rows: list[list[Any]] = []
-
-            def project_centroids() -> None:
-                if pending:
-                    indices = np.asarray(pending)
-                    t0, t1, e0, e1 = edges[indices].T
-                    omega = omega_image_series.omega[frames[indices, 0], 0]
-                    origins = np.column_stack((t0, e0, omega))
-                    steps = np.column_stack((t1 - t0, e1 - e0, np.full(len(indices), delta_omega)))
-                    angles = origins + (0.5 + measured[indices]) * steps
-                    angles[:, 2] = mapAngle(np.radians(angles[:, 2]), ome_period)
-                    measured[indices] = angles
-                    xy[indices] = self._get_meas_xy(panel, angles, rMat_c, tVec_c)
-                    pending.clear()
-
-            for patch_id, patch in enumerate(patches):
-                hkl_id, hkl = hkl_ids[patch_id], hkls_p[patch_id, :]
-                if check_only:
-                    vertices = panel.cartToPixel(patch)
-                    ijs = polygon(vertices[:, 0], vertices[:, 1])
-                else:
-                    vtx_angs, _, _, _, xy_eval, ijs = patch
-                    if interp == 'bilinear' or full_record:
-                        xy_eval = np.column_stack((xy_eval[0].ravel(), xy_eval[1].ravel()))
-
-                peak = patch_data = None
-                fast = peaks[patch_id] if peaks is not None else None
-                if fast is not None and fast[0] != 2:
-                    contains_signal = np.bool_(fast[0])
-                    if contains_signal:
-                        mass, maximum = fast[4], fast[5]
-                        if integer_dtype is not None:
-                            mass = (np.uint64 if integer_dtype.kind == 'u' else np.int64)(mass)
-                            maximum = integer_dtype.type(maximum)
-                        peak = fast[1:4], mass, maximum
-                else:
-                    ijs = np.clip(ijs[0], 0, nrows - 1), np.clip(ijs[1], 0, ncols - 1)
-                    valid = panel_buffer[ijs]
-                    frame_indices = frames[patch_id].tolist()
-                    raw = np.stack([omega_image_series[i, *ijs] for i in frame_indices])
-                    contains_signal = np.any(raw[:, valid] > threshold)
-                    raw[:, ~valid] = 0
-                    patch_data = raw
-                    if contains_signal and not check_only:
-                        if interp == 'bilinear':
-                            sample = _bilinear_sampler(panel, xy_eval, pad_with_nans=False)
-                            patch_data = np.stack([
-                                sample(omega_image_series[i]).reshape(ijs[0].shape)
-                                for i in frame_indices
-                            ])
-                        peak = _spot_statistics(patch_data, raw, valid, threshold)
-                patch_has_signal.append(contains_signal)
-                if check_only:
-                    output[detector_id].append((*ijs, frame_indices))
-                    continue
-                if peak is None:
-                    if contains_signal:
-                        continue  # Interpolation can move the whole patch below threshold.
-                    peak_id = next_invalid_peak_id
-                    next_invalid_peak_id -= 1
-                    sum_intensities = max_intensities = np.nan
-                else:
-                    peak_id = int(patch_ids[patch_id])
-                    centroid, sum_intensities, max_intensities = peak
-                    tth, eta = vtx_angs
-                    edges[patch_id] = tth[0, 0], tth[0, 1], eta[0, 0], eta[1, 0]
-                    measured[patch_id] = centroid[::-1]
-                    pending.append(patch_id)
-
-                meas_angs, meas_xy = measured[patch_id], xy[patch_id]
-                summary = [peak_id, hkl_id, hkl, sum_intensities, max_intensities,
-                           ang_centers[patch_id], meas_angs, meas_xy, xy_centers[patch_id]]
-                if write_text:
-                    text_rows.append(summary)
-                if full_record:
-                    record = [
-                        detector_id, int(patch_ids[patch_id]), peak_id, hkl_id, hkl,
-                        vtx_angs[0][0, :], vtx_angs[1][:, 0], np.radians(evaluated[patch_id]),
-                        xy_eval.T.reshape(2, *ijs[0].shape), ijs, frame_indices, patch_data,
-                        ang_centers[patch_id], xy_centers[patch_id], meas_angs, meas_xy,
-                    ]
-                    if write_hdf5:
-                        project_centroids()
-                        writer_hdf5.dump_patch(*record)
-                output[detector_id].append(record if return_spot_list else summary)
-            project_centroids()
-            if write_text:
-                output_dir = Path(dirname) / detector_id
-                output_dir.mkdir(parents=True, exist_ok=True)
-                with closing(PatchDataWriter(output_dir / str(filename))) as writer:
-                    for row in text_rows:
-                        writer.dump_patch(*(row[:7] + [row[8], row[7]]))
-        if write_hdf5:
-            writer_hdf5.close()
-        return patch_has_signal, output
+        return measure_spots(
+            self, plane_data, grain_params, imgser_dict, tth_tol, eta_tol, ome_tol, npdiv,
+            threshold, eta_ranges, ome_period, dirname, filename, output_format,
+            return_spot_list, check_only, interp, quiet,
+        ).records()
 
     def _get_panel_mask(
         self,
@@ -1699,6 +1463,9 @@ class HEDMInstrument(object):
 # =============================================================================
 
 
+_standard_pull_spots = HEDMInstrument.pull_spots
+
+
 def _bilinear_sampler(
     panel: Detector, xy: np.ndarray, pad_with_nans: bool
 ) -> Callable[[np.ndarray], np.ndarray]:
@@ -1709,53 +1476,15 @@ def _bilinear_sampler(
 
 
 def _spot_frames(series: OmegaImageSeries, angles: np.ndarray) -> np.ndarray:
-    """Look up all windows in degrees, taking the first matching scan wedge."""
-    lookup = series.omega_to_frame
-    if getattr(lookup, '__func__', None) is not OmegaImageSeries.omega_to_frame:
-        return np.fromiter((lookup(a)[0] for a in angles.flat), int).reshape(angles.shape)
-    frames = np.full(angles.shape, -1, dtype=int)
-    for (start, stop, step), (first, _) in zip(series._wedge_om, series._wedge_f):
-        mapped = start + np.mod(angles - start, series.TAU)
-        use = (frames < 0) & (mapped < stop)
-        frames[use] = first + np.floor((mapped[use] - start) / step).astype(int)
-    return frames
+    from hexrd.hedm.spots import _spot_frames as frames
+    return frames(series, angles)
 
 
 def _spot_statistics(
-    data: np.ndarray,
-    raw: np.ndarray,
-    valid: np.ndarray,
-    threshold: float,
+    data: np.ndarray, raw: np.ndarray, valid: np.ndarray, threshold: float,
 ) -> tuple[np.ndarray, np.generic, np.generic] | None:
-    """Return centroid, integrated signal and raw maximum of the nearest component."""
-    from hexrd.hedm._fit_kernels import integer_spot
-
-    if (
-        data is raw
-        and data.ndim == 3
-        and (data.dtype == np.float64 or data.dtype.kind in 'iu')
-        and data.dtype.isnative
-    ):
-        peak = integer_spot(data, threshold)
-        if peak[1] == 0:
-            return None
-        if peak[1] > 0:
-            scalar = (
-                np.uint64
-                if data.dtype.kind == 'u'
-                else np.int64 if data.dtype.kind == 'i' else np.float64
-            )
-            return peak[0], scalar(peak[1]), raw.dtype.type(peak[2])
-    structure = ndimage.generate_binary_structure(data.ndim, data.ndim)
-    labels, count = ndimage.label((data > threshold) & valid, structure)
-    if not count:
-        return None
-    from skimage.measure import regionprops
-
-    centers = np.array([p.centroid_weighted for p in regionprops(labels, data)])
-    closest = np.argmin(np.sum((centers - np.array(data.shape) / 2) ** 2, axis=1))
-    mask = labels == closest + 1
-    return centers[closest], data[mask].sum(), raw[mask].max()
+    from hexrd.hedm.spots import _spot_statistics as statistics
+    return statistics(data, raw, valid, threshold)
 
 
 class _TextDataWriter:
@@ -1812,6 +1541,9 @@ class PatchDataWriter(_TextDataWriter):
                 and type(spot_int) in self._REAL_TYPES and type(max_int) in self._REAL_TYPES):
             return self._write_line(transforms._formatSpotRow(fields) or self._REAL_ROW % fields)
         return self._write_line(self._ROW_FORMAT.format(*fields))
+
+
+_standard_spot_writer = PatchDataWriter, PatchDataWriter.dump_patch
 
 
 class GrainDataWriter(_TextDataWriter):

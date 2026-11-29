@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 import logging
 import os
+from pathlib import Path
 import threading
 from types import SimpleNamespace
 from time import monotonic
@@ -34,6 +35,26 @@ class _Stage:
     total: int = 0
     unit: str = ''
     detail: str = ''
+
+
+@contextmanager
+def _handler(handler: logging.Handler, level: int, fmt: str, datefmt: str) -> Iterator[None]:
+    handler.setLevel(level)
+    handler.setFormatter(logging.Formatter(fmt, datefmt))
+    logger = logging.getLogger('hexrd')
+    logger.addHandler(handler)
+    try:
+        yield
+    finally:
+        logger.removeHandler(handler)
+        handler.close()
+
+
+@contextmanager
+def analysis_log(path: str | Path) -> Iterator[logging.FileHandler]:
+    file = logging.FileHandler(path, mode='w')
+    with _handler(file, logging.getLogger('hexrd').level, '%(asctime)s - %(name)s - %(message)s', '%m-%d %H:%M:%S'):
+        yield file
 
 
 @contextmanager

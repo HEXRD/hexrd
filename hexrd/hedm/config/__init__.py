@@ -1,52 +1,35 @@
-import os
+"""Read and write legacy HEDM configuration documents and their study overlays."""
+
+from __future__ import annotations
+
+from builtins import open as open_file
+from collections.abc import Sequence
+from itertools import accumulate
+from pathlib import Path
+from typing import Any
 
 import yaml
 
-
-# The following were moved to core
-from hexrd.core.config import config, root, utils
-from hexrd.core.config import material
-
-"""
-Note that we need to use the open() builtin in what was formerly the "open()"
-function. So we define the _open(), and then redefine open() to the new
-function.
-"""
-open_file = open
+from hexrd.core.config import config as config, material as material, root, utils
 
 
-def open(file_name=None) -> list['root.RootConfig']:
-    """
-    Reads configuration settings from a yaml file.
-
-    Returns a list of configuration objects, one for each document section in
-    the file.
-    """
+def open(file_name: str | Path | None = None) -> list[root.RootConfig]:
+    """Read one configuration per document, inheriting settings from earlier studies."""
+    documents: list[Any]
     if file_name is None:
-        return [root.RootConfig({})]
-
-    if not os.path.isfile(file_name):
-        raise ValueError(f'Config file not found: "{file_name}"')
-
-    with open_file(file_name) as f:
-        res: list[config.Config] = []
-        for cfg in yaml.load_all(f, Loader=yaml.SafeLoader):
-            try:
-                # take the previous config section and update with values
-                # from the current one
-                res.append(utils.merge_dicts(res[-1], cfg))
-            except IndexError:
-                # this is the first config section
-                res.append(cfg)
-
-        return [root.RootConfig(i) for i in res]
+        documents = [{}]
+    else:
+        if not Path(file_name).is_file():
+            raise ValueError(f'Config file not found: "{file_name}"')
+        with open_file(file_name) as stream:
+            documents = list(accumulate(yaml.safe_load_all(stream), utils.merge_dicts))
+    return [root.RootConfig(document) for document in documents]
 
 
-def save(config_list, file_name):
-    res = [cfg._cfg for cfg in config_list]
-
-    with open_file(file_name, 'w') as f:
-        if len(res) > 1:
-            yaml.safe_dump_all(res, f)
+def save(config_list: Sequence[root.RootConfig], file_name: str | Path) -> None:
+    documents = [cfg._cfg for cfg in config_list]
+    with open_file(file_name, 'w') as stream:
+        if len(documents) > 1:
+            yaml.safe_dump_all(documents, stream)
         else:
-            yaml.safe_dump(res, f)
+            yaml.safe_dump(documents, stream)

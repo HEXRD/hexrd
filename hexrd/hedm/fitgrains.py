@@ -12,7 +12,7 @@ from itertools import compress
 from multiprocessing import TimeoutError, get_context
 from pathlib import Path
 from time import perf_counter
-from typing import Callable, Generator, Iterator, Sequence, cast
+from typing import Callable, Generator, Iterator, Mapping, Sequence, cast
 import warnings
 
 import numpy as np
@@ -23,6 +23,7 @@ from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm._progress import activity, progress_bar, report_fit, stage
 from hexrd.hedm._fit_images import fit_image_series, foreground_cache
 from hexrd.core.instrument import HEDMInstrument
+from hexrd.core.instrument.hedm_instrument import _standard_pull_spots
 from hexrd.core.material.crystallography import PlaneData
 from hexrd.core.material.material_data import Material
 from hexrd.hedm.experiment import FitGrains, HedmExperiment
@@ -37,6 +38,8 @@ from hexrd.hedm.grain_data import (
     GrainFit,
     write_results as write_results,
 )
+
+from hexrd.hedm.spots import SpotMeasurements, SpotTable, measure_spots
 
 logger = logging.getLogger(__name__)
 OVERLAP_TABLE_FILE = 'overlap_table.npz'
@@ -65,7 +68,8 @@ class FitGrainsContext:
         grain_id: int,
         parameters: np.ndarray,
         tolerance: tuple[float, float, float],
-    ) -> tuple[GrainObservations, PullSpotsData]:
+        *, return_records: bool = True,
+    ) -> tuple[GrainObservations, PullSpotsData | None]:
         """Extract/filter a grain at (tth, eta, omega) tolerances in degrees.
 
         Return fitting observations and the unfiltered (signal flags, spot records).
@@ -73,7 +77,10 @@ class FitGrainsContext:
         """
         settings = self.settings
         tth, eta, omega = tolerance
-        raw = self.instrument.pull_spots(
+        pull: Callable = self.instrument.pull_spots
+        if getattr(pull, '__func__', None) is _standard_pull_spots:
+            pull = partial(measure_spots, self.instrument)
+        measurements = pull(
             self.plane_data,
             parameters,
             self.image_series,
@@ -87,10 +94,15 @@ class FitGrainsContext:
             dirname=self.analysis_dir,
             filename=SPOTS_OUT_FILE % grain_id if self.write_spots_files else None,
         )
+        if isinstance(measurements, SpotMeasurements):
+            panels = measurements.panels
+            raw = measurements.records() if return_records else None
+        else:
+            raw, panels = measurements, measurements[1]
         observations = determine_valid_reflections(
-            raw[1], self.instrument, self.analysis_dir, grain_id=grain_id
+            panels, self.instrument, self.analysis_dir, grain_id=grain_id,
         )
-        return observations, cast(PullSpotsData, raw)
+        return observations, cast(PullSpotsData | None, raw)
 
     def problem(self, reflections: Reflections) -> GrainFitProblem:
         """Prepare the numerical problem once for a set of measured reflections."""
@@ -100,6 +112,9 @@ class FitGrainsContext:
             self.plane_data.latVecOps['B'],
             self.plane_data.wavelength,
         )
+
+
+_standard_extract = FitGrainsContext.extract
 
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
@@ -218,8 +233,11 @@ def fit_grain(
         raise ValueError('Grain parameters must be 12 finite values')
     settings = context.settings
     tolerances = settings.tolerance.iterations()
+    extract = context.extract
+    if not context.return_pull_spots_data and getattr(extract, '__func__', None) is _standard_extract:
+        extract = partial(extract, return_records=False)
     for i, tolerance in enumerate(tolerances):
-        observations, extracted = context.extract(grain_id, parameters, tolerance)
+        observations, extracted = extract(grain_id, parameters, tolerance)
         if observations.detected_count <= 12:
             warnings.warn(
                 f'Not enough valid reflections ({observations.detected_count}) to fit, exiting',
@@ -275,7 +293,7 @@ def _overlap_index(archive: bytes) -> tuple[np.ndarray, ...] | None:
 
 
 def determine_valid_reflections(
-    results: SpotResults,
+    results: Mapping[str, list[list] | SpotTable],
     instrument: HEDMInstrument,
     analysis_dirname: str | Path,
     *,
@@ -290,11 +308,11 @@ def determine_valid_reflections(
     total = found = 0
     for name, spots in results.items():
         panel = instrument.detectors[name]
-        ids = np.array([spot[0] for spot in spots])
+        ids = spots.peak_ids if isinstance(spots, SpotTable) else np.array([spot[0] for spot in spots])
         valid = ids >= 0
         keep = valid.copy()
         if panel.saturation_level is not None:
-            intensities = np.array([spot[4] for spot in spots])
+            intensities = spots.maximum if isinstance(spots, SpotTable) else np.array([spot[4] for spot in spots])
             keep[valid] &= intensities[valid] < panel.saturation_level
         path = Path(analysis_dirname) / name / OVERLAP_TABLE_FILE
         if path.exists():
@@ -320,8 +338,14 @@ def determine_valid_reflections(
                     hi = grains.searchsorted(grain_id, 'right')
                     if hi > lo:
                         keep &= ~np.isin(ids, pairs[lo:hi, 1])
-        culled[name] = ReflectionData.from_spots(list(compress(spots, keep)))
-        total += len(spots)
+        if not np.any(keep):
+            culled[name] = ReflectionData.from_spots([])
+        elif isinstance(spots, SpotTable):
+            xyo = np.column_stack((spots.measured_xy[keep], spots.measured_angles[keep, 2]))
+            culled[name] = ReflectionData(spots.hkls[keep].T, xyo)
+        else:
+            culled[name] = ReflectionData.from_spots(list(compress(spots, keep)))
+        total += len(ids)
         found += int(np.count_nonzero(valid))
     if total == 0:
         raise NoPredictedReflections(

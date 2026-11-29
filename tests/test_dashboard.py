@@ -58,10 +58,10 @@ def workflow():
             import numpy as np
             from pathlib import Path
             from tempfile import TemporaryDirectory
-            import hexrd.hedm.experiment as experiment
-            from hexrd.hedm.experiment import _AdapterImageSeries
+            import hexrd.hedm._images as adapter
+            from hexrd.hedm._images import _AdapterImageSeries
 
-            experiment._FCH5_PARALLEL_MIN_PIXELS = 0
+            adapter._FCH5_PARALLEL_MIN_PIXELS = 0
             with TemporaryDirectory() as directory:
                 filename = str(Path(directory) / 'frames.fch5')
                 with h5py.File(filename, 'w') as group:

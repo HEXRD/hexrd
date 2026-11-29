@@ -1130,6 +1130,7 @@ struct VectorScorer {
   const Index *rings, *opposites, *mates;
   const int8_t *lookup;
   const uint8_t *paired;
+  Index pairStride;  // Bytes per ring for tiled counts; zero selects the legacy byte map.
   Index neta, nome, nhkl, nvalidEta, nvalidOme;
   double etaScale, omeScale, offset, wavelength;
   const OscillationGeometry *geometry;
@@ -1263,11 +1264,22 @@ struct VectorScorer {
           auto inside = present & (ed > B(2e-7*etaScale)) & (od > B(2e-7*omeScale));
           auto ei = _mm256_cvttpd_epi32(select(inside, es, B(0.)).value);
           auto oi = _mm256_cvttpd_epi32(select(inside, os, B(0.)).value);
-          auto row = _mm_add_epi32(oi, _mm_set1_epi32(rings[h]*nome));
-          auto index = _mm_add_epi32(_mm_mullo_epi32(row, _mm_set1_epi32(neta)), ei);
-          auto code = _mm_and_si128(_mm_i32gather_epi32(reinterpret_cast<const int *>(paired), index, 1),
-                                    _mm_set1_epi32(255));
-          auto usable = _mm_and_si128(mask128(inside), _mm_cmpgt_epi32(_mm_set1_epi32(32), code));
+          auto set = [](Index x) HEXRD_AVX2 { return _mm_set1_epi32(int32_t(x)); };
+          __m128i code;
+          if (pairStride) {
+            // An aligned word holds one row of eight 4-bit counts in an 8x8 tile.
+            auto tileRow = _mm_mullo_epi32(_mm_srli_epi32(oi, 3), set((neta+7)/8));
+            auto tile = _mm_add_epi32(tileRow, _mm_srli_epi32(ei, 3));
+            auto word = _mm_add_epi32(_mm_slli_epi32(tile, 3), _mm_and_si128(oi, set(7)));
+            auto bits = _mm_i32gather_epi32(reinterpret_cast<const int *>(paired+rings[h]*pairStride), word, 4);
+            auto shift = _mm_slli_epi32(_mm_and_si128(ei, set(7)), 2);
+            code = _mm_and_si128(_mm_srlv_epi32(bits, shift), set(15));
+          } else {
+            auto row = _mm_add_epi32(oi, set(rings[h]*nome));
+            auto index = _mm_add_epi32(_mm_mullo_epi32(row, set(neta)), ei);
+            code = _mm_and_si128(_mm_i32gather_epi32(reinterpret_cast<const int *>(paired), index, 1), set(255));
+          }
+          auto usable = _mm_and_si128(mask128(inside), _mm_cmpgt_epi32(set(pairStride ? 15 : 32), code));
           code = _mm_and_si128(code, usable);
           hits = _mm_add_epi32(hits, _mm_and_si128(code, _mm_set1_epi32(3)));
           total = _mm_add_epi32(total, _mm_srli_epi32(code, 2));
@@ -1407,7 +1419,8 @@ static py::array_t<double> scoreOrientations(
     pairs = CArray<uint8_t>::ensure(pairObject);
     if (!pairs || !pairedBins || !packed || maps.size() >= INT32_MAX-3)
       throw py::value_error("invalid paired reflection map");
-    checkShape(pairs, {maps.size()+3});
+    if (pairs.ndim() == 2) checkShape(pairs, {maps.shape(0), ((nome+7)/8)*((neta+7)/8)*32});
+    else checkShape(pairs, {maps.size()+3});
   }
   py::gil_scoped_release release;
   auto statusAt = [&](Index ring, Index o, Index e) {
@@ -1446,7 +1459,8 @@ static py::array_t<double> scoreOrientations(
 #ifdef HEXRD_AVX2
   VectorScorer vectorScorer{etaEdges.data(), omeEdges.data(), validEta.data(), validOme.data(),
       etaValid.data(), omeValid.data(), reciprocal.data(), lengths.data(), visibility.data(),
-      rings.data(), opposites.data(), mates.data(), lookup, pairObject.is_none() ? nullptr : pairs.data(), neta, nome, nhkl, nvalidEta, nvalidOme,
+      rings.data(), opposites.data(), mates.data(), lookup, pairObject.is_none() ? nullptr : pairs.data(),
+      pairs.ndim() == 2 ? pairs.shape(1) : 0, neta, nome, nhkl, nvalidEta, nvalidOme,
       etaScale, omeScale, offset, wavelength, &geometry};
   Index vectorEnd = 0; unsigned vectorReady = 0;
 #endif
