@@ -131,6 +131,15 @@ class ProcessController:
         return self.chunk_size
 
 
+def _steps(controller: ProcessController, stage: str, count: int) -> Iterator[int]:
+    """Report each completed grain or detector frame to the reconstruction controller."""
+    controller.start(stage, count)
+    for i in range(count):
+        yield i
+        controller.update(i + 1)
+    controller.finish(stage)
+
+
 class _NullProgressObserver:
     def start(self, name: str, count: int) -> None:
         pass
@@ -216,38 +225,6 @@ checking_result_handler = _CheckingResultHandler
 
 
 @numba.njit(nogil=True, cache=True)
-def _v3_dot(a: np.ndarray, b: np.ndarray) -> float:
-    return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-
-
-@numba.njit(nogil=True, cache=True)
-def _m33_v3_multiply(m: np.ndarray, v: np.ndarray, dst: np.ndarray) -> np.ndarray:
-    v0, v1, v2 = v[0], v[1], v[2]
-    for i in range(3):
-        dst[i] = m[i, 0] * v0 + m[i, 1] * v1 + m[i, 2] * v2
-    return dst
-
-
-@numba.njit(nogil=True, cache=True)
-def _v3_normalized(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
-    v0, v1, v2 = src[0], src[1], src[2]
-    sqr_norm = _v3_dot(src, src)
-    scale = 1.0 if sqr_norm == 0.0 else 1.0 / np.sqrt(sqr_norm)
-    dst[0], dst[1], dst[2] = v0 * scale, v1 * scale, v2 * scale
-    return dst
-
-
-@numba.njit(nogil=True, cache=True)
-def _make_binary_rot_mat(src: np.ndarray, dst: np.ndarray) -> np.ndarray:
-    """Write the half-turn rotation about a unit axis, 2 vvᵀ − I."""
-    v = (src[0], src[1], src[2])
-    for i in range(3):
-        for j in range(3):
-            dst[i, j] = 2.0 * v[i] * v[j] - (1.0 if i == j else 0.0)
-    return dst
-
-
-@numba.njit(nogil=True, cache=True)
 def _anglesToGVec(angs: np.ndarray, rMat_ss: np.ndarray, rMat_c: np.ndarray) -> np.ndarray:
     """Transform each lab scattering vector to the sample and then crystal frame."""
     result = np.empty_like(angs)
@@ -262,57 +239,6 @@ def _anglesToGVec(angs: np.ndarray, rMat_ss: np.ndarray, rMat_c: np.ndarray) -> 
         sz = sample[0, 2] * gx + sample[1, 2] * gy + sample[2, 2] * gz
         for j in range(3):
             result[i, j] = rMat_c[0, j] * sx + rMat_c[1, j] * sy + rMat_c[2, j] * sz
-    return result
-
-
-@numba.njit(nogil=True, cache=True)
-def _gvec_to_detector_array(
-    vG_sn: np.ndarray, rD: np.ndarray, rSn: np.ndarray, rC: np.ndarray,
-    tD: np.ndarray, tS: np.ndarray, tC: np.ndarray,
-) -> np.ndarray:
-    """Project normalized scattering vectors with the near-field beam convention."""
-    ztol = xrdutil.epsf
-    p3_l = np.empty((3,))
-    tmp_vec = np.empty((3,))
-    vG_l = np.empty((3,))
-    tD_l = np.empty((3,))
-    norm_vG_s = np.empty((3,))
-    norm_beam = np.empty((3,))
-    tZ_l = np.empty((3,))
-    brMat = np.empty((3, 3))
-    result = np.full((len(rSn), 2), np.nan)
-
-    _v3_normalized(beam, norm_beam)
-    _m33_v3_multiply(rD, Z_l, tZ_l)
-
-    for i in range(len(rSn)):
-        _m33_v3_multiply(rSn[i], tC, p3_l)
-        p3_l += tS
-        p3_minus_p1_l = tD - p3_l
-
-        num = _v3_dot(tZ_l, p3_minus_p1_l)
-        _v3_normalized(vG_sn[i], norm_vG_s)
-
-        _m33_v3_multiply(rC, norm_vG_s, tmp_vec)
-        _m33_v3_multiply(rSn[i], tmp_vec, vG_l)
-
-        bDot = -_v3_dot(norm_beam, vG_l)
-
-        if bDot < ztol or bDot > 1.0 - ztol:
-            continue
-
-        _make_binary_rot_mat(vG_l, brMat)
-        _m33_v3_multiply(brMat, norm_beam, tD_l)
-        denom = _v3_dot(tZ_l, tD_l)
-
-        if denom < ztol:
-            continue
-
-        u = num / denom
-        tmp_res = u * tD_l - p3_minus_p1_l
-        result[i, 0] = _v3_dot(tmp_res, rD[:, 0])
-        result[i, 1] = _v3_dot(tmp_res, rD[:, 1])
-
     return result
 
 
@@ -384,9 +310,8 @@ def simulate_diffractions(
     hkls = xrdutil._fetch_hkls_from_planedata(plane_data)
     bmat, wavelength = plane_data.latVecOps['B'], plane_data.wavelength
     distort = _inverse_distortion(experiment)
-    subprocess = 'simulate diffractions'
-    controller.start(subprocess, len(grain_params))
-    for i, grain in enumerate(grain_params):
+    for i in _steps(controller, 'simulate diffractions', len(grain_params)):
+        grain = grain_params[i]
         rotation = xfcapi.make_rmat_of_expmap(grain[:3])
         translation = np.ascontiguousarray(grain[3:6])
         angles, _ = xrdutil.rotation_series_angles(
@@ -403,8 +328,6 @@ def simulate_diffractions(
                 xy = distort(xy)
             _write_pixels(xy, angles[valid, 2], image_stack, experiment.base,
                           experiment.inv_deltas, experiment.clip_vals)
-        controller.update(i + 1)
-    controller.finish(subprocess)
     return image_stack
 
 
@@ -419,22 +342,16 @@ def dilate_image_stack(
     image_stack: np.ndarray, experiment: _DilationParameters, controller: ProcessController,
 ) -> np.ndarray:
     """Dilate each bit-packed detector frame using the configured row and column radii."""
-    subprocess = 'dilate image_stack'
     dilation_shape = np.ones(
         (2 * experiment.row_dilation + 1, 2 * experiment.col_dilation + 1),
         dtype=np.uint8,
     )
     image_stack_dilated = np.empty_like(image_stack)
     dilated = np.empty((image_stack.shape[-2], image_stack.shape[-1] << 3), dtype=bool)
-    n_images = len(image_stack)
-    controller.start(subprocess, n_images)
-    for i_image in range(n_images):
+    for i_image in _steps(controller, 'dilate image_stack', len(image_stack)):
         to_dilate = np.unpackbits(image_stack[i_image], axis=-1)
         ski_dilation(to_dilate, dilation_shape, out=dilated)
         image_stack_dilated[i_image] = np.packbits(dilated, axis=-1)
-        controller.update(i_image + 1)
-    controller.finish(subprocess)
-
     return image_stack_dilated
 
 
@@ -553,23 +470,18 @@ def evaluate_diffraction_angles(
 ) -> list[np.ndarray]:
     """Predict the angles on an expanded panel for each trial orientation."""
     exp_maps = experiment.exp_maps
-    subprocess = 'evaluate diffraction angles'
     if controller is None:
         controller = ProcessController()
-    controller.start(subprocess, len(exp_maps))
     all_angles = []
     ref_gparams = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
-    for i, exp_map in enumerate(exp_maps):
-        gparams = np.hstack([exp_map, ref_gparams])
+    for i in _steps(controller, 'evaluate diffraction angles', len(exp_maps)):
+        gparams = np.hstack([exp_maps[i], ref_gparams])
         sim_results = xrdutil.simulateGVecs(
             experiment.plane_data, experiment.detector_params, gparams,
             panel_dims=[(-10, -10), (10, 10)], pixel_pitch=experiment.pixel_size,
             ome_range=experiment.ome_range, ome_period=experiment.ome_period,
         )
         all_angles.append(sim_results[2])
-        controller.update(i + 1)
-    controller.finish(subprocess)
-
     return all_angles
 
 

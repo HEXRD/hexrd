@@ -2,103 +2,65 @@
  * %BEGIN LICENSE HEADER
  * %END LICENSE HEADER
  */
-
-
-/* =============================================================================
- * THIS_MODULE_NAME is used in several places in macros to generate the module
- * entry point for Python 2 and Python 3, as well as for the internal module
- * name exported to Python.
- *
- * Having this as a define makes it easy to change as needed (only a single
- * place to modify
- *
- * Note the supporting CONCAT and STR macros...
- * =============================================================================
- */
-#define THIS_MODULE_NAME transforms_c_api
-
-#define _CONCAT(a,b) a ## b
-#define CONCAT(a,b) _CONCAT(a,b)
-#define _STR(a) # a
-#define STR(a) _STR(a)
-
-/* ************************************************************************** */
-
+#define _USE_MATH_DEFINES
 #define NPY_NO_DEPRECATED_API NPY_1_7_API_VERSION
-
 #include <Python.h>
 #include <numpy/arrayobject.h>
+#include <float.h>
+#include <math.h>
+#include <string.h>
 
-/* =============================================================================
- * Note: As we really want to only the entry point of the module to be visible
- * in the exported library, but there is a clear convenience on having different
- * functions in their own source file, the approach will be to include use this
- * file as the compile unit and import the source code of all the functions.
- *
- * This file will also contain all the module scaffolding needed (like the init
- * function as well as the exported method list declaration.
- * =============================================================================
- */
+/* HEDM rotation transforms consume native, aligned float64 arrays. The
+ * Python wrappers supply contiguous inputs to the flat-buffer kernels. */
+typedef struct {
+    const char *name;
+    int min_rank, max_rank;
+    PyArrayObject *array;
+} DoubleArray;
 
+static int double_array(PyObject *obj, void *arg)
+{
+    DoubleArray *input = arg;
+    if (PyArray_Check(obj)) {
+        PyArrayObject *array = (PyArrayObject *)obj;
+        int rank = PyArray_NDIM(array);
+        if (PyArray_TYPE(array) == NPY_DOUBLE && PyArray_ISBEHAVED_RO(array)
+                && rank >= input->min_rank && rank <= 13) {
+            /* The legacy converter also accepts empty leading dimensions. */
+            int i = 0;
+            while (i < rank - input->max_rank && PyArray_DIM(array, i) == 0)
+                ++i;
+            if (i >= rank - input->max_rank) {
+                input->array = array;
+                return 1;
+            }
+        }
+    }
+    PyErr_Format(PyExc_ValueError, "'%s' argument does not match expected dimensions/types, "
+                 "is aligned and is writeable if an output argument.", input->name);
+    return 0;
+}
 
-
-/* =============================================================================
- * This macros configure the way the module is built.
- * All implementation files included in a single compile unit.
- * Python wrappers are to be included.
- * Visibility for all functions are wrappers is removed by turning them into
- * statics.
- * =============================================================================
- */
-#include "transforms_types.h"
-#include "ndargs_helper.h"
-
-#include "ndargs_helper.c"
 #include "unit_row_vector.c"
 #include "make_detector_rmat.c"
 #include "make_sample_rmat.c"
 #include "validate_angle_ranges.c"
 
-
-
-/* =============================================================================
- * Module initialization
- * =============================================================================
- */
-
-#define EXPORT_METHOD(name) \
-    { STR(name), CONCAT(python_, name), METH_VARARGS, "" }
-
-static PyMethodDef _module_methods[] = {
-    EXPORT_METHOD(unitRowVector), /* unit_vector */
-    EXPORT_METHOD(unitRowVectors), /* unit_vector */
-    EXPORT_METHOD(makeOscillRotMat), /* make_sample_rmat */
-    EXPORT_METHOD(makeDetectorRotMat), /* make_detector_rmat */
-    EXPORT_METHOD(validateAngleRanges), /* validate_angle_ranges */
-    {NULL,NULL,0,NULL} /* sentinel */
+#define METHOD(name) {#name, python_##name, METH_VARARGS, ""}
+static PyMethodDef methods[] = {
+    METHOD(unitRowVector), METHOD(unitRowVectors), METHOD(makeOscillRotMat),
+    METHOD(makeDetectorRotMat), METHOD(validateAngleRanges), {NULL}
 };
 
-static struct PyModuleDef moduledef = {
-        PyModuleDef_HEAD_INIT,
-        STR(THIS_MODULE_NAME),
-        NULL,
-        -1,
-        _module_methods,
-        NULL,
-        NULL,
-        NULL,
-        NULL
+static struct PyModuleDef definition = {
+    PyModuleDef_HEAD_INIT, "transforms_c_api", NULL, -1, methods
 };
 
-PyMODINIT_FUNC CONCAT(PyInit_, THIS_MODULE_NAME)(void)
+PyMODINIT_FUNC PyInit_transforms_c_api(void)
 {
-    PyObject *module = PyModule_Create(&moduledef);
-    if (module == NULL) {
-        return NULL;
-    }
-
     import_array();
-
+    PyObject *module = PyModule_Create(&definition);
+    if (!module) return NULL;
     /* Preserve legacy entry points while the implementations live in C++. */
     PyObject *cpp = PyImport_ImportModule("hexrd.core.extensions.transforms");
     if (cpp == NULL) { Py_DECREF(module); return NULL; }

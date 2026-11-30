@@ -1,130 +1,48 @@
-static void
-validate_angle_ranges(size_t na, double *aPtr, size_t nr, double *minPtr,
-                      double *maxPtr, bool *rPtr, int ccw)
+/* Preserve both ends of [0, 2pi], including the historical rounding at
+ * wedge boundaries for angles outside a single revolution. */
+static double positive_angle(double angle)
 {
-    size_t i, j;
-    double thetaMax, theta;
-    double *startPtr, *stopPtr;
+    while (angle < 0.) angle += 2. * M_PI;
+    while (angle > 2. * M_PI) angle -= 2. * M_PI;
+    return angle;
+}
 
-    if ( ccw ) {
-        startPtr = minPtr;
-        stopPtr  = maxPtr;
-    } else {
-        startPtr = maxPtr;
-        stopPtr  = minPtr;
+static PyObject *python_validateAngleRanges(PyObject *self, PyObject *args)
+{
+    DoubleArray angles = {"ang_list", 1, 1}, lower = {"start_ang", 1, 1}, upper = {"stop_ang", 1, 1};
+    int ccw = 1;
+    if (!PyArg_ParseTuple(args, "O&O&O&|p", double_array, &angles, double_array, &lower,
+                          double_array, &upper, &ccw))
+        return NULL;
+    npy_intp ranges = PyArray_DIM(lower.array, 0);
+    if (ranges != PyArray_DIM(upper.array, 0)) {
+        PyErr_SetString(PyExc_RuntimeError, "'start_ang' and 'stop_ang' must have the same length.");
+        return NULL;
     }
 
-    /* Each angle should only be examined once. Any more is a waste of time.  */
-    for (i=0; i<na; i++) {
-
-        /* Ensure there's no match to begin with */
-        rPtr[i] = false;
-
-        for (j=0; j<nr; j++) {
-
-            /* Since the angle values themselves are unimportant we will
-               redefine them so that the start of the range is zero.  The
-               end of the range will then be between zero and two pi.  It
-               will then be quite easy to determine if the angle of interest
-               is in the range or not. */
-
-            thetaMax = stopPtr[j] - startPtr[j];
-            theta    = aPtr[i] - startPtr[j];
-
-            while ( thetaMax < 0.0 )
-                thetaMax += 2.0*M_PI;
-            while ( thetaMax > 2.0*M_PI )
-                thetaMax -= 2.0*M_PI;
-
-            /* Check for an empty range */
-            if ( fabs(thetaMax) < sqrt_epsf ) {
-                rPtr[i] = true;
-
-                /* No need to check other ranges */
-                break;
-            }
-
-            /* Check for a range which spans a full circle */
-            if ( fabs(thetaMax-2.0*M_PI) < sqrt_epsf ) {
-
-                /* Double check the initial range */
-                if ( (ccw && maxPtr[j] > minPtr[j]) || ((!ccw) && maxPtr[j] < minPtr[j]) ) {
-                    rPtr[i] = true;
-
-                    /* No need to check other ranges */
-                    break;
-                }
-            }
-
-            while ( theta < 0.0 )
-                theta += 2.0*M_PI;
-            while ( theta > 2.0*M_PI )
-                theta -= 2.0*M_PI;
-
-            if ( theta >= -sqrt_epsf && theta <= thetaMax+sqrt_epsf ) {
-                rPtr[i] = true;
-
-                /* No need to check other ranges */
-                break;
+    PyArrayObject *result = (PyArrayObject *)PyArray_ZEROS(
+        PyArray_NDIM(angles.array), PyArray_DIMS(angles.array), NPY_BOOL, 0);
+    if (!result) return NULL;
+    const double *values = PyArray_DATA(angles.array);
+    const double *start = PyArray_DATA(ccw ? lower.array : upper.array);
+    const double *stop = PyArray_DATA(ccw ? upper.array : lower.array);
+    npy_bool *valid = PyArray_DATA(result);
+    const double tolerance = 1.5e-8;
+    npy_intp count = PyArray_DIM(angles.array, 0), remaining = count;
+    for (npy_intp j = 0; j < ranges && remaining; ++j) {
+        double span = positive_angle(stop[j] - start[j]);
+        if (fabs(span) < tolerance || (fabs(span - 2. * M_PI) < tolerance && stop[j] > start[j])) {
+            memset(valid, 1, count * sizeof(*valid));
+            break;
+        }
+        for (npy_intp i = 0; i < count; ++i) {
+            if (valid[i]) continue;
+            double angle = positive_angle(values[i] - start[j]);
+            if (angle >= -tolerance && angle <= span + tolerance) {
+                valid[i] = 1;
+                --remaining;
             }
         }
     }
-}
-
-static const char *docstring_validateAngleRanges =
-    "c module implementation of validate_angle_ranges.\n"
-    "Please use the Python wrapper.\n";
-
-static PyObject *
-python_validateAngleRanges(PyObject * self, PyObject * args)
-{
-    nah_array ang_list = { NULL, "ang_list", NAH_TYPE_DP_FP, { NAH_DIM_ANY }};
-    nah_array start_ang = { NULL, "start_ang", NAH_TYPE_DP_FP, { NAH_DIM_ANY }};
-    nah_array stop_ang = { NULL, "stop_ang", NAH_TYPE_DP_FP, { NAH_DIM_ANY }};
-    int ccw = 1;
-    PyArrayObject *result = NULL;;
-
-    /* Parse arguments */
-    if (!PyArg_ParseTuple(args,"O&O&O&|p",
-                          nah_array_converter, &ang_list,
-                          nah_array_converter, &start_ang,
-                          nah_array_converter, &stop_ang,
-                          &ccw))
-        return NULL;
-
-    /* Verify that start_ang and stop ang have the same length */
-    if (PyArray_DIM(start_ang.pyarray, 0) != PyArray_DIM(stop_ang.pyarray, 0))
-        goto fail_start_stop_mismatch;
-
-    /* Allocate the result matrix with appropriate dimensions and type */
-    result = (PyArrayObject*)PyArray_EMPTY(PyArray_NDIM(ang_list.pyarray),
-                                           PyArray_SHAPE(ang_list.pyarray),
-                                           NPY_BOOL, false);
-    if (NULL == result)
-        goto fail_alloc;
-
-
-    /* Call the actual function */
-    validate_angle_ranges(PyArray_DIM(ang_list.pyarray, 0),
-                          (double *)PyArray_DATA(ang_list.pyarray),
-                          PyArray_DIM(start_ang.pyarray,0),
-                          (double *)PyArray_DATA(start_ang.pyarray),
-                          (double *)PyArray_DATA(stop_ang.pyarray),
-                          (bool*)PyArray_DATA(result),
-                          ccw);
-
-    return (PyObject*)result;
-
- fail_start_stop_mismatch:
-  PyErr_Format(PyExc_RuntimeError, "'%s' and '%s' must have the same length.",
-               start_ang.name, stop_ang.name);
-  goto release_objs;
-  
- fail_alloc:
-  PyErr_NoMemory();
-  goto release_objs;
-  
- release_objs:
-  Py_XDECREF(result);
-  return NULL;
+    return (PyObject *)result;
 }

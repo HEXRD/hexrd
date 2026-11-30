@@ -128,138 +128,77 @@ def _scipy_rotation_to_quat(r: R) -> NDArray[np.float64]:
     return quat
 
 
-def fixQuat(q):
-    """
-    flip to positive q0 and normalize
-    """
-    qdims = q.ndim
-    if qdims == 3:
-        l, m, n = q.shape
-        assert m == 4, 'your 3-d quaternion array isn\'t the right shape'
-        q = q.transpose(0, 2, 1).reshape(l * n, 4).T
-
-    qfix = unitVector(q)
-
-    q0negative = qfix[0,] < 0
-    qfix[:, q0negative] = -1 * qfix[:, q0negative]
-
-    if qdims == 3:
-        qfix = qfix.T.reshape(l, n, 4).transpose(0, 2, 1)
-
-    return qfix
+def _quat_columns(q: np.ndarray) -> np.ndarray:
+    if q.ndim != 3:
+        return q
+    assert q.shape[1] == 4, "your 3-d quaternion array isn't the right shape"
+    return q.transpose(0, 2, 1).reshape(-1, 4).T
 
 
-def invertQuat(q):
-    """
-    silly little routine for inverting a quaternion
-    """
-    numq = q.shape[1]
-
-    imat = np.tile(np.vstack([-1, 1, 1, 1]), (1, numq))
-
-    qinv = imat * q
-
-    return fixQuat(qinv)
+def _restore_quats(columns: np.ndarray, shape: tuple[int, ...]) -> np.ndarray:
+    if len(shape) == 3:
+        return columns.T.reshape(shape[0], shape[2], 4).transpose(0, 2, 1)
+    return columns
 
 
-def misorientation(q1, q2, symmetries=None):
-    """
-    PARAMETERS
-    ----------
-    q1: array(4, 1)
-        a single quaternion
-    q2: array(4, n)
-        array of quaternions
-    symmetries: tuple, optional
-        1- or 2-tuple with symmetries (quaternion arrays);
-        for crystal symmetry only, use a 1-tuple;
-        with both crystal and sample symmetry use a 2-tuple
-        Default is no symmetries.
+def fixQuat(q: np.ndarray) -> np.ndarray:
+    """Normalize scalar-first quaternion columns and choose nonnegative scalar parts."""
+    columns = unitVector(_quat_columns(q))
+    negative = columns[0] < 0
+    columns[:, negative] = -1 * columns[:, negative]
+    return _restore_quats(columns, q.shape)
 
-    RETURNS
-    -------
-    angle: array(n)
-        the misorientation angle between `q1` and each quaternion in `q2`
-    mis: array(4, n)
-        the quaternion of the smallest misorientation angle
+
+def invertQuat(q: np.ndarray) -> np.ndarray:
+    """Invert quaternion columns and normalize their signs."""
+    signs = np.broadcast_to([[-1], [1], [1], [1]], (4, q.shape[1]))
+    return fixQuat(signs * q)
+
+
+def _symmetry_orbit(q: np.ndarray, symmetry: str | np.ndarray, side: str) -> np.ndarray:
+    """Group all symmetry-equivalent columns of each input quaternion consecutively."""
+    if isinstance(symmetry, str):
+        symmetry = quatOfLaueGroup(symmetry)
+    operators = quatProductMatrix(symmetry, side)
+    count = len(operators) * q.shape[1]
+    return np.dot(operators, q).transpose(2, 0, 1).reshape(count, 4).T
+
+
+def misorientation(q1: np.ndarray, q2: np.ndarray,
+                   symmetries: tuple[np.ndarray, ...] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    """Return the minimum angle in radians from q1 (4, 1) to each q2 column.
+
+    Supply crystal symmetry alone or (crystal, sample) quaternion operators.
+    The second output contains every minimizing quaternion, including ties,
+    grouped by input orientation.
     """
     if not isinstance(q1, np.ndarray) or not isinstance(q2, np.ndarray):
         raise RuntimeError("quaternion args are not of type `numpy ndarray'")
-
     if q1.ndim != 2 or q2.ndim != 2:
         raise RuntimeError("quaternion args are the wrong shape; must be 2-d (columns)")
-
     if q1.shape[1] != 1:
-        raise RuntimeError(
-            "first argument should be a single quaternion, got shape %s" % (q1.shape,)
-        )
+        raise RuntimeError("first argument should be a single quaternion, got shape %s" % (q1.shape,))
 
     if symmetries is None:
-        # no symmetries; use identity
-        symmetries = (np.c_[1.0, 0, 0, 0].T, np.c_[1.0, 0, 0, 0].T)
-    else:
-        # check symmetry argument
-        if len(symmetries) == 1:
-            if not isinstance(symmetries[0], np.ndarray):
-                raise RuntimeError("symmetry argument is not an numpy array")
-            else:
-                # add triclinic sample symmetry (identity)
-                symmetries += (np.c_[1.0, 0, 0, 0].T,)
-        elif len(symmetries) == 2:
-            if not isinstance(symmetries[0], np.ndarray) or not isinstance(
-                symmetries[1], np.ndarray
-            ):
-                raise RuntimeError("symmetry arguments are not an numpy arrays")
-        elif len(symmetries) > 2:
-            raise RuntimeError(
-                "symmetry argument has %d entries; should be 1 or 2" % (len(symmetries))
-            )
+        identity = np.array([[1.], [0.], [0.], [0.]])
+        symmetries = (identity, identity)
+    elif len(symmetries) == 1:
+        if not isinstance(symmetries[0], np.ndarray):
+            raise RuntimeError("symmetry argument is not an numpy array")
+        symmetries += (np.array([[1.], [0.], [0.], [0.]]),)
+    elif len(symmetries) > 2:
+        raise RuntimeError("symmetry argument has %d entries; should be 1 or 2" % len(symmetries))
+    elif len(symmetries) == 2 and not all(isinstance(sym, np.ndarray) for sym in symmetries):
+        raise RuntimeError("symmetry arguments are not an numpy arrays")
 
-    # set some lengths
-    n = q2.shape[1]  # length of misorientation list
-    m = symmetries[0].shape[1]  # crystal (right)
-    p = symmetries[1].shape[1]  # sample  (left)
-
-    # tile q1 inverse
-    q1i = quatProductMatrix(invertQuat(q1), mult='right').squeeze()
-
-    # convert symmetries to (4, 4) qprod matrices
-    rsym = quatProductMatrix(symmetries[0], mult='right')
-    lsym = quatProductMatrix(symmetries[1], mult='left')
-
-    # Do R * Gc, store as
-    # [q2[:, 0] * Gc[:, 0:m], ..., q2[:, n-1] * Gc[:, 0:m]]
-    q2 = np.dot(rsym, q2).transpose(2, 0, 1).reshape(m * n, 4).T
-
-    # Do Gs * (R * Gc), store as
-    # [Gs[:, 0:p]*q[:,   0]*Gc[:, 0], ..., Gs[:, 0:p]*q[:,   0]*Gc[:, m-1], ...
-    #  Gs[:, 0:p]*q[:, n-1]*Gc[:, 0], ..., Gs[:, 0:p]*q[:, n-1]*Gc[:, m-1]]
-    q2 = np.dot(lsym, q2).transpose(2, 0, 1).reshape(p * m * n, 4).T
-
-    # Calculate the class misorientations for full symmetrically equivalent
-    # classes for q1 and q2.  Note the use of the fact that the application
-    # of the symmetry groups is an isometry.
-    eqvMis = fixQuat(np.dot(q1i, q2))
-
-    # Reshape scalar comp columnwise by point in q2 (and q1, if applicable)
-    sclEqvMis = eqvMis[0, :].reshape(n, p * m).T
-
-    # Find misorientation closest to origin for each n equivalence classes
-    #   - fixed quats so garaunteed that sclEqvMis is nonnegative
-    qmax = sclEqvMis.max(0)
-
-    # remap indices to use in eqvMis
-    qmaxInd = (sclEqvMis == qmax).nonzero()
-    qmaxInd = np.c_[qmaxInd[0], qmaxInd[1]]
-
-    eqvMisColInd = np.sort(qmaxInd[:, 0] + qmaxInd[:, 1] * p * m)
-
-    # store Rmin in q
-    mis = eqvMis[np.ix_(list(range(4)), eqvMisColInd)]
-
-    angle = 2 * arccosSafe(qmax)
-
-    return angle, mis
+    crystal, sample = symmetries[0], symmetries[1]
+    inverse = quatProductMatrix(invertQuat(q1), mult='right').squeeze()
+    equivalent = _symmetry_orbit(_symmetry_orbit(q2, crystal, 'right'), sample, 'left')
+    relative = fixQuat(np.dot(inverse, equivalent))
+    scalars = relative[0].reshape(q2.shape[1], crystal.shape[1] * sample.shape[1])
+    best = scalars.max(axis=1)
+    indices = np.flatnonzero(scalars == best[:, None])
+    return 2 * arccosSafe(best), np.take(relative, indices, axis=1)
 
 
 def quatProduct(q1, q2):
@@ -286,87 +225,23 @@ def quatProduct(q1, q2):
     return _scipy_rotation_to_quat(rot_p)
 
 
-def quatProductMatrix(quats, mult='right'):
+def quatProductMatrix(quats: np.ndarray, mult: str = 'right') -> np.ndarray:
+    """Build one 4×4 product matrix for each scalar-first quaternion column.
+
+    Right multiplication maps q to q*h for each input h. Left multiplication
+    maps q to h*q. The result has shape (n, 4, 4).
     """
-    Form 4 x 4 arrays to perform the quaternion product
-
-    USAGE
-        qmats = quatProductMatrix(quats, mult='right')
-
-    INPUTS
-        1) quats is (4, n), a numpy ndarray array of n quaternions
-           horizontally concatenated
-        2) mult is a keyword arg, either 'left' or 'right', denoting
-           the sense of the multiplication:
-
-                       | quatProductMatrix(h, mult='right') * q
-           q * h  --> <
-                       | quatProductMatrix(q, mult='left') * h
-
-    OUTPUTS
-        1) qmats is (n, 4, 4), the left or right quaternion product
-           operator
-
-    NOTES
-       *) This function is intended to replace a cross-product based
-          routine for products of quaternions with large arrays of
-          quaternions (e.g. applying symmetries to a large set of
-          orientations).
-    """
-
     if quats.shape[0] != 4:
         raise RuntimeError("input is the wrong size along the 0-axis")
-
-    nq = quats.shape[1]
-    q0 = quats[0, :].copy()
-    q1 = quats[1, :].copy()
-    q2 = quats[2, :].copy()
-    q3 = quats[3, :].copy()
+    n = quats.shape[1]
+    w, x, y, z = quats
+    # Each tuple is a column of the product operator.
     if mult == 'right':
-        qmats = np.array(
-            [
-                [q0],
-                [q1],
-                [q2],
-                [q3],
-                [-q1],
-                [q0],
-                [-q3],
-                [q2],
-                [-q2],
-                [q3],
-                [q0],
-                [-q1],
-                [-q3],
-                [-q2],
-                [q1],
-                [q0],
-            ]
-        )
+        qmats = ((w, x, y, z), (-x, w, -z, y), (-y, z, w, -x), (-z, -y, x, w))
     elif mult == 'left':
-        qmats = np.array(
-            [
-                [q0],
-                [q1],
-                [q2],
-                [q3],
-                [-q1],
-                [q0],
-                [q3],
-                [-q2],
-                [-q2],
-                [-q3],
-                [q0],
-                [q1],
-                [-q3],
-                [q2],
-                [-q1],
-                [q0],
-            ]
-        )
-    # some fancy reshuffling...
-    qmats = qmats.T.reshape((nq, 4, 4)).transpose(0, 2, 1)
-    return qmats
+        qmats = ((w, x, y, z), (-x, w, z, -y), (-y, -z, w, x), (-z, y, -x, w))
+    columns = np.array(qmats).reshape(16, n).T
+    return columns.reshape(n, 4, 4).swapaxes(1, 2)
 
 
 def quatOfAngleAxis(angle, rotaxis):
@@ -387,40 +262,23 @@ def quatOfAngleAxis(angle, rotaxis):
     return _scipy_rotation_to_quat(rot)
 
 
-def quatOfExpMap(expMaps):
+def _orientation_columns(values: ArrayLike, width: int) -> np.ndarray:
+    columns = np.atleast_2d(values)
+    if len(columns) == 1:
+        assert columns.shape[1] == width, f"your input quaternion must have {width} elements"
+        return columns.reshape(width, 1)
+    assert len(columns) == width, f"your input quaternions must have shape ({width}, n) for n > 1"
+    return columns
+
+
+def quatOfExpMap(expMaps: ArrayLike) -> np.ndarray:
+    """Convert (3,) or (3, n) rotation vectors in radians to scalar-first unit quaternions.
+
+    A single rotation returns a vector. Quaternion signs follow the nonnegative
+    scalar convention used for HEDM orientations.
     """
-    Returns the unit quaternions associated with exponential map parameters.
-
-    Parameters
-    ----------
-    expMaps : array_like
-        The (3,) or (3, n) list of hstacked exponential map parameters to
-        convert.
-
-    Returns
-    -------
-    quats : array_like
-        The (4,) or (4, n) array of unit quaternions.
-
-    Notes
-    -----
-    1) be aware that the output will always have non-negative q0; recall the
-       antipodal symmetry of unit quaternions
-
-    """
-    cdim = 3  # critical dimension of input
-    expMaps = np.atleast_2d(expMaps)
-    if len(expMaps) == 1:
-        assert expMaps.shape[1] == cdim, (
-            "your input quaternion must have %d elements" % cdim
-        )
-        expMaps = np.reshape(expMaps, (cdim, 1))
-    else:
-        assert len(expMaps) == cdim, (
-            "your input quaternions must have shape (%d, n) for n > 1" % cdim
-        )
-
-    return _scipy_rotation_to_quat(R.from_rotvec(expMaps.T)).squeeze()
+    rotations = R.from_rotvec(_orientation_columns(expMaps, 3).T)
+    return _scipy_rotation_to_quat(rotations).squeeze()
 
 
 def quatOfRotMat(r_mat):
@@ -519,36 +377,9 @@ def quatAverage_obj(xi_in, quats, qsym):
     return resd
 
 
-def expMapOfQuat(quats):
-    """
-    Return the exponential map parameters for an array of unit quaternions
-
-    Parameters
-    ----------
-    quats : array_like
-        The (4, ) or (4, n) array of hstacked unit quaternions.  The convention
-        is [q0, q] where q0 is the scalar part and q is the vector part.
-
-    Returns
-    -------
-    expmaps : array_like
-        The (3, ) or (3, n) array of exponential map parameters associated
-        with the input quaternions.
-
-    """
-    cdim = 4  # critical dimension of input
-    quats = np.atleast_2d(quats)
-    if len(quats) == 1:
-        assert quats.shape[1] == cdim, (
-            "your input quaternion must have %d elements" % cdim
-        )
-        quats = np.reshape(quats, (cdim, 1))
-    else:
-        assert len(quats) == cdim, (
-            "your input quaternions must have shape (%d, n) for n > 1" % cdim
-        )
-
-    return _quat_to_scipy_rotation(quats).as_rotvec().T.squeeze()
+def expMapOfQuat(quats: ArrayLike) -> np.ndarray:
+    """Convert (4,) or (4, n) scalar-first unit quaternions to rotation vectors in radians."""
+    return _quat_to_scipy_rotation(_orientation_columns(quats, 4)).as_rotvec().T.squeeze()
 
 
 def rotMatOfExpMap(expMap):
@@ -591,41 +422,16 @@ def _rotmatofquat(quat):
     return rmats
 
 
-def rotMatOfQuat(quat):
+def rotMatOfQuat(quat: np.ndarray) -> np.ndarray:
+    """Return (n, 3, 3) rotation matrices for scalar-first quaternion columns.
+
+    A single quaternion gives a (3, 3) matrix. The input magnitude is retained
+    in the quadratic rotation formula.
     """
-    Convert quaternions to rotation matrices.
-
-    Take an array of n quats (numpy ndarray, 4 x n) and generate an
-    array of rotation matrices (n x 3 x 3)
-
-    Parameters
-    ----------
-    quat : TYPE
-        DESCRIPTION.
-
-    Raises
-    ------
-    RuntimeError
-        DESCRIPTION.
-
-    Returns
-    -------
-    rmat : TYPE
-        DESCRIPTION.
-
-    Notes
-    -----
-    Uses the truncated series expansion for the exponential map;
-    didvide-by-zero is checked using the global 'cnst.epsf'
-    """
+    if quat.shape[0] != 4:
+        raise RuntimeError("input is the wrong shape")
     if quat.ndim == 1:
-        if len(quat) != 4:
-            raise RuntimeError("input is the wrong shape")
-        else:
-            quat = quat.reshape(4, 1)
-    else:
-        if quat.shape[0] != 4:
-            raise RuntimeError("input is the wrong shape")
+        quat = quat.reshape(4, 1)
 
     if quat.dtype == np.float64:
         # The standard workflow needs no JIT initialization to convert a
@@ -971,150 +777,58 @@ class RotMatEuler(object):
 #
 
 
-def distanceToFiber(c, s, q, qsym, centrosymmetry=False, bmatrix=I3):
+def distanceToFiber(c: ArrayLike, s: ArrayLike, q: np.ndarray, qsym: np.ndarray,
+                    centrosymmetry: bool = False, bmatrix: np.ndarray = I3) -> np.ndarray:
+    """Smallest angle (radians) from each orientation to the fiber taking c to s.
+
+    c is a reciprocal-lattice direction and s a sample direction, each a
+    3-vector. q and qsym contain quaternion columns. With centrosymmetry,
+    both senses of the plane normal contribute to the minimum.
     """
-    Calculate symmetrically reduced distance to orientation fiber.
-
-    Parameters
-    ----------
-    c : TYPE
-        DESCRIPTION.
-    s : TYPE
-        DESCRIPTION.
-    q : TYPE
-        DESCRIPTION.
-    qsym : TYPE
-        DESCRIPTION.
-    centrosymmetry : bool, optional
-        If True, apply centrosymmetry to c. The default is False.
-    bmatrix : NDArray[np.float64], optional
-        (3,3) b matrix. Default is the identity
-
-    Raises
-    ------
-    RuntimeError
-        DESCRIPTION.
-
-    Returns
-    -------
-    d : TYPE
-        DESCRIPTION.
-
-    """
-    if len(c) != 3 or len(s) != 3:
+    crystal, sample = np.asarray(c), np.asarray(s)
+    if len(crystal) != 3 or len(sample) != 3:
         raise RuntimeError('c and/or s are not 3-vectors')
-
-    c = unitVector(np.dot(bmatrix, np.asarray(c)))
-    s = unitVector(np.asarray(s).reshape(3, 1))
-
-    nq = q.shape[1]  # number of quaternions
-    rmats = rotMatOfQuat(q)  # (nq, 3, 3)
-
-    csym = applySym(c, qsym, centrosymmetry)  # (3, m)
-    m = csym.shape[1]  # multiplicity
-
-    if nq == 1:
-        rc = np.dot(rmats, csym)  # apply q's to c's
-
-        sdotrc = np.dot(s.T, rc).max()
+    normals = applySym(unitVector(np.dot(bmatrix, crystal)), qsym, centrosymmetry)
+    direction = unitVector(sample.reshape(3, 1))
+    count, multiplicity = q.shape[1], normals.shape[1]
+    rotations = rotMatOfQuat(q)
+    if count == 1:
+        cosine = np.dot(direction.T, np.dot(rotations, normals)).max()
     else:
-        rc = multMatArray(rmats, np.tile(csym, (nq, 1, 1)))  # apply q's to c's
-
-        sdotrc = (
-            np.dot(s.T, rc.swapaxes(1, 2).reshape(nq * m, 3).T).reshape(nq, m).max(1)
-        )
-
-    d = arccosSafe(np.array(sdotrc))
-
-    return d
+        rotated = multMatArray(rotations, np.tile(normals, (count, 1, 1)))
+        rows = rotated.swapaxes(1, 2).reshape(count * multiplicity, 3)
+        cosine = np.dot(direction.T, rows.T).reshape(count, multiplicity).max(1)
+    return arccosSafe(np.array(cosine))
 
 
-def discreteFiber(c, s, B=I3, ndiv=120, invert=False, csym=None, ssym=None):
+def _prepare_fiber(hkl: ArrayLike, b_matrix: np.ndarray, divisions: int) -> tuple[np.ndarray, np.ndarray]:
+    """Precompute the rotations around a crystal plane normal for all its measured spots."""
+    crystal = unitVector(np.dot(b_matrix, np.asarray(hkl).reshape(3, 1)))
+    phi = np.arange(divisions) * (2 * np.pi / float(divisions))
+    quats = quatOfAngleAxis(phi, np.tile(crystal[:, 0], (divisions, 1)).T)
+    return crystal, quatProductMatrix(quats, 'right')
+
+
+def _sample_fiber(crystal: np.ndarray, rotations: np.ndarray, sample: ArrayLike) -> np.ndarray:
+    axis = unitVector(np.asarray(sample).reshape(3, 1)) + crystal
+    norm = columnNorm(axis).squeeze()
+    axis = axis / norm if norm > cnst.sqrt_epsf else nullSpace(crystal)[:, :1]
+    return np.dot(rotations, np.vstack((np.zeros(1), axis))).transpose(2, 1, 0)
+
+
+def discreteFiber(c: ArrayLike, s: ArrayLike, B: np.ndarray = I3, ndiv: int = 120,
+                  invert: bool = False, csym: str | np.ndarray | None = None,
+                  ssym: str | np.ndarray | None = None) -> list[np.ndarray]:
+    """Sample ndiv orientations mapping reciprocal-lattice direction c to sample direction s.
+
+    Return a one-element list of scalar-first quaternion columns. B maps the
+    HKL to crystal coordinates. csym selects the crystal fundamental region.
+    The historical invert argument is accepted for compatibility.
     """
-    Generate symmetrically reduced discrete orientation fiber.
-
-    Parameters
-    ----------
-    c : TYPE
-        DESCRIPTION.
-    s : TYPE
-        DESCRIPTION.
-    B : TYPE, optional
-        DESCRIPTION. The default is I3.
-    ndiv : TYPE, optional
-        DESCRIPTION. The default is 120.
-    invert : TYPE, optional
-        DESCRIPTION. The default is False.
-    csym : TYPE, optional
-        DESCRIPTION. The default is None.
-    ssym : TYPE, optional
-        DESCRIPTION. The default is None.
-
-    Raises
-    ------
-    RuntimeError
-        DESCRIPTION.
-
-    Returns
-    -------
-    retval : TYPE
-        DESCRIPTION.
-
-    """
-
-    ztol = cnst.sqrt_epsf
-
-    c = np.asarray(c).reshape((3, 1))
-    s = np.asarray(s).reshape((3, 1))
-
-    nptc = c.shape[1]
-    npts = s.shape[1]
-
-    c = unitVector(np.dot(B, c))  # turn c hkls into unit vector in crys frame
-    s = unitVector(s)  # convert s to unit vector in samp frame
-
-    retval = []
-    for i_c in range(nptc):
-        dupl_c = np.tile(c[:, i_c], (npts, 1)).T
-
-        ax = s + dupl_c
-        anrm = columnNorm(ax).squeeze()  # should be 1-d
-
-        okay = anrm > ztol
-        nokay = okay.sum()
-        if nokay == npts:
-            ax = ax / np.tile(anrm, (3, 1))
-        else:
-            nspace = nullSpace(c[:, i_c].reshape(3, 1))
-            hperp = nspace[:, 0].reshape(3, 1)
-            if nokay == 0:
-                ax = np.tile(hperp, (1, npts))
-            else:
-                ax[:, okay] = ax[:, okay] / np.tile(anrm[okay], (3, 1))
-                ax[:, not okay] = np.tile(hperp, (1, npts - nokay))
-
-        q0 = np.vstack([np.zeros(npts), ax])
-
-        # find rotations
-        # note: the following line fixes bug with use of arange
-        # with float increments
-        phi = np.arange(0, ndiv) * (2 * np.pi / float(ndiv))
-        qh = quatOfAngleAxis(phi, np.tile(c[:, i_c], (ndiv, 1)).T)
-
-        # the fibers, arraged as (npts, 4, ndiv)
-        qfib = np.dot(quatProductMatrix(qh, mult='right'), q0).transpose(2, 1, 0)
-        if csym is not None:
-            retval.append(
-                toFundamentalRegion(qfib.squeeze(), crysSym=csym, sampSym=ssym)
-            )
-        else:
-            retval.append(fixQuat(qfib).squeeze())
-    return retval
-
-
-#
-#  ==================== Utility Functions
-#
+    fiber = _sample_fiber(*_prepare_fiber(c, B, ndiv), s)
+    if csym is None:
+        return [fixQuat(fiber).squeeze()]
+    return [toFundamentalRegion(fiber.squeeze(), crysSym=csym, sampSym=ssym)]
 
 
 def mapAngle(
@@ -1224,88 +938,26 @@ def applySym(vec, qsym, csFlag=False, cullPM=False, tol=cnst.sqrt_epsf):
 # =============================================================================
 
 
-def toFundamentalRegion(q, crysSym='Oh', sampSym=None):
+def toFundamentalRegion(q: np.ndarray, crysSym: str | np.ndarray = 'Oh',
+                        sampSym: str | np.ndarray | None = None) -> np.ndarray:
+    """Choose the crystal-symmetry equivalent quaternion closest to the identity.
+
+    Inputs have shape (4, n) or (batch, 4, n). Supply a Laue group name or
+    quaternion columns for crystal symmetry. Sample-symmetry reduction raises
+    NotImplementedError.
     """
-    Map quaternions to fundamental region.
-
-    Parameters
-    ----------
-    q : TYPE
-        DESCRIPTION.
-    crysSym : TYPE, optional
-        DESCRIPTION. The default is 'Oh'.
-    sampSym : TYPE, optional
-        DESCRIPTION. The default is None.
-
-    Raises
-    ------
-    NotImplementedError
-        DESCRIPTION.
-
-    Returns
-    -------
-    qr : TYPE
-        DESCRIPTION.
-    """
-    qdims = q.ndim
-    if qdims == 3:
-        l3, m3, n3 = q.shape
-        assert m3 == 4, 'your 3-d quaternion array isn\'t the right shape'
-        q = q.transpose(0, 2, 1).reshape(l3 * n3, 4).T
-    if isinstance(crysSym, str):
-        qsym_c = quatProductMatrix(
-            quatOfLaueGroup(crysSym), 'right'
-        )  # crystal symmetry operator
-    else:
-        qsym_c = quatProductMatrix(crysSym, 'right')
-
-    n = q.shape[1]  # total number of quats
-    m = qsym_c.shape[0]  # number of symmetry operations
-
-    #
-    # MAKE EQUIVALENCE CLASS
-    #
-    # Do R * Gc, store as
-    # [q[:, 0] * Gc[:, 0:m], ..., 2[:, n-1] * Gc[:, 0:m]]
-    qeqv = np.dot(qsym_c, q).transpose(2, 0, 1).reshape(m * n, 4).T
-
-    if sampSym is None:
-        # need to fix quats to sort
-        qeqv = fixQuat(qeqv)
-
-        # Reshape scalar comp columnwise by point in qeqv
-        q0 = qeqv[0, :].reshape(n, m).T
-
-        # Find q0 closest to origin for each n equivalence classes
-        q0maxColInd = np.argmax(q0, 0) + [x * m for x in range(n)]
-
-        # store representatives in qr
-        qr = qeqv[:, q0maxColInd]
-    else:
-        if isinstance(sampSym, str):
-            qsym_s = quatProductMatrix(
-                quatOfLaueGroup(sampSym), 'left'
-            )  # sample symmetry operator
-        else:
-            qsym_s = quatProductMatrix(sampSym, 'left')
-
-        p = qsym_s.shape[0]  # number of sample symmetry operations
-
-        # Do Gs * (R * Gc), store as
-        # [Gs[:, 0:p]*q[:,   0]*Gc[:, 0], ..., Gs[:, 0:p]*q[:,   0]*Gc[:, m-1],
-        #  ...,
-        #  Gs[:, 0:p]*q[:, n-1]*Gc[:, 0], ..., Gs[:, 0:p]*q[:, n-1]*Gc[:, m-1]]
-        qeqv = fixQuat(np.dot(qsym_s, qeqv).transpose(2, 0, 1).reshape(p * m * n, 4).T)
-
+    columns = _quat_columns(q)
+    symmetry = quatOfLaueGroup(crysSym) if isinstance(crysSym, str) else crysSym
+    equivalent = _symmetry_orbit(columns, symmetry, 'right')
+    if sampSym is not None:
+        # Validate the sample operators before reporting the unsupported reduction.
+        _symmetry_orbit(equivalent, sampSym, 'left')
         raise NotImplementedError
-
-    # debug
-    assert qr.shape[1] == n, 'oops, something wrong here with your reshaping'
-
-    if qdims == 3:
-        qr = qr.T.reshape(l3, n3, 4).transpose(0, 2, 1)
-
-    return qr
+    equivalent = fixQuat(equivalent)
+    count, multiplicity = columns.shape[1], symmetry.shape[1]
+    scalars = equivalent[0].reshape(count, multiplicity)
+    indices = np.argmax(scalars, axis=1) + [i * multiplicity for i in range(count)]
+    return _restore_quats(equivalent[:, indices], q.shape)
 
 
 def _laue_groups() -> dict[str, tuple[str, np.ndarray]]:

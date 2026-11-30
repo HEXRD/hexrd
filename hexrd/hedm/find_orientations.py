@@ -308,24 +308,14 @@ def _clean_map(ring_map: np.ndarray) -> None:
     ring_map -= median
 
 
-def _prepare_fiber(hkl: np.ndarray, b_matrix: np.ndarray, divisions: int) -> tuple[np.ndarray, np.ndarray]:
-    crystal = mutil.unitVector(np.dot(b_matrix, hkl.reshape(3, 1)))
-    phi = np.arange(divisions) * (2*np.pi/float(divisions))
-    quats = rotations.quatOfAngleAxis(phi, np.tile(crystal[:, 0], (divisions, 1)).T)
-    return crystal, rotations.quatProductMatrix(quats, 'right')
+_prepare_fiber = rotations._prepare_fiber
 
 
 def _fiber(crystal: np.ndarray, fiber_rotations: np.ndarray, tth: float, eta_c: float,
            ome_c: float, chi: float, csym: np.ndarray) -> np.ndarray:
     """Build one fiber using discreteFiber's arithmetic and uniqueVectors' groups."""
-    sample = mutil.unitVector(xfcapi.angles_to_gvec(
-        np.atleast_2d([tth, eta_c, ome_c]), chi=chi).T)
-    axis = sample + crystal
-    norm = mutil.columnNorm(axis).squeeze()
-    axis = (axis / np.tile(norm, (3, 1)) if norm > const.sqrt_epsf
-            else mutil.nullSpace(crystal)[:, :1])
-    initial = np.vstack([np.zeros(1), axis])
-    fiber = np.dot(fiber_rotations, initial).transpose(2, 1, 0).squeeze()
+    sample = xfcapi.angles_to_gvec(np.atleast_2d([tth, eta_c, ome_c]), chi=chi)
+    fiber = rotations._sample_fiber(crystal, fiber_rotations, sample).squeeze()
     reduced = native._reduceFiber(fiber, csym)
     return (reduced if reduced is not None else mutil.uniqueVectors(
         rotations.toFundamentalRegion(fiber, csym[:, :, 0].T)))
