@@ -10,7 +10,7 @@ import timeit
 import contextlib
 import multiprocessing
 import tempfile
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from multiprocessing.pool import Pool
 from typing import Any, Protocol, TypedDict, TypeVar
 import socket
@@ -72,6 +72,7 @@ class _DilationParameters(Protocol):
 
 
 _Limit = TypeVar('_Limit')
+_Item = TypeVar('_Item')
 
 
 class ProcessController:
@@ -131,12 +132,12 @@ class ProcessController:
         return self.chunk_size
 
 
-def _steps(controller: ProcessController, stage: str, count: int) -> Iterator[int]:
+def _steps(controller: ProcessController, stage: str, items: Collection[_Item]) -> Iterator[_Item]:
     """Report each completed grain or detector frame to the reconstruction controller."""
-    controller.start(stage, count)
-    for i in range(count):
-        yield i
-        controller.update(i + 1)
+    controller.start(stage, len(items))
+    for completed, item in enumerate(items, start=1):
+        yield item
+        controller.update(completed)
     controller.finish(stage)
 
 
@@ -288,8 +289,8 @@ def _cached_stack(path: str | os.PathLike[str], build: Callable[[], np.ndarray])
 
 
 def get_simulate_diffractions(
-    grain_params: np.ndarray, experiment: NearFieldExperiment, cache_file: str | os.PathLike[str] = 'gold_cubes.npy',
-    controller: ProcessController | None = None,
+    grain_params: Collection[np.ndarray], experiment: NearFieldExperiment,
+    cache_file: str | os.PathLike[str] = 'gold_cubes.npy', controller: ProcessController | None = None,
 ) -> np.ndarray:
     """Load a cached bit-packed image stack or simulate it from the grain parameters."""
     if controller is None:
@@ -300,7 +301,7 @@ def get_simulate_diffractions(
 
 
 def simulate_diffractions(
-    grain_params: np.ndarray, experiment: NearFieldExperiment, controller: ProcessController,
+    grain_params: Collection[np.ndarray], experiment: NearFieldExperiment, controller: ProcessController,
 ) -> np.ndarray:
     """Forward simulate a bit-packed stack of detector frames for the supplied grains."""
     image_stack = np.zeros(
@@ -310,8 +311,7 @@ def simulate_diffractions(
     hkls = xrdutil._fetch_hkls_from_planedata(plane_data)
     bmat, wavelength = plane_data.latVecOps['B'], plane_data.wavelength
     distort = _inverse_distortion(experiment)
-    for i in _steps(controller, 'simulate diffractions', len(grain_params)):
-        grain = grain_params[i]
+    for grain in _steps(controller, 'simulate diffractions', grain_params):
         rotation = xfcapi.make_rmat_of_expmap(grain[:3])
         translation = np.ascontiguousarray(grain[3:6])
         angles, _ = xrdutil.rotation_series_angles(
@@ -348,7 +348,7 @@ def dilate_image_stack(
     )
     image_stack_dilated = np.empty_like(image_stack)
     dilated = np.empty((image_stack.shape[-2], image_stack.shape[-1] << 3), dtype=bool)
-    for i_image in _steps(controller, 'dilate image_stack', len(image_stack)):
+    for i_image in _steps(controller, 'dilate image_stack', range(len(image_stack))):
         to_dilate = np.unpackbits(image_stack[i_image], axis=-1)
         ski_dilation(to_dilate, dilation_shape, out=dilated)
         image_stack_dilated[i_image] = np.packbits(dilated, axis=-1)
@@ -469,13 +469,12 @@ def evaluate_diffraction_angles(
     experiment: NearFieldExperiment, controller: ProcessController | None = None,
 ) -> list[np.ndarray]:
     """Predict the angles on an expanded panel for each trial orientation."""
-    exp_maps = experiment.exp_maps
     if controller is None:
         controller = ProcessController()
     all_angles = []
     ref_gparams = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
-    for i in _steps(controller, 'evaluate diffraction angles', len(exp_maps)):
-        gparams = np.hstack([exp_maps[i], ref_gparams])
+    for exp_map in _steps(controller, 'evaluate diffraction angles', experiment.exp_maps):
+        gparams = np.hstack([exp_map, ref_gparams])
         sim_results = xrdutil.simulateGVecs(
             experiment.plane_data, experiment.detector_params, gparams,
             panel_dims=[(-10, -10), (10, 10)], pixel_pitch=experiment.pixel_size,

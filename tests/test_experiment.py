@@ -552,7 +552,8 @@ def test_near_field_experiment(synthetic_config, ruby_materials_file, monkeypatc
     assert pickle.loads(pickle.dumps(experiment)).row_dilation == 1
 
 
-def test_near_field_packed_simulation(synthetic_config, ruby_materials_file):
+def test_near_field_packed_simulation(synthetic_config: Path, ruby_materials_file: str) -> None:
+    from unittest.mock import Mock, call
     from hexrd.hedm.grainmap import nfutil
 
     directory = synthetic_config.parent
@@ -579,6 +580,14 @@ def test_near_field_packed_simulation(synthetic_config, ruby_materials_file):
     assert expected.any()
     np.testing.assert_array_equal(packed, np.packbits(expected, axis=-1))
     np.testing.assert_array_equal(nfutil.get_simulate_diffractions(grains, exp, path), packed)
+    by_id = {4: grains[0], 9: grains[0]}
+    progress = Mock(spec=nfutil.ProgressObserver)
+    controller = nfutil.ProcessController(progress_observer=progress)
+    from_values = nfutil.simulate_diffractions(by_id.values(), exp, controller)
+    np.testing.assert_array_equal(from_values, packed)
+    assert progress.method_calls == [
+        call.start('simulate diffractions', 2), call.update(1), call.update(2), call.finish()
+    ]
 
 
 @pytest.mark.parametrize('start_method', ['fork', 'spawn'])
