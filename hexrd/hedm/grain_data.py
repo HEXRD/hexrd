@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import fields
 from functools import cached_property
@@ -14,9 +15,11 @@ from pydantic.dataclasses import dataclass
 from hexrd.core import rotations
 from hexrd.core.instrument import GrainDataWriter
 from hexrd.core.transforms import xfcapi
+from hexrd.hedm._results import staged_results
 from hexrd.hedm.experiment import HedmExperiment
 
 GrainFit = tuple[int, float, float, np.ndarray]
+GrainRow = list[int | float]
 _COLUMN_WIDTHS = (1, 1, 1, 3, 3, 6, 6)
 
 
@@ -110,18 +113,32 @@ def write_results(
     grains_npz: str = 'grains.npz',
 ) -> GrainData:
     """Write the standard grain files and return the same ordered data."""
+    return _write_grain_rows([GrainDataWriter.grain_row(*fit) for fit in fit_results],
+                             experiment, grains_filename, grains_npz)
+
+
+def _write_grain_rows(
+    rows: Sequence[GrainRow], experiment: HedmExperiment,
+    grains_filename: str = 'grains.out', grains_npz: str = 'grains.npz',
+) -> GrainData:
     directory = Path(experiment.analysis_dir)
     directory.mkdir(parents=True, exist_ok=True)
     for name in experiment.instrument.detectors:
         (directory / name).mkdir(exist_ok=True)
-    table = np.empty((len(fit_results), 21))
-    with closing(GrainDataWriter(directory / grains_filename)) as writer:
-        for target, fit in zip(table, fit_results, strict=True):
-            row = writer.grain_row(*fit)
-            writer.dump_row(row)
-            target[:] = row
-    data = GrainData.from_array(table)
-    data.save(directory / grains_npz)
+    data = GrainData.from_array(np.asarray(rows, dtype=float).reshape(len(rows), 21))
+    archive = directory / grains_npz
+    if not str(archive).endswith('.npz'):
+        archive = Path(str(archive) + '.npz')
+    with staged_results(directory / grains_filename, archive) as (text, binary), ThreadPoolExecutor(1) as pool:
+        parallel = len(rows) > 1 and getattr(experiment, 'max_workers', 1) > 1
+        writing = pool.submit(data.save, binary) if parallel else None
+        with closing(GrainDataWriter(text)) as writer:
+            for row in rows:
+                writer.dump_row(row)
+        if writing is None:
+            data.save(binary)
+        else:
+            writing.result()
     return data
 
 

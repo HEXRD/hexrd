@@ -78,8 +78,9 @@ def run_cli(
         return run()
     from hexrd.hedm._dashboard import WorkflowDashboard
 
-    app = WorkflowDashboard(dashboard, run, args.yml)
-    app.run()
+    with dashboard.terminal():
+        app = WorkflowDashboard(dashboard, run, args.yml)
+        app.run()
     if dashboard.message:
         print(dashboard.message, file=sys.stderr)
     if app.failure is not None:

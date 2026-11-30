@@ -10,7 +10,8 @@ from pathlib import Path
 import pickle
 import sys
 import tempfile
-from threading import Lock
+from threading import Event, Lock
+from time import monotonic, sleep
 from types import SimpleNamespace
 from typing import Any, Callable
 from unittest.mock import Mock
@@ -34,6 +35,12 @@ def _fit_with_lock(rows: np.ndarray) -> list[fg.GrainFitResult]:
     assert _parent_lock.acquire(timeout=2), 'fit worker inherited a locked parent mutex'
     _parent_lock.release()
     return [fg.GrainFitResult(int(row[0]), 1.0, 0.0, row[3:15]) for row in rows]
+
+
+def _observe_predictions(rows: np.ndarray, first: int, *, marker: Path) -> tuple[int, int]:
+    counts = fg._predict_batch(rows, first)
+    marker.touch()
+    return counts
 
 
 def _stall_native_read(filename: str, shape: tuple[int, ...], cache_mb: float, threshold: float,
@@ -96,19 +103,38 @@ def test_lazy_cache_budget_is_shared_by_panels_and_workers(cache_file) -> None:
         fit_grains=SimpleNamespace(image_cache=backend.ImageCache(max_size_mb=8192)),
     )
     views = backend.fit_image_series(experiment, workers=16)
-    assert backend.lazy_file_images(views)
+    assert backend.file_backed_images(views, lazy_only=True)
     assert [v._adapter._budget for v in views.values()] == [256 * 1024**2] * 2
 
 
+def test_shared_seed_cache_falls_back_without_overwriting_neighbors() -> None:
+    from hexrd.hedm.spots import PanelPredictions
+
+    cache = fg._SeedCache(mp.get_context('spawn'), 2, 64)
+    assert cache.store(1, {})
+    arrays = [np.arange(20.) for _ in range(5)]
+    assert not cache.store(0, {'panel': PanelPredictions(*arrays)})
+    assert cache.get(0) is None and cache.get(2) is None
+    assert cache.get(1) == {}
+
+
 @pytest.mark.skipif(os.name != 'posix', reason='Uses POSIX sleep with the GIL held')
-def test_dashboard_can_cancel_a_stalled_detector_read(cache_file, tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize('through_fit', [False, True])
+def test_dashboard_can_cancel_a_stalled_detector_read(cache_file, tmp_path, monkeypatch, request, through_fit) -> None:
     import asyncio
     from textual.widgets import RichLog
     from hexrd.hedm._dashboard import WorkflowDashboard
     from hexrd.hedm._progress import Dashboard, stage
+    from hexrd.hedm.experiment import HedmExperiment
 
     path = cache_file(np.ones((2, 4, 4)))
-    series = {'eiger': backend.OmegaImageSeries(reader(str(path), cache_size_mb=1))}
+    if through_fit:
+        ruby = request.getfixturevalue('example_repo_path') / 'NIST_ruby/single_GE'
+        source = imageseries.open(str(path), 'frame-cache', style='fch5')
+        experiment = HedmExperiment(str(ruby / 'include/ruby_config.yml')).with_images({'GE': source}, analysis_dir=tmp_path)
+        experiment.max_workers = 2
+        seeds = np.repeat(np.loadtxt(ruby / 'results/ruby-b035e/scan-0/grains.out', ndmin=2)[:1], 16, axis=0)
+        seeds[:, 0] = np.arange(len(seeds))
     marker = path.with_suffix('.reading')
     monkeypatch.setattr(backend, '_read_detector', _stall_native_read)
     monkeypatch.setattr(tempfile, 'tempdir', str(tmp_path))
@@ -117,10 +143,12 @@ def test_dashboard_can_cancel_a_stalled_detector_read(cache_file, tmp_path, monk
     def workflow() -> None:
         dashboard.start()
         try:
-            with stage('Detector images'), backend.foreground_cache(
-                series, 1., True, dashboard.cancelled.is_set,
-            ) as prepared:
-                assert prepared is None
+            if through_fit:
+                fg.fit_grains(experiment, seeds, check_if_canceled_func=dashboard.cancelled.is_set)
+            else:
+                series = {'eiger': backend.OmegaImageSeries(reader(str(path), cache_size_mb=1))}
+                with stage('Detector images'), backend.foreground_cache(series, 1., True, dashboard.cancelled.is_set) as views:
+                    assert views is None
         finally:
             dashboard.close()
 
@@ -142,6 +170,8 @@ def test_dashboard_can_cancel_a_stalled_detector_read(cache_file, tmp_path, monk
 
     children = {p.pid for p in mp.active_children()}
     asyncio.run(interact())
+    if through_fit:
+        assert dashboard.stages['Fit grains'].started == 0
     assert not marker.with_suffix('.returned').exists()
     assert {p.pid for p in mp.active_children()} == children
     assert not list(tmp_path.glob('hexrd-fit-*'))
@@ -171,14 +201,21 @@ def test_detector_reader_rejects_replaced_geometry(cache_file) -> None:
         pytest.fail('Accepted an index with different detector geometry')
 
 
-@pytest.mark.parametrize('with_shared_handle', [False, True])
-def test_lazy_file_fit_from_dashboard_thread_starts_fresh_workers(
-    cache_file, example_repo_path: Path, tmp_path: Path, monkeypatch, with_shared_handle: bool,
+@pytest.mark.parametrize('style,with_shared_handle', [('fch5', False), ('fch5', True), ('npz', False)])
+def test_file_fit_from_dashboard_thread_starts_fresh_workers(
+    cache_file, example_repo_path: Path, tmp_path: Path, monkeypatch, style: str, with_shared_handle: bool,
 ) -> None:
     from hexrd.hedm.experiment import HedmExperiment
 
     config = example_repo_path / 'NIST_ruby/single_GE/include/ruby_config.yml'
-    source = imageseries.open(str(cache_file(np.ones((2, 4, 4)))), 'frame-cache', style='fch5')
+    if style == 'npz':
+        path = tmp_path / 'frames.npz'
+        frames = imageseries.open(None, 'array', data=np.ones((2, 4, 4), dtype=np.uint16))
+        frames.metadata['omega'] = np.array([[0., 1.], [1., 2.]])
+        imageseries.write(frames, str(path), 'frame-cache', style=style, threshold=0.)
+    else:
+        path = cache_file(np.ones((2, 4, 4)))
+    source = imageseries.open(str(path), 'frame-cache', style=style)
     experiment = HedmExperiment(str(config)).with_images({'GE': source}, analysis_dir=tmp_path)
     experiment.max_workers = 2
     if with_shared_handle:
@@ -191,6 +228,97 @@ def test_lazy_file_fit_from_dashboard_thread_starts_fresh_workers(
     assert [row[0] for row in fits] == [7, 3]
 
 
+def test_seed_predictions_overlap_detector_read(
+    cache_file: Callable[..., Path], example_repo_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from hexrd.hedm._progress import Dashboard, activity
+    from hexrd.hedm.experiment import HedmExperiment
+
+    ruby = example_repo_path / 'NIST_ruby/single_GE'
+    frames = np.zeros((8, 64, 64))
+    frames[:, 2::8] = 1.
+    frames[:, 2::16, ::8] = 80.
+    path = cache_file(frames)
+    with h5py.File(path, 'r+') as f:
+        edges = np.arange(9) * 45.
+        f['metadata/omega'][...] = np.column_stack((edges[:-1], edges[1:]))
+    source = imageseries.open(str(path), 'frame-cache', style='fch5')
+    exp = HedmExperiment(str(ruby / 'include/ruby_config.yml')).with_images({'GE': source}, analysis_dir=tmp_path)
+    panel = exp.instrument.detectors['GE']
+    panel.rows = panel.cols = 64
+    panel.pixel_size_row = panel.pixel_size_col = 6.4
+    seeds = np.repeat(np.loadtxt(ruby / 'results/ruby-b035e/scan-0/grains.out', ndmin=2)[:1], 17, axis=0)
+    seeds[:, 0] = np.arange(len(seeds))[::-1]
+    seeds[::2, 3:6] = 0.
+    exp.max_workers = 1
+    with contextlib.closing(Dashboard(fitting=True)) as dashboard:
+        dashboard.start()
+        expected = fg.fit_grains(exp, seeds[:2])
+        skipped = dashboard.stages['Predict reflections']
+        assert skipped.status == 'skipped' and skipped.started == skipped.elapsed == 0
+
+    def spot_file(grain_id: int) -> bytes:
+        return (tmp_path / 'GE' / (fg.SPOTS_OUT_FILE % grain_id)).read_bytes()
+
+    spot_files = [spot_file(row[0]) for row in expected]
+    assert spot_files[0] != spot_files[1]
+
+    marker = tmp_path / 'predicted'
+    reading = Event()
+    counts: list[int] = []
+
+    def observe(message: str, *, progress: tuple[int, int, str] | None = None) -> None:
+        activity(message, progress=progress)
+        if progress and progress[2] == 'seeds':
+            counts.append(progress[0])
+
+    monkeypatch.setattr(fg, 'activity', observe)
+    monkeypatch.setattr(fg, '_predict_batch', partial(_observe_predictions, marker=marker))
+
+    def hold_index(*args: Any, on_build: Callable[[], None], **kwargs: Any) -> Any:
+        def start() -> None:
+            on_build()
+            reading.set()
+            deadline = monotonic() + 30.
+            while monotonic() < deadline:
+                with dashboard.lock:
+                    prediction = dashboard.stages['Predict reflections']
+                    if prediction.status == 'done':
+                        break
+                sleep(.02)
+            assert marker.exists() and prediction.status == 'done'
+            assert prediction.count == prediction.total == len(seeds)
+            assert dashboard.stages['Detector images'].status == 'running'
+            fit = dashboard.stages['Fit grains']
+            assert fit.status == 'pending' and fit.started == fit.elapsed == 0
+        return backend.foreground_cache(*args, on_build=start, **kwargs)
+
+    monkeypatch.setattr(fg, 'foreground_cache', hold_index)
+    exp.max_workers = 2
+    children = {p.pid for p in mp.active_children()}
+    def material() -> Any:
+        assert reading.wait(30), 'Detector preparation waited for fit material'
+        return exp.get_active_material()
+
+    with contextlib.closing(Dashboard(fitting=True)) as dashboard:
+        dashboard.start()
+        fits = fg.fit_grains(exp, seeds, material)
+        detector, prediction, fit = (dashboard.stages[s] for s in
+                                     ('Detector images', 'Predict reflections', 'Fit grains'))
+        detector_ready = detector.started + detector.elapsed
+        assert prediction.elapsed > 0 and prediction.started >= detector.started
+        assert prediction.started + prediction.elapsed <= detector_ready <= fit.started
+        assert fit.count == fit.total == len(seeds)
+    assert counts[0] == 0 and counts[-1] == len(seeds) and len(counts) > 2
+    assert all(a < b for a, b in zip(counts, counts[1:]))
+    assert [row[0] for row in fits] == seeds[:, 0].tolist()
+    for i, result in enumerate(fits):
+        assert spot_file(result[0]) == spot_files[i % 2]
+        np.testing.assert_array_equal(np.r_[result[1:3], result[3]],
+                                      np.r_[expected[i % 2][1:3], expected[i % 2][3]])
+    assert {p.pid for p in mp.active_children()} == children
+
+
 @pytest.mark.parametrize('borrowed', [False, True])
 @pytest.mark.parametrize('budget', [0.0, 95000 / 1024**2, 1.0])
 def test_cache_access_lifecycle(
@@ -201,7 +329,7 @@ def test_cache_access_lifecycle(
     path = cache_file(frames, borrowed)
     with h5py.File(path) if borrowed else contextlib.nullcontext(str(path)) as source:
         view = reader(source, path='det' if borrowed else None, cache_size_mb=budget)
-        assert backend.lazy_file_images({'det': backend.OmegaImageSeries(view)}) is (not borrowed)
+        assert backend.file_backed_images({'det': backend.OmegaImageSeries(view)}, lazy_only=True) is (not borrowed)
         rows = cols = np.array([[0, -1]], dtype=np.int8)
         np.testing.assert_array_equal(view[0, rows, cols], frames[0, rows, cols])
         for i in (0, 1, 0, 2, 3, -1):
@@ -459,9 +587,52 @@ def test_empty_foreground_stays_sparse(cache_file) -> None:
         np.testing.assert_array_equal(result, np.zeros((1, 6)))
 
 
+def test_consecutive_studies_share_only_matching_file_pixels(tmp_path: Path) -> None:
+    from hexrd.core.experiment import ImageSeries, RoiImageSeries
+
+    path = tmp_path / 'scan.npz'
+
+    def write(file: Path, value: int) -> None:
+        np.savez(file, nframes=1, shape=[24, 24], dtype=b'uint16', omega=[[3., 4.]],
+                 **{'0_row': [1, 5], '0_col': [1, 5], '0_data': np.array([value, 3], np.uint16)})
+
+    def scan(corner: int) -> backend.OmegaImageSeries:
+        source = RoiImageSeries('det', ImageSeries('det', str(path)), [corner, corner], (20, 20))
+        return backend.OmegaImageSeries(backend._FitImageSeries(source))
+
+    def read(studies: backend.StudyFrames, raw: backend.OmegaImageSeries, threshold: float = 5) -> tuple[Path, list[int]]:
+        with backend.foreground_cache({'det': raw}, threshold, False, studies=studies) as images:
+            assert images is not None
+            index = images['det']._adapter
+            np.testing.assert_array_equal(images['det'].omega, raw.omega)
+            assert isinstance(index, backend.SpotImageSeries) and index.integer_dtype == raw.dtype
+            return Path(index.path), index.arrays[0].tolist()
+
+    write(path, 7)
+    with backend.StudyFrames() as studies:
+        original, counts = read(studies, scan(0))
+        assert counts == [7, 3] and read(studies, scan(0), 10) == (original, counts)
+        cropped, counts = read(studies, scan(2))
+        assert counts == [3] and not original.exists()
+        # POSIX allows replacing a file after study validation has mapped the original.
+        preopened = scan(0) if os.name == 'posix' else None
+        write(tmp_path / 'next.npz', 12)
+        (tmp_path / 'next.npz').replace(path)
+        replaced, counts = read(studies, scan(2))
+        assert replaced != cropped and not cropped.exists()
+        final, counts = read(studies, scan(0))
+        assert counts == [12, 3] and not replaced.exists()
+        if preopened is not None:
+            expired, counts = read(studies, preopened)
+            assert counts == [7, 3] and not expired.exists()
+    assert not final.exists()
+
+
 @pytest.mark.parametrize('source_kind', ['adapter', 'roi'])
 @pytest.mark.parametrize('dtype', [np.uint16, np.int32])
-def test_eager_integer_foreground(tmp_path: Path, source_kind: str, dtype: type) -> None:
+@pytest.mark.parametrize('many_grains', [False, True])
+def test_eager_integer_foreground(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                  source_kind: str, dtype: type, many_grains: bool) -> None:
     from hexrd.core.experiment import ImageSeries, RoiImageSeries
     from hexrd.hedm._fit_kernels import sample_patch
 
@@ -482,7 +653,12 @@ def test_eager_integer_foreground(tmp_path: Path, source_kind: str, dtype: type)
     else:
         view = reader(str(path), style='npz')
     raw = backend.OmegaImageSeries(view)
-    with backend.foreground_cache({'panel': raw}, 40., True) as result:
+    if not many_grains:
+        with monkeypatch.context() as patch:
+            patch.setattr(backend, '_SMALL_FIT_INDEX_BYTES', 1)
+            with backend.foreground_cache({'panel': raw}, 40., False) as result:
+                assert result['panel'] is raw
+    with backend.foreground_cache({'panel': raw}, 40., many_grains) as result:
         compact = result['panel']._adapter
         assert isinstance(compact, backend.SpotImageSeries)
         worker = pickle.loads(pickle.dumps(compact))
@@ -498,9 +674,9 @@ def test_eager_integer_foreground(tmp_path: Path, source_kind: str, dtype: type)
         worker.close()
 
 
-@pytest.mark.parametrize('stale', [False, True])
+@pytest.mark.parametrize('stale, enabled', [(False, False), (False, True), (True, False)])
 @pytest.mark.parametrize('interruptible', [False, True])
-def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool, interruptible: bool) -> None:
+def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool, enabled: bool, interruptible: bool) -> None:
     from types import SimpleNamespace
     from hexrd.hedm.experiment import _AdapterImageSeries
     from hexrd.hedm._fit_images import _exchange, indexed_frames
@@ -525,12 +701,14 @@ def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool, interr
         with h5py.File(path, 'r+') as file:
             file.attrs['revision'] = 2
     raw = backend.OmegaImageSeries(view)
-    with backend.foreground_cache({'panel': raw}, 9., enabled=False,
+    on_build = Mock()
+    with backend.foreground_cache({'panel': raw}, 9., enabled=enabled, on_build=on_build,
                                   canceled=(lambda: False) if interruptible else None) as result:
         assert (result['panel'] is raw) == stale
         assert not slot.exists()
         if not stale:
             np.testing.assert_array_equal(result['panel']._adapter.arrays[0], np.tile([10, 11, 12], 3))
+    on_build.assert_not_called()
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Exercises Linux non-block-backed storage')

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 from _thread import LockType
 from collections import deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import ContextVar, Token
 import logging
 import os
 from pathlib import Path
+from shutil import copyfileobj
+import sys
+from tempfile import TemporaryFile
 import threading
 from types import SimpleNamespace
 from time import monotonic
@@ -21,7 +24,10 @@ logger = logging.getLogger('hexrd.hedm')
 _dashboard: ContextVar[Dashboard | Literal[False] | None] = ContextVar('hedm_dashboard', default=None)
 _active: ContextVar[_Stage | None] = ContextVar('hedm_stage', default=None)
 _abort: ContextVar[threading.Event | None] = ContextVar('orientation_abort', default=None)
-FIT_STAGES = ('Configuration', 'Initial grains', 'Fit material', 'Detector images', 'Fit grains', 'Write results')
+StudyLog = tuple[str, tuple[str, ...]]
+study_log: ContextVar[StudyLog | None] = ContextVar('hedm_study_log', default=None)
+FIT_STAGES = ('Configuration', 'Initial grains', 'Fit material', 'Detector images',
+              'Predict reflections', 'Fit grains', 'Write results')
 STAGES = ('Configuration', 'Material', 'Eta/omega maps', 'Fibers',
           'Sampling', 'Scoring', 'Clustering', 'Write results')
 
@@ -51,10 +57,53 @@ def _handler(handler: logging.Handler, level: int, fmt: str, datefmt: str) -> It
 
 
 @contextmanager
+def redirect_console(streams: dict[str, TextIO], destination: TextIO) -> Iterator[None]:
+    """Route Python streams, native writes and inherited worker descriptors together."""
+    with ExitStack() as stack:
+        for name, stream in streams.items():
+            fd = stream.fileno()
+            inherit = os.get_inheritable(fd)
+            saved = os.dup(fd)
+            stack.callback(os.close, saved)
+            os.dup2(destination.fileno(), fd, inheritable=inherit)
+            stack.callback(os.dup2, saved, fd, inheritable=inherit)
+            stack.enter_context((redirect_stdout if name == 'stdout' else redirect_stderr)(destination))
+        yield
+
+
+@contextmanager
+def worker_console(output: StudyLog | None) -> Iterator[None]:
+    """Rebind a persistent worker's diagnostics for the duration of one study."""
+    if output is None:
+        yield
+        return
+    from ctypes import CDLL
+
+    path, names = output
+    with open(path, 'a', buffering=1) as log, redirect_console({n: getattr(sys, n) for n in names}, log):
+        try:
+            yield
+        finally:
+            # C stdio may retain text until process exit when writing to a file.
+            CDLL('ucrtbase' if sys.platform == 'win32' else None).fflush(None)
+
+
+@contextmanager
 def analysis_log(path: str | Path) -> Iterator[logging.FileHandler]:
-    file = logging.FileHandler(path, mode='w')
-    with _handler(file, logging.getLogger('hexrd').level, '%(asctime)s - %(name)s - %(message)s', '%m-%d %H:%M:%S'):
-        yield file
+    # Both the workflow and its reusable worker append to this study's fresh log.
+    file = logging.FileHandler(path, mode='w', delay=True)
+    file.stream = open(file.baseFilename, 'w', opener=lambda name, flags: os.open(name, flags | os.O_APPEND))
+    dashboard = _dashboard.get()
+    with (
+        _handler(file, logging.getLogger('hexrd').level, '%(asctime)s - %(name)s - %(message)s', '%m-%d %H:%M:%S'),
+        redirect_console(dashboard._terminal_streams, file.stream) if dashboard else nullcontext(),
+    ):
+        streams = tuple(dashboard._terminal_streams) if dashboard else ()
+        token = study_log.set((file.baseFilename, streams) if streams else None)
+        try:
+            yield file
+        finally:
+            study_log.reset(token)
 
 
 @contextmanager
@@ -93,6 +142,16 @@ def stage(name: str) -> Iterator[None]:
                     item.status = 'done'
 
 
+def skip_stage(name: str, detail: str) -> None:
+    dashboard = _dashboard.get()
+    if dashboard:
+        dashboard.check_cancelled()
+        with dashboard.lock:
+            if name in dashboard.stages:
+                dashboard.stages[name] = _Stage(status='skipped', detail=detail)
+    logger.info('%s skipped: %s', name, detail)
+
+
 class _ProgressBar(Protocol):
     disable: bool
     def update(self, count: int = 1) -> object: ...
@@ -124,7 +183,7 @@ def progress_bar(**kwargs: Any) -> Iterator[_ProgressBar]:
 
 @contextmanager
 def cancel_sibling_on_error() -> Iterator[None]:
-    """Stop background grid generation when reading maps fails or is interrupted."""
+    """Signal background work when a concurrent stage fails or is interrupted."""
     event = threading.Event()
     token = _abort.set(event)
     try:
@@ -222,6 +281,33 @@ class Dashboard(logging.Handler):
         self.started = monotonic()
         self.cancelled = threading.Event()
         self.token: Token[Dashboard | Literal[False] | None] | None = None
+        self._terminal_streams: dict[str, TextIO] = {}
+
+    @contextmanager
+    def terminal(self) -> Iterator[None]:
+        """Give Textual its own terminal handles before it constructs its driver."""
+        with ExitStack() as stack:
+            stack.callback(self._terminal_streams.clear)
+            for name in ('stdout', 'stderr'):
+                attr = f'__{name}__'
+                stream = getattr(sys, attr)
+                if stream is None or not stream.isatty():
+                    continue
+                stream.flush()
+                screen = stack.enter_context(open(os.dup(stream.fileno()), 'w', buffering=1,
+                                                  encoding=stream.encoding, errors=stream.errors))
+                stack.callback(setattr, sys, attr, stream)
+                setattr(sys, attr, screen)
+                self._terminal_streams[name] = stream
+            # Diagnostics emitted outside a study still have somewhere to go
+            # when startup fails before an analysis log exists.
+            with TemporaryFile(mode='w+', encoding='utf-8', errors='replace') as pending:
+                try:
+                    with redirect_console(self._terminal_streams, pending):
+                        yield
+                finally:
+                    pending.seek(0)
+                    copyfileobj(pending, sys.stderr)
 
     def begin_analysis(self, name: str) -> None:
         with self.lock:

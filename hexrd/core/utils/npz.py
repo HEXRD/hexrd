@@ -66,6 +66,7 @@ class _NpzReader:
         self._filename, self._metadata_only = filename, metadata_only
         self._copy = copy
         with open(filename, 'rb') as stream:
+            self.file_stat: os.stat_result = os.fstat(stream.fileno())
             self._buf = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
         self._index()
 

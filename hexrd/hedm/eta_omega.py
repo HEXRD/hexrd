@@ -18,10 +18,10 @@ from hexrd.core.utils.concurrent import map_buffered
 from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache
 from hexrd.hedm.experiment import HedmExperiment, _AdapterImageSeries
 from hexrd.hedm._progress import activity, check_cancelled, diagnostic, progress_bar, report_hkls, stage
+from hexrd.hedm._results import ResultStream, staged_results
 from hexrd.hedm.settings import MaskedEtaBins
 
 if TYPE_CHECKING:
-    from _typeshed import ReadableBuffer
     from hexrd.core.instrument.detector import Detector as InstrumentPanel
 
 Image = ImageSeries | RoiImageSeries
@@ -92,7 +92,8 @@ def _validate_planar_detectors(experiment: HedmExperiment) -> None:
 
 @stage('Eta/omega maps')
 def load_or_build_eta_omega_maps(experiment: HedmExperiment, plane_data: PlaneData,
-                                 clean: bool = False) -> EtaOmegaMaps:
+                                 clean: bool = False, *,
+                                 _defer_save: Callable[[Callable[[], None]], None] | None = None) -> EtaOmegaMaps:
     """Load or build eta-omega maps, applying configured filters unless clean.
 
     Saved maps retain their crystallography for fiber generation and scoring.
@@ -106,8 +107,15 @@ def load_or_build_eta_omega_maps(experiment: HedmExperiment, plane_data: PlaneDa
         maps = build_eta_omega_maps(experiment, plane_data)
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         activity('Saving eta/omega maps')
-        _save_eta_omega_maps(maps, path, plane_data, np.radians(om.eta_step))
-        save_array_cache(source_cache, fingerprint({}, files=(path,)), content_key=_map_key(maps))
+        def save() -> None:
+            _save_eta_omega_maps(maps, path, plane_data, np.radians(om.eta_step))
+            save_array_cache(source_cache, fingerprint({}, files=(path,)), content_key=_map_key(maps))
+
+        # A clean run consumes these maps read-only. Filtering below can change them in place.
+        if clean and _defer_save is not None:
+            _defer_save(save)
+        else:
+            save()
         if clean:
             return maps
     else:
@@ -444,33 +452,22 @@ def _omega_grid(image_series: Image) -> tuple[np.ndarray, np.ndarray, np.ndarray
 def _save_eta_omega_maps(maps: EtaOmegaMaps, path: str,
                          plane_data: PlaneData, eta_step: float) -> None:
     """Write the legacy eta-omega NPZ schema, including crystallographic metadata."""
-    import io
-    import tempfile
     from hexrd.core.valunits import valWUnit
-
-    class Writer(io.BufferedWriter):
-        def write(self, data: ReadableBuffer) -> int:
-            check_cancelled()
-            return super().write(data)
 
     if plane_data.strain_magnitude is None:
         raise TypeError('strain_magnitude is required to write legacy eta/omega maps')
     args = np.array([list(plane_data.lattice_parameters), plane_data.laue_group,
                      valWUnit('wavelength', 'length', plane_data.wavelength, 'angstrom'),
                      float(plane_data.strain_magnitude)], dtype=np.object_)
-    with tempfile.TemporaryDirectory(dir=os.path.dirname(path) or '.') as directory:
-        temporary = os.path.join(directory, 'maps.npz')
-        with Writer(io.FileIO(temporary, 'w')) as stream:
-            arrays: dict[str, Any] = dict(
-                dataStore=_intensities(maps), etas=maps.eta_edges[:-1] + 0.5 * eta_step,
-                etaEdges=maps.eta_edges, iHKLList=plane_data.master_hkl_ids[maps.ring_ids],
-                omegas=maps.omegas, omeEdges=maps.omega_edges, planeData_args=args,
-                planeData_hkls=plane_data.hkls.T, planeData_excl=plane_data.exclusions)
-            if maps.masked_eta_bins == 'zero':
-                arrays['masked_eta_bins'] = 'zero'
-            np.savez_compressed(stream, **arrays)
-        check_cancelled()
-        os.replace(temporary, path)
+    with staged_results(path) as (temporary,), ResultStream(temporary) as stream:
+        arrays: dict[str, Any] = dict(
+            dataStore=_intensities(maps), etas=maps.eta_edges[:-1] + 0.5 * eta_step,
+            etaEdges=maps.eta_edges, iHKLList=plane_data.master_hkl_ids[maps.ring_ids],
+            omegas=maps.omegas, omeEdges=maps.omega_edges, planeData_args=args,
+            planeData_hkls=plane_data.hkls.T, planeData_excl=plane_data.exclusions)
+        if maps.masked_eta_bins == 'zero':
+            arrays['masked_eta_bins'] = 'zero'
+        np.savez_compressed(stream, **arrays)
 
 
 def _load_eta_omega_maps(path: str, plane_data: PlaneData,

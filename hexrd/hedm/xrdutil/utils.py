@@ -30,7 +30,7 @@
 from concurrent.futures import Executor
 from functools import cached_property, lru_cache, partial
 from itertools import pairwise
-from typing import Callable, Iterator, Literal, Optional, Union, Any, Sequence, overload
+from typing import Callable, Iterator, Literal, Optional, Union, Any, Sequence, cast, overload
 from hexrd.core.distortion.distortionabc import DistortionABC
 
 import numba
@@ -139,7 +139,7 @@ def make_polar_net(
 
     def arc(tth: np.ndarray | float, eta: np.ndarray | float) -> np.ndarray:
         angles = np.column_stack(np.broadcast_arrays(tth, eta, 0.0))
-        return zproject_sph_angles(angles, method=projection)
+        return cast(np.ndarray, zproject_sph_angles(angles, method=projection))
 
     arcs = [arc(wtths[[0, -1]], eta) for eta in wetas]
     arcs.extend(arc(tth, weta_gen) for tth in wtths[1:])
@@ -440,6 +440,17 @@ _PixelGrid = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, bool]
 
 
 @numba.njit(cache=True, nogil=True)
+def _patch_axes(
+    angles: np.ndarray, ntth: int, neta: int, tth_tol: float, eta_tol: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    tth = angles[0] + _angular_offsets(ntth, tth_tol)
+    eta = angles[1] + _angular_offsets(neta, eta_tol)
+    # Match the vertex summation order of cellCentroids with lower-left connectivity.
+    return (tth, eta, (tth[1:] + tth[:-1] + tth[:-1] + tth[1:]) * .25,
+            (eta[1:] + eta[1:] + eta[:-1] + eta[:-1]) * .25)
+
+
+@numba.njit(cache=True, nogil=True)
 def _planar_pixels(
     angles: np.ndarray, origin: np.ndarray, rows: np.ndarray, cols: np.ndarray,
     rotation: np.ndarray, step: np.ndarray, edge: np.ndarray,
@@ -450,10 +461,8 @@ def _planar_pixels(
     Use the full projection near grazing incidence, detector edges and pixel
     boundaries where rounding could change the discrete sample.
     """
-    tth = angles[0] + _angular_offsets(rows.shape[1], tth_tol)
-    eta = angles[1] + _angular_offsets(rows.shape[0], eta_tol)
-    radius = np.tan((tth[1:] + tth[:-1] + tth[:-1] + tth[1:]) * .25)
-    azimuth = (eta[1:] + eta[1:] + eta[:-1] + eta[:-1]) * .25
+    tth, eta, centers, azimuth = _patch_axes(angles, rows.shape[1], rows.shape[0], tth_tol, eta_tol)
+    radius = np.tan(centers)
     if tth.min() < 1e-5 or tth.max() > 1.4:
         return tth, eta, rows, cols, False
     intercept = (origin[:2] - edge) / step
@@ -610,12 +619,25 @@ def make_reflection_patches(
     shapes = (npdiv * np.ceil([tth_tol, eta_tol] /
               np.minimum(np.degrees(ang_pixel_size), [tth_tol, eta_tol]))).astype(int)
 
+    compact = _batch is not None and pixels_only and not full_output
+    empty = np.empty(0)
+
     def grids() -> Iterator[tuple]:
         for angles, (ntth, neta) in zip(full_angs, shapes):
+            if compact:
+                tth, eta, tth_centers, eta_centers = _patch_axes(angles, ntth, neta, tth_tol, eta_tol)
+                centers = np.empty((neta, ntth, 3))
+                centers[:, :, 0] = tth_centers
+                centers[:, :, 1] = eta_centers[:, None]
+                centers[:, :, 2] = angles[2]
+                yield (tth[None, :], eta[:, None]), empty, empty, neta, ntth, centers.reshape(-1, 3)
+                continue
             offsets, connectivity = _reflection_grid(ntth, neta, tth_tol, eta_tol)
             vertices = angles + offsets
             centers = gutil.cellCentroids(vertices[:, :2], connectivity)
-            yield vertices, connectivity, neta, ntth, np.column_stack(
+            shape = (neta + 1, ntth + 1)
+            edges = (vertices[:, 0].reshape(shape), vertices[:, 1].reshape(shape))
+            yield edges, vertices, connectivity, neta, ntth, np.column_stack(
                 (centers, np.full(len(centers), angles[2]))
             )
 
@@ -669,12 +691,12 @@ def make_reflection_patches(
     patches = grids() if full_output else list(grids())
     projected = None
     if isinstance(patches, list) and patches:
-        lengths = [len(patch[4]) for patch in patches]
+        lengths = [len(patch[-1]) for patch in patches]
         # A SIMD tail uses scalar arithmetic. Keep those projections independent
         # so neighboring patches cannot change the rounding of their final ray.
         width = getattr(xfcapi.cpp_transforms, '_angle_batch_size', None)
         if width and all(length % width == 0 for length in lengths):
-            centers = np.concatenate([patch[4] for patch in patches])
+            centers = np.concatenate([patch[-1] for patch in patches])
             if executor is not None and len(centers) >= 16384:
                 step = (len(centers) // 4 // 64 + 1) * 64
                 chunks = (centers[i : i + step] for i in range(0, len(centers), step))
@@ -683,7 +705,7 @@ def make_reflection_patches(
                 xy = project(centers)
             cuts = np.cumsum(lengths)[:-1]
             projected = zip(*(np.split(arr, cuts) for arr in samples(xy)))
-    for vertices, cached_connectivity, neta, ntth, centers in patches:
+    for edges, vertices, cached_connectivity, neta, ntth, centers in patches:
         shape = (neta + 1, ntth + 1)
         vertex_xy = (np.empty(0), np.empty(0))
         areas = np.empty(0)
@@ -697,11 +719,11 @@ def make_reflection_patches(
             samples(project(centers)) if projected is None else next(projected)
         )
         yield (
-            (vertices[:, 0].reshape(shape), vertices[:, 1].reshape(shape)),
+            edges,
             vertex_xy,
             connectivity,
             areas,
-            (xy[:, 0].reshape(neta, ntth), xy[:, 1].reshape(neta, ntth)),
+            (empty, empty) if compact else (xy[:, 0].reshape(neta, ntth), xy[:, 1].reshape(neta, ntth)),
             (rows.reshape(neta, ntth), cols.reshape(neta, ntth)),
         )
 

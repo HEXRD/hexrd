@@ -6,7 +6,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import closing, nullcontext
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -145,16 +145,27 @@ def _write_summaries(path: Path, spots: SpotTable | list[list[Any]]) -> None:
             writer.dump_patch(*(record[:7] + [record[8], record[7]]))
 
 
+class PanelPredictions(NamedTuple):
+    hkl_ids: np.ndarray
+    hkls: np.ndarray
+    angles: np.ndarray
+    xy: np.ndarray
+    angular_pixel_size: np.ndarray
+
+
+GrainPredictions = dict[str, PanelPredictions]
+
+
 def _complete_windows(
-    series: OmegaImageSeries, predictions: Sequence, mask: np.ndarray, ome_grid: np.ndarray,
+    series: OmegaImageSeries, predictions: PanelPredictions, mask: np.ndarray, ome_grid: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Clip predictions to complete omega windows, preserving the original panel IDs."""
-    evaluated = np.degrees(predictions[2][0][mask, 2, None]) + ome_grid
+    evaluated = np.degrees(predictions.angles[mask, 2, None]) + ome_grid
     frames = instrument_api._spot_frames(series, evaluated)
     complete = np.all(frames != -1, axis=1)
     patch_ids = np.flatnonzero(complete)
     if len(patch_ids) != len(frames):
-        for hkl in predictions[1][0][mask][~complete]:
+        for hkl in predictions.hkls[mask][~complete]:
             instrument_api.logger.warning("window for %s falls outside omega range", hkl)
         mask[mask] = complete
         return patch_ids, frames[complete], evaluated[complete]
@@ -167,6 +178,22 @@ def _sampling_mask(panel: Detector, sampler: Callable | None) -> np.ndarray:
     if getattr(sampler, '__func__', None) is _native_get_peaks:
         return np.empty(0, dtype=bool)
     return np.ones(panel.shape, dtype=bool) if sampler else np.broadcast_to(True, panel.shape)
+
+
+def predict_spots(
+    instrument: HEDMInstrument, plane_data: PlaneData, grains: Sequence | np.ndarray,
+    series: OmegaImageSeries, eta_ranges: xrdutil.AngleRanges, ome_period: tuple | np.ndarray,
+) -> list[GrainPredictions]:
+    """Predict each grain's reflections using scan geometry alone."""
+    wedges = [np.radians([w['ostart'], w['ostop']]) for w in series.omegawedges.wedges]
+    panels = instrument.simulate_rotation_series(
+        plane_data, grains, eta_ranges=eta_ranges, ome_ranges=wedges, ome_period=ome_period,
+    )
+    results: list[GrainPredictions] = [{} for _ in grains]
+    for name, columns in panels.items():
+        for result, fields in zip(results, zip(*columns), strict=True):
+            result[name] = PanelPredictions(*fields)
+    return results
 
 
 def measure_spots(
@@ -188,6 +215,7 @@ def measure_spots(
     check_only: bool = False,
     interp: Literal['nearest', 'bilinear'] = 'nearest',
     quiet: Any | None = None,
+    *, sim_results: GrainPredictions | None = None,
 ) -> SpotMeasurements:
     """Extract spots from panel-to-OmegaImageSeries inputs.
 
@@ -222,9 +250,6 @@ def measure_spots(
     tVec_c = np.asarray(grain_params[3:6])
 
     oims0 = next(iter(imgser_dict.values()))
-    omega_ranges = [
-        np.radians([i['ostart'], i['ostop']]) for i in oims0.omegawedges.wedges
-    ]
     if ome_period is None:
         ome_period = np.radians(oims0.omega[0, 0] + np.array([0.0, 360.0]))
 
@@ -234,13 +259,8 @@ def measure_spots(
         delta_omega, ome_tol, 1, adjust_window=True
     )
 
-    sim_results = instrument.simulate_rotation_series(
-        plane_data,
-        [grain_params],
-        eta_ranges=eta_ranges,
-        ome_ranges=omega_ranges,
-        ome_period=ome_period,
-    )
+    if sim_results is None:
+        sim_results, = predict_spots(instrument, plane_data, [grain_params], oims0, eta_ranges, ome_period)
 
     next_invalid_peak_id = -100
     signal: list[np.ndarray] = []
@@ -252,14 +272,14 @@ def measure_spots(
         for detector_id, panel in instrument.detectors.items():
             predictions = sim_results[detector_id]
             det_xy, mask = instrument._get_panel_mask(
-                tth_tol, eta_tol, predictions[2][0], panel, rMat_c, tVec_c
+                tth_tol, eta_tol, predictions.angles, panel, rMat_c, tVec_c
             )
             omega_image_series = instrument_api._parse_imgser_dict(
                 imgser_dict, detector_id, roi=panel.roi, group=panel.group
             )
             assert isinstance(omega_image_series, OmegaImageSeries)
             patch_ids, frames, evaluated = _complete_windows(omega_image_series, predictions, mask, ome_grid)
-            hkl_ids, hkls_p, ang_centers, xy_centers, ang_pixel_size = (item[0][mask] for item in predictions)
+            hkl_ids, hkls_p, ang_centers, xy_centers, ang_pixel_size = (item[mask] for item in predictions)
             nrows, ncols = panel.shape
             adapter = omega_image_series._adapter
             bulk = getattr(adapter, 'get_peaks', None)

@@ -156,6 +156,8 @@ class WorkflowDashboard(App):
         table = self.query_one('#stages', DataTable)
         for column in ('Stage', 'State', 'Elapsed'):
             table.add_column(column, key=column, width=9 if column == 'State' else None)
+        if self.dashboard.fitting:
+            table.add_column('Progress', key='Progress', width=8)
         for name in self.dashboard.stages:
             table.add_row(name, 'Waiting', '—', key=name)
         self.timer = self.set_interval(0.1, self.refresh_progress)
@@ -227,15 +229,18 @@ class WorkflowDashboard(App):
         active = next((name for name, item in stages.items() if item.status == 'running'), None)
         completed = sum(item.status == 'done' for item in stages.values())
         self.query_one('#elapsed', Static).update(f'{now - self.dashboard.started:,.1f} s')
-        self.query_one('#completed', Static).update(f'{completed} / {len(stages)}')
+        planned = sum(item.status != 'skipped' for item in stages.values())
+        self.query_one('#completed', Static).update(f'{completed} / {planned}')
         table = self.query_one('#stages', DataTable)
         for name, item in stages.items():
-            color = dict(pending='dim', running='cyan', done='green', failed='red')[item.status]
-            state = dict(pending='Waiting', running='● Running',
+            color = dict(pending='dim', skipped='dim', running='cyan', done='green', failed='red')[item.status]
+            state = dict(pending='Waiting', skipped='Skipped', running='● Running',
                          done='✓ Done', failed='✗ Failed')[item.status]
             elapsed = now - item.started if item.status == 'running' else item.elapsed
             table.update_cell(name, 'State', Text(state, style=color))
             table.update_cell(name, 'Elapsed', f'{elapsed:.1f}s' if item.started else '—')
+            if self.dashboard.fitting:
+                table.update_cell(name, 'Progress', f'{item.count / item.total:.0%}' if item.total else '—')
         latest = next((name for name in reversed(stages) if stages[name].started), None)
         name = self.selected or active or latest or next(iter(stages))
         if self.selected is None and not table.has_focus:
@@ -244,6 +249,11 @@ class WorkflowDashboard(App):
         elapsed = now - item.started if item.status == 'running' else item.elapsed
         summary = finished and self.failure is None and self.selected is None
         detail = item.detail or item.status.capitalize()
+        if name == 'Fit grains' and item.status == 'pending':
+            if stages['Detector images'].status == 'running':
+                detail = 'Waiting for detector pixels before measuring spots'
+            elif stages['Predict reflections'].status == 'running':
+                detail = 'Waiting for first-pass reflection predictions'
         if summary:
             detail = '\n'.join(f'{key}: {value}' for key, value in diagnostics.items())
             detail = detail or self.dashboard.message or 'Workflow complete'
@@ -255,7 +265,7 @@ class WorkflowDashboard(App):
         counts.update(
             f'{item.count:,} / {item.total:,} {item.unit}' if item.total else '—')
         bar = self.query_one('#progress', ProgressBar)
-        bar.display = not summary and not (
+        bar.display = not summary and item.status not in ('pending', 'skipped') and not (
             finished and not item.total and item.status != 'done')
         bar.update(
             total=item.total or (1 if item.status == 'done' else None),

@@ -12,13 +12,17 @@ from copy import copy
 from dataclasses import replace
 import logging
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from hexrd.hedm._progress import activity, stage
 from hexrd.hedm.experiment import HedmExperiment
 from hexrd.hedm.find_orientations import FindOrientationsResult
-from hexrd.hedm.grain_data import GrainData, load_grain_seeds
+from hexrd.hedm.grain_data import GrainData, GrainRow, _write_grain_rows, load_grain_seeds
+
+if TYPE_CHECKING:
+    from hexrd.hedm.fitgrains import FitGrainsSession
 
 __all__ = ['HedmExperiment', 'index', 'refine']
 logger = logging.getLogger('hexrd.hedm')
@@ -32,17 +36,14 @@ def _as_experiment(source: HedmExperiment | str | Path) -> HedmExperiment:
 
 def index(experiment: HedmExperiment | str | Path, *, clean: bool = False) -> FindOrientationsResult:
     """Find orientations and write accepted orientations, trial scores and seed grains."""
-    from hexrd.hedm.find_orientations import find_orientations, write_results
+    from hexrd.hedm.find_orientations import _index_and_write
 
     experiment = _as_experiment(experiment)
-    Path(experiment.analysis_dir).mkdir(parents=True, exist_ok=True)
     if experiment.active_material.dmin is None:
         experiment = copy(experiment)
         experiment.active_material = replace(experiment.active_material, dmin=0.5)
-    result = find_orientations(experiment, clean=clean)
-    with stage('Write results'):
-        output = write_results(result, experiment)
-    logger.info('found %d grain(s); results written to %s', result.num_grains, output)
+    result, _ = _index_and_write(experiment, clean=clean)
+    logger.info('found %d grain(s); results written to %s', result.num_grains, experiment.analysis_dir)
     return result
 
 
@@ -55,11 +56,11 @@ def _initial_grains(
     directory.mkdir(parents=True, exist_ok=True)
     table, orientations = load_grain_seeds(experiment, clean, orientations, output=directory / 'grains.out')
     if table is None:
-        from hexrd.hedm.find_orientations import _write_index_results, find_orientations
+        from hexrd.hedm.find_orientations import _index_and_write
 
         activity('Finding initial orientations')
-        result = find_orientations(experiment)
-        table, orientations = _write_index_results(result, experiment), result.grain_orientations
+        result, table = _index_and_write(experiment, write_stage='Write initial grains')
+        orientations = result.grain_orientations
     return table, orientations
 
 
@@ -67,7 +68,7 @@ def refine(
     experiment: HedmExperiment | str | Path, grains: np.ndarray | None = None, *,
     grain_ids: Sequence[int] | None = None, clean: bool = False,
     write_spots_files: bool = True, show_progress: bool = False,
-    canceled: Callable[[], bool] | None = None,
+    canceled: Callable[[], bool] | None = None, session: FitGrainsSession | None = None,
 ) -> GrainData | None:
     """Fit a grain table, write grains.out and grains.npz, and return the saved data.
 
@@ -75,22 +76,18 @@ def refine(
     A clean run skips the YAML estimate. Selected IDs keep their input table order.
     Cancellation returns None before writing a final fit table.
     """
-    from hexrd.hedm.fitgrains import fit_grains, load_fit_material, write_results
+    from hexrd.hedm.fitgrains import fit_grains, load_fit_material
 
     experiment = _as_experiment(experiment)
     if grains is None:
         grains, _ = _initial_grains(experiment, clean)
-    with stage('Fit material'):
-        material = load_fit_material(experiment)
-        count = np.count_nonzero(~material._material.planeData.exclusions)
-        activity(f'{material.name} · {count} HKLs')
-        logger.info('using %d HKLs', count)
+    rows: list[GrainRow] = []
     fits = fit_grains(
-        experiment, grains, material, ids_to_refine=grain_ids, write_spots_files=write_spots_files,
-        show_progress=show_progress, check_if_canceled_func=canceled,
+        experiment, grains, lambda: load_fit_material(experiment), ids_to_refine=grain_ids,
+        write_spots_files=write_spots_files, show_progress=show_progress, check_if_canceled_func=canceled,
+        on_grain_row=rows.append, session=session,
     )
     if fits is None or (canceled and canceled()):
         return None
-    assert isinstance(fits, list)
     with stage('Write results'):
-        return write_results(fits, experiment)
+        return _write_grain_rows(rows, experiment)

@@ -90,6 +90,7 @@ def test_spot_statistics_match_regionprops(shape: tuple, dtype: str) -> None:
 @pytest.mark.parametrize('distorted', [False, True])
 def test_reduced_patches_preserve_sampling(npdiv: int, distorted: bool) -> None:
     from hexrd.core import distortion
+    from hexrd.hedm._fit_images import SpotImageSeries
     from hexrd.hedm.xrdutil import make_reflection_patches
 
     panel = PlanarDetector(
@@ -108,6 +109,12 @@ def test_reduced_patches_preserve_sampling(npdiv: int, distorted: bool) -> None:
     angles = np.radians([[5.0, 30.0], [7.0, -40.0]])
     pixels = np.radians([[0.08, 0.25], [0.04, 0.5]])
     full = list(make_reflection_patches(cfg, angles, pixels, npdiv=npdiv))
+    view = SpotImageSeries(None, '', np.zeros(1, dtype=int))
+    packed = view._make_pixel_patches(cfg, angles, pixels, npdiv=npdiv, full_output=False, pixels_only=True)
+    for original, patch in zip(full, packed, strict=True):
+        np.testing.assert_array_equal(patch[-1], original[-1])
+        np.testing.assert_array_equal(patch[0][0][0], original[0][0][0])
+        np.testing.assert_array_equal(patch[0][1][:, 0], original[0][1][:, 0])
     reduced = list(
         make_reflection_patches(
             cfg,

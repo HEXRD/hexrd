@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -140,9 +141,10 @@ def test_fit_dashboard_updates_between_studies() -> None:
 
     from textual.widgets import DataTable, Static
     from hexrd.hedm._dashboard import WorkflowDashboard
-    from hexrd.hedm._progress import Dashboard, diagnostic, progress_bar, report_fit, stage
+    from hexrd.hedm._progress import Dashboard, activity, diagnostic, progress_bar, report_fit, skip_stage, stage
 
     dashboard = Dashboard(fitting=True)
+    predictions = Event()
     advance = Event()
 
     def workflow() -> None:
@@ -152,6 +154,15 @@ def test_fit_dashboard_updates_between_studies() -> None:
                 dashboard.begin_analysis(f'Study {i}')
                 with stage('Initial grains'), stage('Clustering'):
                     pass  # Indexing can supply the initial table.
+                if i == 1:
+                    with stage('Detector images'):
+                        activity('Reading frames', progress=(1, 4, 'frames'))
+                        with stage('Predict reflections'), progress_bar(total=2, unit='seeds') as progress:
+                            progress.update()
+                            assert predictions.wait(10)
+                            progress.update()
+                else:
+                    skip_stage('Predict reflections', 'Cached detector index')
                 with stage('Fit grains'), progress_bar(total=i, unit='grain') as progress:
                     for grain in range(i):
                         report_fit(i * 10 + grain, 0.75, 1e-6)
@@ -168,19 +179,35 @@ def test_fit_dashboard_updates_between_studies() -> None:
     async def interact() -> None:
         async with app.run_test(size=(90, 30)) as pilot:
             grains = app.query_one('#grains', DataTable)
+            stages = app.query_one('#stages', DataTable)
             try:
                 async with asyncio.timeout(10):
+                    while stages.get_cell('Predict reflections', 'Progress') != '50%':
+                        await pilot.pause(0.05)
+                    assert stages.get_cell('Detector images', 'Progress') == '25%'
+                    assert str(stages.get_cell('Fit grains', 'State')) == 'Waiting'
+                    assert stages.get_cell('Fit grains', 'Elapsed') == '—'
+                    stages.focus()
+                    stages.move_cursor(row=stages.get_row_index('Fit grains'))
+                    await pilot.press('enter')
+                    assert 'Waiting for detector pixels' in str(app.query_one('#detail', Static).render())
+                    assert not app.query_one('#progress').display
+                    await pilot.press('f')
+                    predictions.set()
                     while not grains.row_count:
                         await pilot.pause(0.05)
                 assert app.sub_title == 'FIT GRAINS'
                 assert grains.get_row_at(0) == ['10', '75.0%', '1e-06']
                 assert '1 / 1 grain' in str(app.query_one('#counts', Static).render())
             finally:
+                predictions.set()
                 advance.set()
             async with asyncio.timeout(10):
                 while not app.presented:
                     await pilot.pause(0.05)
             assert app.failure is None
+            assert str(stages.get_cell('Predict reflections', 'State')) == 'Skipped'
+            assert stages.get_cell('Predict reflections', 'Elapsed') == '—'
             assert [grains.get_row_at(i)[0] for i in range(grains.row_count)] == ['21', '20']
             assert 'Study 2' in str(app.query_one('#config', Static).render())
             assert '75.0%' in str(app.query_one('#throughput', Static).render())
@@ -206,3 +233,60 @@ def test_fit_cli_batch_modes(monkeypatch, quiet, plain, stdin, stderr, term) -> 
     args = Namespace(quiet=quiet, no_tui=plain)
     fit_grains.execute(args, None)
     workflow.assert_called_once_with(args, None)
+
+
+@pytest.mark.parametrize('mode', ['dashboard', 'piped-stdout', 'no-tui'])
+def test_study_console_output(mode: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                              capfd: pytest.CaptureFixture[str]) -> None:
+    from argparse import Namespace
+    import logging
+    import os
+
+    from hexrd.hedm._dashboard import WorkflowDashboard
+    from hexrd.hedm.cli import analysis_log, run_cli
+
+    def render(app: WorkflowDashboard) -> None:
+        print('dashboard frame', file=sys.__stderr__, flush=True)
+        app.run_workflow()
+
+    monkeypatch.setattr(WorkflowDashboard, 'run', render)
+    monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
+    monkeypatch.setenv('TERM', 'xterm')
+    child = "import os, warnings; os.write(1, b'native stdout\\n'); warnings.warn('worker warning')"
+    args = Namespace(no_tui=mode == 'no-tui', yml='study.yml')
+    with open(1, 'w', closefd=False) as out, open(2, 'w', closefd=False) as err, monkeypatch.context() as patch:
+        for name, stream in (('stdout', out), ('stderr', err)):
+            patch.setattr(sys, name, stream)
+            patch.setattr(sys, f'__{name}__', stream)
+        patch.setattr(out, 'isatty', lambda: mode != 'piped-stdout')
+        patch.setattr(err, 'isatty', lambda: True)
+        external = logging.Logger('external')
+        external.addHandler(logging.StreamHandler(err))  # Bound before the dashboard started.
+
+        def workflow(*_) -> None:
+            os.write(2, b'startup diagnostic\n')
+            for study in ('first', 'second'):
+                with analysis_log(tmp_path / study):
+                    external.warning('omega window %s', study)
+                    print('parent stdout', flush=True)
+                    subprocess.run([sys.executable, '-c', child], check=True)
+                    if study == 'second':
+                        raise ValueError('failed study')
+
+        with pytest.raises(ValueError, match='failed study'):
+            run_cli(args, workflow, fitting=True)
+        assert sys.stdout is sys.__stdout__ is out and sys.stderr is sys.__stderr__ is err
+        os.write(1, b'restored stdout\n')
+        os.write(2, b'restored stderr\n')
+    stdout, stderr = capfd.readouterr()
+    assert 'restored stdout' in stdout and 'restored stderr' in stderr
+    assert 'startup diagnostic' in stderr
+    assert ('dashboard frame' in stderr) == (mode != 'no-tui')
+    for message in ('parent stdout', 'native stdout'):
+        assert (message in stdout) == (mode != 'dashboard')
+    for study in ('first', 'second'):
+        log = (tmp_path / study).read_text()
+        for message in ('worker warning', f'omega window {study}'):
+            assert (message in stderr) == (mode == 'no-tui')
+            assert (message in log) == (mode != 'no-tui')
+        assert ('native stdout' in log) == (mode == 'dashboard')

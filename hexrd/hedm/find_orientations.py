@@ -1,9 +1,11 @@
 """Find grain orientations from detector images using independently callable stages."""
 import os
 import logging
-from collections.abc import Iterator, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack
 from contextvars import copy_context
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
@@ -30,6 +32,7 @@ from hexrd.hedm.experiment import ClusteringAlgorithm, HedmExperiment, SeedSearc
 from hexrd.hedm.orientation_scoring import (
     normalize_ranges, score_orientations, _pack_hit_status, _paired_hit_counts, _hit_status_maps,
 )
+from hexrd.hedm._results import ResultStream, staged_results
 
 logger = logging.getLogger(__name__)
 
@@ -53,24 +56,36 @@ class FindOrientationsResult:
 
 
 def find_orientations(experiment: HedmExperiment, material: Optional[Material] = None,
-                      clean: bool = False, *, maps: Optional[EtaOmegaMaps] = None) -> FindOrientationsResult:
+                      clean: bool = False, *, maps: Optional[EtaOmegaMaps] = None,
+                      on_scored: Callable[[np.ndarray, np.ndarray], None] | None = None) -> FindOrientationsResult:
     """Find grain orientations, trials, and scores for planar detectors.
 
     The material defaults to the experiment's active material. ``clean``
-    rebuilds eta-omega maps even when a saved map exists.
+    rebuilds eta-omega maps even when a saved map exists. An optional observer
+    receives the trial orientations and scores before clustering and must treat them as read-only.
     """
     _validate_planar_detectors(experiment)
     plane_data = load_plane_data(experiment, material)
     independent_grid = (experiment.find_orientations.direct_search is not None
                         or experiment.quaternion_grid_file is not None)
+    map_archive: Future[None] | None = None
     with ThreadPoolExecutor(1) as pool, cancel_sibling_on_error():
+        def save_maps(write: Callable[[], None]) -> None:
+            nonlocal map_archive
+            map_archive = pool.submit(copy_context().run, write)
+
         grid = (pool.submit(copy_context().run, generate_trial_orientations, experiment, plane_data, None)
                 if independent_grid and experiment.max_workers > 1 else None)
         if maps is None:
-            maps = load_or_build_eta_omega_maps(experiment, plane_data, clean=clean)
+            maps = load_or_build_eta_omega_maps(experiment, plane_data, clean=clean,
+                                                _defer_save=save_maps if experiment.max_workers > 1 else None)
         orientations = grid.result() if grid else generate_trial_orientations(experiment, plane_data, maps)
-    min_samples = select_min_samples(experiment, plane_data, maps, orientations)
-    completeness = score_orientations(experiment, plane_data, maps, orientations)
+        min_samples = select_min_samples(experiment, plane_data, maps, orientations)
+        completeness = score_orientations(experiment, plane_data, maps, orientations)
+        if map_archive is not None:
+            map_archive.result()
+    if on_scored is not None:
+        on_scored(orientations, completeness)
     grains = cluster_grains(experiment, plane_data, orientations, completeness,
                             min_samples=min_samples)
     return FindOrientationsResult(grains, orientations, completeness)
@@ -552,20 +567,49 @@ def _merge_duplicates(qbar: np.ndarray, qsym: np.ndarray, radius: float) -> np.n
 def write_results(results: FindOrientationsResult,
                   experiment: HedmExperiment) -> str:
     """Write standard orientation and grain files; return the analysis directory."""
-    _write_index_results(results, experiment)
+    _index_and_write(experiment, result=results)
     return experiment.analysis_dir
 
 
-def _write_index_results(results: FindOrientationsResult, experiment: HedmExperiment) -> np.ndarray:
-    """Write the indexing outputs and return the grain table for immediate fitting."""
+def _save_scores(path: Path, trials: np.ndarray, scores: np.ndarray) -> None:
+    with ResultStream(path) as stream:
+        savez_compressed(stream, test_quaternions=trials, score=scores)
+
+
+def _index_and_write(experiment: HedmExperiment, *, clean: bool = False,
+                     result: FindOrientationsResult | None = None,
+                     write_stage: str = 'Write results') -> tuple[FindOrientationsResult, np.ndarray]:
+    """Compress completed trial scores alongside clustering and writing the grain files."""
     from hexrd.hedm.grain_data import grains_from_orientations
 
-    qbar = np.atleast_2d(results.grain_orientations)
-    analysis_dir = experiment.analysis_dir
-    os.makedirs(analysis_dir, exist_ok=True)
-    np.savetxt(experiment.accepted_orientations_file,
-               qbar.T, fmt='%.18e', delimiter='\t')
-    savez_compressed(
-        experiment.scored_orientations_file,
-        test_quaternions=results.test_orientations, score=results.completeness)
-    return grains_from_orientations(qbar, os.path.join(analysis_dir, 'grains.out'))
+    directory = Path(experiment.analysis_dir)
+    directory.mkdir(parents=True, exist_ok=True)
+    parallel = getattr(experiment, 'max_workers', 1) > 1
+    files: tuple[Path, ...] = ()
+    archive: Future[None] | None = None
+    with ExitStack() as run:
+        def start(trials: np.ndarray, scores: np.ndarray) -> None:
+            nonlocal files, archive
+            run.enter_context(stage(write_stage))
+            files = run.enter_context(staged_results(
+                experiment.scored_orientations_file, directory / 'grains.out', experiment.accepted_orientations_file,
+            ))
+            activity(f'Compressing {scores.size:,} trial orientations and scores')
+            if parallel:
+                writer = run.enter_context(ThreadPoolExecutor(1))
+                run.enter_context(cancel_sibling_on_error())
+                archive = writer.submit(copy_context().run, _save_scores, files[0], trials, scores)
+            else:
+                _save_scores(files[0], trials, scores)
+
+        if result is None:
+            result = find_orientations(experiment, clean=clean, on_scored=start if parallel else None)
+        if not files:
+            start(result.test_orientations, result.completeness)
+        _, seeds, accepted = files
+        qbar = np.atleast_2d(result.grain_orientations)
+        np.savetxt(accepted, qbar.T, fmt='%.18e', delimiter='\t')
+        table = grains_from_orientations(qbar, seeds)
+        if archive is not None:
+            archive.result()
+    return result, table

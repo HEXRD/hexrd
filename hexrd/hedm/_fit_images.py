@@ -11,7 +11,7 @@ from multiprocessing.connection import Connection
 from shutil import disk_usage
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 import os
 from threading import Lock
 from time import monotonic
@@ -39,6 +39,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 _ImageProgress = Callable[[str | int], None]
 _Scratch = Callable[[Path | None], Path]
+_SMALL_FIT_INDEX_BYTES = 512 * 1024**2
 
 
 class _FitImageSeries(ImageSeries):
@@ -94,6 +95,18 @@ class _FitImageSeries(ImageSeries):
     @property
     def can_index(self) -> bool:
         return bool(self._budget) and self.dtype == np.float64
+
+    @property
+    def npz_path(self) -> str | os.PathLike[str] | None:
+        source = self.frame_cache
+        if type(source) is RoiImageSeries:
+            source = source._parent
+        if type(source) is ExperimentImages:
+            return source._filename
+        if (type(source) is FrameCacheImageSeriesAdapter and source._style == 'npz'
+                and isinstance(source._fname, (str, os.PathLike))):
+            return source._fname
+        return None
 
     def __reduce__(self) -> tuple:
         # Each spawned worker starts with an empty cache and its own HDF5 handle.
@@ -263,11 +276,27 @@ def fit_image_series(experiment: HedmExperiment, workers: int = 1) -> dict[str, 
             for name, series in sources.items()}
 
 
-def lazy_file_images(series: dict[str, OmegaImageSeries]) -> bool:
+def file_backed_images(series: dict[str, OmegaImageSeries], *, lazy_only: bool = False) -> bool:
     """These readers can reopen their files independently in a fresh process."""
     return all(isinstance(view := getattr(omega, '_adapter', None), _FitImageSeries)
-               and view._budget is not None and isinstance(view.frame_cache._fname, (str, os.PathLike))
+               and ((view._budget is not None and isinstance(view.frame_cache._fname, (str, os.PathLike)))
+                    or (not lazy_only and view.npz_path is not None))
                for omega in series.values())
+
+
+def _small_npz_index(view: _FitImageSeries) -> bool:
+    """Bound the cost of building an index for just a few grains using ZIP metadata."""
+    path = view.npz_path
+    if path is None:
+        return False
+    # Each stored pixel has at least one byte each of row, column and value.
+    # The index needs 12 bytes per pixel plus a row pointer table for every frame.
+    try:
+        with ZipFile(path) as archive:
+            unpacked = sum(member.file_size for member in archive.infolist())
+        return 4 * (unpacked + len(view) * (int(view.shape[0]) + 1)) <= _SMALL_FIT_INDEX_BYTES
+    except (OSError, BadZipFile):
+        return False
 
 
 def sample_pixels(frame: csr_array, key: tuple, *, flatten: bool = False) -> np.ndarray:
@@ -436,7 +465,6 @@ def _build_foreground(
     offsets = [0]
     if report:
         report(f'Indexing {len(view):,} detector frames')
-        report(0)
     with ExitStack() as stack:
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
         files = [stack.enter_context((directory / key).open('wb'))
@@ -459,16 +487,18 @@ def _build_foreground(
     return series
 
 
+def _file_identity(stat: os.stat_result) -> tuple[int, ...]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _exchange(adapter: FrameCacheImageSeriesAdapter, threshold: float) -> tuple[Path, str]:
     """One pending index per source file. Only unchanged sources may reuse it."""
     from appdirs import user_cache_dir
     from hashlib import sha256
 
     path = Path(adapter._fname).resolve()
-    stat = path.stat()
     slot = Path(user_cache_dir('hexrd')) / 'fit-grains' / sha256(os.fsencode(path)).hexdigest()
-    return slot, repr((1, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns,
-                       stat.st_ctime_ns, threshold))
+    return slot, repr((1, *_file_identity(path.stat()), threshold))
 
 
 def indexed_frames(experiment: HedmExperiment, series: _AdapterImageSeries, rows: np.ndarray,
@@ -549,7 +579,13 @@ def _prepare_index(
             report(f'Reused foreground index for {len(view):,} frames')
             return cached
     if enabled:
-        return _build_foreground(view, scratch(None) / 'pixels', threshold, canceled, report)
+        report(0)
+        path = scratch(None) / 'pixels'
+        index = _build_foreground(view, path, threshold, canceled, report)
+        if index is not None and view.can_index:
+            # Workers that started from scan metadata can now open the complete index.
+            np.savez(path / 'index.npz', offsets=index.offsets)
+        return index
     return None
 
 
@@ -629,17 +665,56 @@ def _interruptible_index(
             process.close()
 
 
+class StudyFrames(ExitStack):
+    """Own one immutable NPZ detector index for consecutive studies in a CLI run."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.key: list[tuple] = []
+        self.indices: dict[str, tuple[str, np.ndarray]] = {}
+
+    def select(self, series: dict[str, OmegaImageSeries]) -> bool:
+        key: list[tuple] = []
+        for name, omega in series.items():
+            view = omega._adapter
+            source = view._adapter if type(view) is _FitImageSeries else None
+            roi = None
+            if type(source) is RoiImageSeries:
+                if source._images is not None:
+                    break
+                roi, source = (tuple(source._roi), source.shape), source._parent
+            if type(source) is not ExperimentImages or source._images is not None or source.dtype.kind not in 'iu':
+                break
+            try:
+                identity = _file_identity(os.stat(source._filename))
+            except OSError:
+                break
+            if identity != _file_identity(source._arrs.file_stat):
+                break
+            key.append((name, identity, roi))
+        if len(key) != len(series):
+            key.clear()
+        if key != self.key:
+            self.close()
+            self.key = key
+        return bool(key)
+
+
 @contextmanager
 def foreground_cache(
     series: dict[str, OmegaImageSeries],
     threshold: float,
     enabled: bool,
     canceled: Callable[[], bool] | None = None,
+    *, on_build: Callable[[], None] | None = None, studies: StudyFrames | None = None,
 ) -> Iterator[dict[str, OmegaImageSeries] | None]:
-    """Share sparse pixels across the workers measuring nearest-neighbor spots."""
+    """Share sparse pixels with fit workers. Signal on_build once when a fresh scan starts."""
     with ExitStack() as stack:
+        shared = studies if studies is not None and studies.select(series) else None
+        files = stack.enter_context(ExitStack())
+
         def scratch(parent: Path | None) -> Path:
-            return Path(stack.enter_context(TemporaryDirectory(dir=parent, prefix='hexrd-fit-')))
+            return Path(files.enter_context(TemporaryDirectory(dir=parent, prefix='hexrd-fit-')))
 
         result = series.copy()
         for name, omega in series.items():
@@ -650,32 +725,44 @@ def foreground_cache(
             eager_integer = (type(view.frame_cache) in (FrameCacheImageSeriesAdapter, ExperimentImages, RoiImageSeries)
                              and view._budget is None and view.dtype.kind in 'iu'
                              and view.dtype.itemsize <= 4)
-            if not (view.can_index or enabled and eager_integer):
+            saved = shared.indices.get(name) if shared is not None else None
+            build = enabled or (saved is None and eager_integer and _small_npz_index(view))
+            if not (saved is not None or view.can_index or build and eager_integer):
                 continue
             next_log = 0.
 
             def report(value: str | int) -> None:
-                nonlocal next_log
+                nonlocal next_log, on_build
                 if isinstance(value, str):
                     logger.info('%s · %s', name, value)
                     activity(f'{name} · {value}')
                 else:
+                    if value == 0 and on_build is not None:
+                        on_build()
+                        on_build = None
                     message = f'{name} · Indexed {value:,} of {len(omega):,} frames'
                     activity(message, progress=(value, len(omega), 'frame'))
                     if value and (value == len(omega) or monotonic() >= next_log):
                         logger.info('%s', message)
                         next_log = monotonic() + 30
 
+            cached: SpotImageSeries | None
             try:
                 if canceled and canceled():
                     raise _FitCanceled
-                if (canceled is not None and view.can_index
+                if saved is not None:
+                    cached = SpotImageSeries(view, *saved)
+                    cached.integer_dtype = view.dtype
+                    detail = f'{name} · Reused detector index for {len(view):,} frames'
+                    activity(detail, progress=(len(view), len(view), 'frame'))
+                    logger.info('%s', detail)
+                elif (canceled is not None and view.can_index
                         and type(view.frame_cache) is FrameCacheImageSeriesAdapter
                         and isinstance(view.frame_cache._fname, (str, os.PathLike))):
                     report('Starting detector reader')
-                    cached = _interruptible_index(omega, threshold, enabled, scratch, report, canceled)
+                    cached = _interruptible_index(omega, threshold, build, scratch, report, canceled)
                 else:
-                    cached = _prepare_index(view, threshold, enabled, scratch, report, canceled)
+                    cached = _prepare_index(view, threshold, build, scratch, report, canceled)
             except _FitCanceled:
                 yield None
                 return
@@ -690,4 +777,13 @@ def foreground_cache(
                 stack.callback(cached.close)
             else:
                 activity(f'{name} · Using original detector frames', progress=(0, 0, ''))
+        if shared is not None and not shared.indices:
+            # Eager integer indices contain every stored count. Each study applies
+            # its own intensity threshold and detector geometry during measurement.
+            indices = {name: (index.path, index.offsets) for name, omega in result.items()
+                       if isinstance(index := omega._adapter, SpotImageSeries)}
+            if len(indices) == len(series):
+                shared.indices = indices
+                shared.callback(indices.clear)
+                shared.enter_context(files.pop_all())
         yield result

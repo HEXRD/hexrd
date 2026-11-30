@@ -227,6 +227,76 @@ def test_cancelled_map_write_preserves_existing_archive(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [path]
 
 
+@pytest.mark.parametrize('failure', [None, 'map', 'clustering', 'archive'])
+def test_publish_index_after_concurrent_writers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                failure: str | None) -> None:
+    from threading import Event
+    from hexrd.hedm import eta_omega, find_orientations as fo, workflow
+
+    output = tmp_path / 'results'
+    output.mkdir()
+    archive, grains, accepted = (output / name for name in ('scores.npz', 'grains.out', 'accepted.dat'))
+    for path in (archive, grains, accepted):
+        path.write_bytes(b'previous run')
+    experiment = SimpleNamespace(analysis_dir=str(output), scored_orientations_file=archive,
+        accepted_orientations_file=accepted, max_workers=2, active_material=SimpleNamespace(dmin=1.),
+        find_orientations=SimpleNamespace(direct_search=None, orientation_maps=SimpleNamespace(eta_step=1.)),
+        eta_ome_maps_file=str(tmp_path / 'map.npz'), quaternion_grid_file=None)
+    q = np.array([[1., 0., 0., 0.]]).T
+    scores = np.array([.95])
+    for name in ('_validate_planar_detectors', 'load_plane_data'):
+        monkeypatch.setattr(fo, name, lambda *a, **k: None)
+    monkeypatch.setattr(eta_omega, 'build_eta_omega_maps', lambda *a: SimpleNamespace(ring_maps=scores))
+    monkeypatch.setattr(fo, 'generate_trial_orientations', lambda *a: q)
+    monkeypatch.setattr(fo, 'select_min_samples', lambda *a: 1)
+    saving_map, scoring, writing, clustering = (Event() for _ in range(4))
+    save = fo._save_scores
+
+    def write_map(maps, path, *args) -> None:
+        saving_map.set()
+        assert scoring.wait(5)
+        if failure == 'map':
+            raise OSError('map')
+        Path(path).write_bytes(b'map')
+
+    def score(*args) -> np.ndarray:
+        scoring.set()
+        assert saving_map.wait(5)
+        return scores
+
+    def write(path: Path, trials: np.ndarray, values: np.ndarray) -> None:
+        writing.set()
+        assert clustering.wait(5)
+        if failure == 'archive':
+            raise OSError('archive')
+        save(path, trials, values)
+
+    def cluster(*args, **kwargs) -> np.ndarray:
+        clustering.set()
+        assert writing.wait(5)
+        assert archive.read_bytes() == b'previous run'
+        if failure == 'clustering':
+            raise ValueError('clustering')
+        return q
+
+    monkeypatch.setattr(fo, '_save_scores', write)
+    monkeypatch.setattr(fo, 'cluster_grains', cluster)
+    monkeypatch.setattr(eta_omega, '_save_eta_omega_maps', write_map)
+    monkeypatch.setattr(fo, 'score_orientations', score)
+    if failure:
+        with pytest.raises((OSError, ValueError), match=failure):
+            workflow.index(experiment, clean=True)
+        assert all(p.read_bytes() == b'previous run' for p in (archive, grains, accepted))
+    else:
+        workflow.index(experiment, clean=True)
+        with np.load(archive) as saved:
+            np.testing.assert_array_equal(saved['test_quaternions'], q)
+            np.testing.assert_array_equal(saved['score'], scores)
+        np.testing.assert_array_equal(np.loadtxt(accepted), q[:, 0])
+        assert np.loadtxt(grains).shape == (21,)
+    assert set(output.iterdir()) == {archive, grains, accepted}
+
+
 @pytest.fixture(autouse=True)
 def isolate_workflow_cache(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))

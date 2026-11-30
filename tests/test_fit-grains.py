@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -65,6 +66,29 @@ def test_fit_grains(
     np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)
 
 
+def test_single_ruby_saturated_spots(single_ge_include_path: Path, tmp_path: Path) -> None:
+    from hexrd.hedm._fit_images import SpotImageSeries, foreground_cache
+    from hexrd.hedm.fitgrains import load_fit_material, prepare_fit_grains
+    from hexrd.hedm.grain_data import grains_from_orientations
+
+    experiment = HedmExperiment(str(single_ge_include_path / 'cstudy.yml'), study=19,
+                                working_dir=str(single_ge_include_path))
+    experiment.analysis_dir = str(tmp_path)
+    context = prepare_fit_grains(experiment, load_fit_material(experiment), write_spots_files=False)
+    # Fresh indexing seed for d1p60-sf10. Only four first-pass spots survive saturation.
+    q = np.array([.7622023776640213, .3062992412002135, -.4572780792255449, .34077128485728103])
+    seed = grains_from_orientations(q[:, None])[0, 3:15]
+    tol = context.settings.tolerance.iterations()[0]
+    raw, _ = context.extract(0, seed, tol, return_records=False)
+    with foreground_cache(context.image_series, context.settings.require_threshold(), False) as images:
+        assert images is not None and isinstance(images['GE']._adapter, SpotImageSeries)
+        indexed, _ = replace(context, image_series=images).extract(0, seed, tol, return_records=False)
+    assert raw.detected_count == indexed.detected_count == 27
+    assert raw.count == indexed.count == 4
+    np.testing.assert_array_equal(raw.panels['GE'].hkls, indexed.panels['GE'].hkls)
+    np.testing.assert_array_equal(raw.panels['GE'].xyo, indexed.panels['GE'].xyo)
+
+
 @pytest.mark.parametrize('workers', [1, 2])
 def test_fit_grains_noncontiguous_ids(
     load_ruby: Callable[..., HedmExperiment],
@@ -72,6 +96,8 @@ def test_fit_grains_noncontiguous_ids(
     workers: int,
     test_data_dir: Path,
 ) -> None:
+    from hexrd.core.instrument import GrainDataWriter
+
     # The 1.00 Å study uses the same frames and both tolerance passes with fewer HKLs.
     experiment = load_ruby('cstudy.yml', study=2)
     experiment.max_workers = workers
@@ -82,10 +108,12 @@ def test_fit_grains_noncontiguous_ids(
 
     expected = np.loadtxt(test_data_dir / 'fit_grains_pipeline/ruby_d1p00.txt')
     for selection, grain_ids in ((None, [7, 3]), ([3], [3]), ([3, 7, 3], [7, 3])):
+        rows = []
         results = fit_grains(
-            experiment, table.copy(), ids_to_refine=selection, write_spots_files=False
+            experiment, table.copy(), ids_to_refine=selection, write_spots_files=False, on_grain_row=rows.append,
         )
         assert [row[0] for row in results] == grain_ids
+        np.testing.assert_array_equal(rows, [GrainDataWriter.grain_row(*fit) for fit in results])
         for grain_id, completeness, chisq, parameters in results:
             np.testing.assert_allclose(
                 np.r_[completeness, chisq, parameters], expected[0 if grain_id == 7 else 1],
@@ -175,6 +203,10 @@ def test_cli_initialization_profile_and_overwrite(
     experiment.studies = []
     experiment.analysis_dir = str(tmp_path)
     experiment.config['new_file_placement'] = True
+    if initial_source == 'indexing':
+        # The single-GE example uses this legacy layout in a fresh working directory.
+        experiment.config.update(working_dir=str(tmp_path), new_file_placement=False)
+        experiment.analysis_name = 'ruby/scan-0'
     initial = np.loadtxt(grains_reference_file_path, ndmin=2)
     estimate = tmp_path / 'estimate.out'
     np.savetxt(estimate, initial)

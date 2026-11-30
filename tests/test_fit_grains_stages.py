@@ -7,6 +7,7 @@ import multiprocessing as mp
 import os
 from pathlib import Path
 import signal
+import sys
 from time import sleep
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -64,6 +65,32 @@ def spots(n: int = 14) -> fg.SpotResults:
     }
 
 
+@pytest.mark.parametrize('distorted', [False, True])
+def test_fit_material_detector_cutoff(distorted: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hexrd.core.distortion.ge_41rt import GE_41RT
+    from hexrd.core.instrument import PlanarDetector
+
+    panel = PlanarDetector(rows=19, cols=31, tilt=np.array([.1, .2, -.1]),
+                           tvec=np.array([1., -2., -95.]),
+                           distortion=GE_41RT([.1, .05, .02, 2., 2., 2.]) if distorted else None)
+    instrument = MagicMock(spec=HEDMInstrument)
+    instrument.detectors = {'panel': panel}
+    limit = fg.max_tth(instrument)
+    full = MagicMock(wraps=fg.max_tth)
+    monkeypatch.setattr(fg, 'max_tth', full)
+    planes = MagicMock(spec=PlaneData)
+    for factors, calls in (([.4, .9], 0), ([.4, 1.], 1), ([.4, 1.1], 2)):
+        angles = limit * np.array(factors)
+        planes.getTTh.return_value = angles
+        cutoff = fg._fit_tth_limit(instrument, planes)
+        planes.getTTh.assert_called_with(allHKLs=True)
+        np.testing.assert_array_equal(angles > cutoff, angles > limit)
+        assert full.call_count == calls
+
+    monkeypatch.setattr(panel, 'pixel_angles', lambda: (np.array([.01]), np.array([0.])))
+    assert fg._fit_tth_limit(instrument, planes) == .01
+
+
 @pytest.mark.parametrize(
     'selection, expected', [(None, [9, 2]), ([2, 9], [9, 2]), ([], [])]
 )
@@ -98,12 +125,18 @@ def test_invalid_grain_inputs(
 
 
 def test_empty_selection_does_not_load_data() -> None:
+    from contextlib import closing
+    from hexrd.hedm._progress import Dashboard
+
     experiment = MagicMock()
-    for extra in (False, True):
-        result = fg.fit_grains(
-            experiment, np.zeros((0, 15)), return_pull_spots_data=extra
-        )
-        assert result == (([], {}) if extra else [])
+    with closing(Dashboard(fitting=True)) as dashboard:
+        dashboard.start()
+        for extra in (False, True):
+            result = fg.fit_grains(experiment, np.zeros((0, 15)), return_pull_spots_data=extra)
+            assert result == (([], {}) if extra else [])
+        for name in ('Detector images', 'Predict reflections', 'Fit grains'):
+            item = dashboard.stages[name]
+            assert item.status == 'skipped' and item.started == item.elapsed == 0
     assert not experiment.mock_calls
 
 
@@ -261,6 +294,56 @@ def test_refit_thresholds(context) -> None:
     assert filtered.completeness == 1.0 and filtered.detected_count == 3
 
 
+@pytest.mark.parametrize('failure', [None, 'write', 'publish', 'publish without hardlinks'])
+def test_fit_writers_overlap_and_preserve_previous_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None,
+) -> None:
+    from threading import Event
+    from hexrd.core.instrument import GrainDataWriter
+
+    experiment = SimpleNamespace(analysis_dir=str(tmp_path), max_workers=2,
+                                 instrument=SimpleNamespace(detectors={}))
+    params = np.r_[np.zeros(6), np.ones(3), np.zeros(3)]
+    fits = [(17, .9, .2, params), (4, .7, .3, params)]
+    text, binary = tmp_path / 'fit.txt', tmp_path / 'fit.npz'
+    for path in (text, binary):
+        path.write_bytes(b'previous fit')
+    archive_started, row_written = Event(), Event()
+    dump, save, replace_file = GrainDataWriter.dump_row, GrainData.save, Path.replace
+
+    def write_row(writer, row):
+        assert archive_started.wait(5)
+        row_written.set()
+        return dump(writer, row)
+
+    def write_archive(data: GrainData, path: Path) -> None:
+        archive_started.set()
+        assert row_written.wait(5)
+        save(data, path)
+        if failure == 'write':
+            raise OSError('write')
+
+    def publish(path: Path, dest: Path) -> Path:
+        if failure and failure.startswith('publish') and dest == binary and path.name == binary.name:
+            raise OSError(failure)
+        return replace_file(path, dest)
+
+    monkeypatch.setattr(GrainDataWriter, 'dump_row', write_row)
+    monkeypatch.setattr(GrainData, 'save', write_archive)
+    monkeypatch.setattr(Path, 'replace', publish)
+    if failure == 'publish without hardlinks':
+        monkeypatch.setattr(Path, 'hardlink_to', MagicMock(side_effect=OSError('hardlinks unavailable')))
+    if failure:
+        with pytest.raises(OSError, match=failure):
+            fg.write_results(fits, experiment, text.name, 'fit')
+        assert text.read_bytes() == binary.read_bytes() == b'previous fit'
+    else:
+        fg.write_results(fits, experiment, text.name, 'fit')
+        assert GrainData.load(binary).id.tolist() == [17, 4]
+        assert GrainData.from_grains_out(text).id.tolist() == [17, 4]
+    assert set(tmp_path.iterdir()) == {text, binary}
+
+
 @pytest.mark.parametrize('empty', [False, True])
 def test_output_roundtrip(tmp_path, empty: bool) -> None:
     table = grains_from_orientations(np.array([[1.0], [0.0], [0.0], [0.0]]))
@@ -286,11 +369,12 @@ def test_failure_and_cancellation_cleanup(
         pytest.skip('Mock instrument is inherited by fork workers')
     monkeypatch.setattr(fg.constants, 'mp_context', mp.get_context('fork'))
     context.instrument.pull_spots.side_effect = RuntimeError('bad frame')
+    monkeypatch.setattr(fg, 'fit_image_series', lambda *args: context.image_series)
     monkeypatch.setattr(fg, 'prepare_fit_grains', lambda *a, **k: context)
     children = {p.pid for p in mp.active_children()}
     with nullcontext() if cancel else pytest.raises(RuntimeError, match='bad frame'):
         result = fg.fit_grains(
-            SimpleNamespace(max_workers=workers),
+            SimpleNamespace(max_workers=workers, fit_grains=context.settings),
             np.c_[[1, 2], np.zeros((2, 14))],
             check_if_canceled_func=(lambda: True) if cancel else None,
         )
@@ -317,6 +401,7 @@ def test_inflight_worker_loss_or_cancellation(context, monkeypatch, mode: str) -
         pytest.fail('Coordinator hung waiting for a worker')
 
     context.instrument.pull_spots.side_effect = pull
+    monkeypatch.setattr(fg, 'fit_image_series', lambda *args: context.image_series)
     monkeypatch.setattr(fg, 'prepare_fit_grains', lambda *a, **k: context)
     monkeypatch.setattr(fg.constants, 'mp_context', processes)
     previous = signal.signal(signal.SIGALRM, timed_out)
@@ -324,13 +409,59 @@ def test_inflight_worker_loss_or_cancellation(context, monkeypatch, mode: str) -
     try:
         with nullcontext() if mode == 'cancel' else pytest.raises(BrokenProcessPool):
             assert fg.fit_grains(
-                SimpleNamespace(max_workers=2), np.c_[[1, 2], np.zeros((2, 14))],
+                SimpleNamespace(max_workers=2, fit_grains=context.settings), np.c_[[1, 2], np.zeros((2, 14))],
                 check_if_canceled_func=started.is_set if mode != 'headless' else None,
             ) is None
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous)
     assert {p.pid for p in mp.active_children()} == children
+
+
+class _StudyProbe(SimpleNamespace):
+    def extract(self, grain_id: int, *args: object) -> tuple[fg.GrainObservations, None]:
+        from ctypes import CDLL
+
+        os.write(2, f'worker {os.getpid()} grain {grain_id}\n'.encode())
+        CDLL('ucrtbase' if sys.platform == 'win32' else None).printf(f'buffered {grain_id}'.encode())
+        if grain_id == 3:
+            Path(self.analysis_dir, 'running').touch()
+            sleep(15)
+            raise AssertionError('The active study was not interrupted')
+        return fg.GrainObservations({}, 0, 1), None
+
+
+def test_sweep_worker_reuse_logs_and_cancellation(tmp_path: Path, context: fg.FitGrainsContext) -> None:
+    scan = fg.SpotImageSeries(None, '', np.zeros(1, dtype=int))
+    probe = _StudyProbe(image_series={'det': SimpleNamespace(_adapter=scan)}, settings=context.settings,
+                        analysis_dir=tmp_path, return_pull_spots_data=False, prepare_output_row=False)
+    children = {p.pid for p in mp.active_children()}
+    with fg.FitGrainsSession() as session:
+        pid = session.worker().submit(os.getpid).result(timeout=15)
+        for grain_id in (1, 2, 3):
+            log = tmp_path / f'study-{grain_id}.log'
+            token = fg.study_log.set((str(log), ('stdout', 'stderr')))
+            table = np.zeros((1, 15))
+            table[0, 0] = grain_id
+            try:
+                with fg._fit_rows(table, probe, 1, (tmp_path / 'running').exists,
+                                  mp.get_context('spawn'), session=session) as fits:
+                    assert fits is not None
+                    assert [row.grain_id for row in fits] == ([grain_id] if grain_id < 3 else [])
+            finally:
+                fg.study_log.reset(token)
+            contents = log.read_text()
+            assert f'worker {pid} grain {grain_id}\n' in contents and contents.count('worker ') == 1
+            assert ('RuntimeWarning: Not enough valid reflections' in contents) == (grain_id < 3)
+            if grain_id < 3:
+                assert f'buffered {grain_id}' in contents
+        assert {p.pid for p in mp.active_children()} == children
+        # Some instrument plugins carry locks that can only be transferred at spawn.
+        probe.lock = mp.get_context('spawn').Lock()
+        table[0, 0] = 4
+        with fg._fit_rows(table, probe, 1, lambda: False, mp.get_context('spawn'), session=session) as fits:
+            assert fits is not None and [row.grain_id for row in fits] == [4]
+        assert {p.pid for p in mp.active_children()} == children
 
 
 def test_columnar_spots_match_records_and_text(context: fg.FitGrainsContext, tmp_path: Path) -> None:
