@@ -8,5 +8,6 @@ Contents:
    :maxdepth: 1
 
    cake-data
+   calibration-fit-report
    transforms
    GrainData
