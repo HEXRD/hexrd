@@ -1,244 +1,47 @@
-# tests for angles_to_gvec
-# Written by Oscar Villellas
+"""Detector projection for scalar reflections, batches and rotated lab frames."""
 
-from __future__ import absolute_import
-
-from collections import namedtuple
-
-import pytest
+import json
+from pathlib import Path
 
 import numpy as np
-from numpy.testing import assert_allclose
-
-from common import convert_axis_angle_to_rmat
+import pytest
 
 from hexrd.core.transforms.xfcapi import gvec_to_xy
+from transforms.common import convert_axis_angle_to_rmat
 
-
-# gvec_to_xy intersects vectors from crystal position with the detector plane.
-#
-# gvec_to_xy is always vectorized on gvecs. It can be used with either a single
-# SAMPLE rotation matrix for all gvecs, or with a SAMPLE rotation matrix per
-# gvec. Both cases should be exercised.
-
-# LabSetup specifies the lab related transforms. That is, detector positions
-# as well as beam orientation.
-Experiment = namedtuple(
-    'Experiment',
-    [
-        'rtol',
-        'gvec_c',
-        'rmat_d',
-        'rmat_s',
-        'rmat_c',
-        'tvec_d',
-        'tvec_s',
-        'tvec_c',
-        'result',
-    ],
-)
+Projection = tuple[dict[str, np.ndarray], np.ndarray]
 
 
 @pytest.fixture(scope='module')
-def experiment():
-    '''
-    Note this fixture is data is actually extracted from some test runs. They
-    are assumed to be correct, but no actual hard checking has been done.
-    This is just a subset. It should be enough to exercise the gvec_to_xy
-    function with different vector/scalar arrangements
-    '''
-    yield Experiment(
-        rtol=1e-6,
-        gvec_c=np.array(
-            [
-                [0.57735027, 0.57735028, 0.57735027],
-                [0.57735027, -0.57735027, 0.57735028],
-                [0.57735027, -0.57735028, -0.57735026],
-                [0.57735028, 0.57735027, -0.57735027],
-            ]
-        ),
-        rmat_d=np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
-        rmat_s=np.array(
-            [
-                [
-                    [0.77029942, 0.0, 0.63768237],
-                    [0.0, 1.0, -0.0],
-                    [-0.63768237, 0.0, 0.77029942],
-                ],
-                [
-                    [0.97986016, 0.0, -0.19968493],
-                    [-0.0, 1.0, -0.0],
-                    [0.19968493, 0.0, 0.97986016],
-                ],
-                [
-                    [0.30523954, 0.0, -0.9522756],
-                    [-0.0, 1.0, -0.0],
-                    [0.9522756, 0.0, 0.30523954],
-                ],
-                [
-                    [0.73506994, 0.0, -0.67799129],
-                    [-0.0, 1.0, -0.0],
-                    [0.67799129, 0.0, 0.73506994],
-                ],
-            ]
-        ),
-        rmat_c=np.array(
-            [
-                [0.91734473, -0.08166131, 0.38962815],
-                [0.31547749, 0.74606417, -0.58639766],
-                [-0.24280159, 0.66084771, 0.71016033],
-            ]
-        ),
-        tvec_d=np.array([0.0, 1.5, -5.0]),
-        tvec_s=np.array([0.0, 0.0, 0.0]),
-        tvec_c=np.array([-0.25, -0.25, -0.25]),
-        result=np.array(
-            [
-                [0.13349048, -1.61131393],
-                [0.19186549, -2.03119741],
-                [0.63614123, -1.70709656],
-                [0.12934705, -1.29999638],
-            ]
-        ),
-    )
+def projections(test_data_dir: Path) -> list[Projection]:
+    with (test_data_dir / 'gvec_to_xy.json').open() as stream:
+        cases = json.load(stream)
+    return [
+        ({k: np.asarray(v) for k, v in case['input'].items()}, np.asarray(case['output']))
+        for case in cases
+    ]
 
 
-def test_scalar(experiment):
-    '''A simple call using all scalar arguments'''
-    result = gvec_to_xy(
-        experiment.gvec_c[0],
-        experiment.rmat_d,
-        experiment.rmat_s[0],
-        experiment.rmat_c,
-        experiment.tvec_d,
-        experiment.tvec_s,
-        experiment.tvec_c,
-    )
-    assert_allclose(result, experiment.result[0], rtol=experiment.rtol)
+@pytest.mark.parametrize('rotated', [False, True], ids=['lab', 'rotated_lab'])
+def test_detector_coordinates(projections: list[Projection], rotated: bool) -> None:
+    rot = convert_axis_angle_to_rmat(np.array([0.5, 0.2, 0.6]), 1.0)
+    for geometry, expected in projections:
+        if rotated:
+            # Only the detector, sample and incident beam are relative to the lab.
+            geometry = dict(geometry, beam_vec=np.array([0.0, 0.0, -1.0]))
+            for key in ('rmat_d', 'rmat_s', 'tvec_d', 'tvec_s', 'beam_vec'):
+                geometry[key] = rot @ geometry[key]
+        np.testing.assert_allclose(gvec_to_xy(**geometry), expected, rtol=1e-6)
 
 
-def test_vector_c(experiment):
-    '''a call using a vector of gvec_c and a single rmat_s. Result should be
-    equivalent to multiple calls for each vector'''
-    result = gvec_to_xy(
-        experiment.gvec_c,
-        experiment.rmat_d,
-        experiment.rmat_s[0],
-        experiment.rmat_c,
-        experiment.tvec_d,
-        experiment.tvec_s,
-        experiment.tvec_c,
-    )
-
-    results = []
-    for gvec_c in experiment.gvec_c:
-        results.append(
-            gvec_to_xy(
-                gvec_c,
-                experiment.rmat_d,
-                experiment.rmat_s[0],
-                experiment.rmat_c,
-                experiment.tvec_d,
-                experiment.tvec_s,
-                experiment.tvec_c,
-            )
-        )
-
-    assert_allclose(result, results, rtol=experiment.rtol)
-
-
-def test_vector_cs(experiment):
-    '''a call using a vector of gvec_c and a vector of rmat_s. Result should be
-    equivalent to multiple calls for each vector and matrix pair'''
-    result = gvec_to_xy(
-        experiment.gvec_c,
-        experiment.rmat_d,
-        experiment.rmat_s,
-        experiment.rmat_c,
-        experiment.tvec_d,
-        experiment.tvec_s,
-        experiment.tvec_c,
-    )
-
-    results = []
-    for gvec_c, rmat_s in zip(experiment.gvec_c, experiment.rmat_s):
-        results.append(
-            gvec_to_xy(
-                gvec_c,
-                experiment.rmat_d,
-                rmat_s,
-                experiment.rmat_c,
-                experiment.tvec_d,
-                experiment.tvec_s,
-                experiment.tvec_c,
-            )
-        )
-
-    assert_allclose(result, results, rtol=experiment.rtol)
-
-
-def test_vector(experiment):
-    '''A simple call using vector arguments for gvec_c and rmat_s, based on the
-    results of the experiment'''
-    result = gvec_to_xy(
-        experiment.gvec_c,
-        experiment.rmat_d,
-        experiment.rmat_s,
-        experiment.rmat_c,
-        experiment.tvec_d,
-        experiment.tvec_s,
-        experiment.tvec_c,
-    )
-    assert_allclose(result, experiment.result, rtol=experiment.rtol)
-
-
-def test_rotated_scalar(experiment):
-    '''A simple call using all scalar arguments'''
-    experiment_rot = convert_axis_angle_to_rmat(np.r_[0.5, 0.2, 0.6], 1.0)
-
-    gvec_c = experiment.gvec_c  # gvec_c are relative to the crystal frame
-    rmat_d = experiment_rot @ experiment.rmat_d
-    rmat_s = experiment_rot @ experiment.rmat_s
-    rmat_c = experiment.rmat_c  # rMat_c is in sample frame
-    tvec_d = experiment_rot @ experiment.tvec_d
-    tvec_s = experiment_rot @ experiment.tvec_s
-    tvec_c = experiment.tvec_c  # tvec_c is relative to sample frame
-    beam = experiment_rot @ np.r_[0.0, 0.0, -1.0]
-
-    result = gvec_to_xy(
-        gvec_c[0],
-        rmat_d,
-        rmat_s[0],
-        rmat_c,
-        tvec_d,
-        tvec_s,
-        tvec_c,
-        beam_vec=beam,
-    )
-
-    assert_allclose(result, experiment.result[0], rtol=experiment.rtol)
-
-
-def test_rotated_vector(experiment):
-    '''Rotating the LAB frame and all associated experiment values should not
-    affect the results. As some of the rotations are relative to other
-    rotations, not everything should need to be rotated.
-
-    This serves as a test for non-standard beam vector as well'''
-    # note: rotation is  arbitrary...
-    experiment_rot = convert_axis_angle_to_rmat(np.r_[0.5, 0.2, 0.6], 1.0)
-
-    gvec_c = experiment.gvec_c  # gvec_c are relative to the crystal frame
-    rmat_d = experiment_rot @ experiment.rmat_d
-    rmat_s = experiment_rot @ experiment.rmat_s
-    rmat_c = experiment.rmat_c  # rMat_c is in sample frame
-    tvec_d = experiment_rot @ experiment.tvec_d
-    tvec_s = experiment_rot @ experiment.tvec_s
-    tvec_c = experiment.tvec_c  # tvec_c is relative to sample frame
-    beam = experiment_rot @ np.r_[0.0, 0.0, -1.0]
-
-    result = gvec_to_xy(
-        gvec_c, rmat_d, rmat_s, rmat_c, tvec_d, tvec_s, tvec_c, beam_vec=beam
-    )
-
-    assert_allclose(result, experiment.result, rtol=experiment.rtol)
+@pytest.mark.parametrize('shared', [True, False], ids=['shared_rotation', 'per_reflection_rotation'])
+def test_batched_projection_matches_scalar(projections: list[Projection], shared: bool) -> None:
+    geometry = next(inputs for inputs, _ in projections if inputs['rmat_s'].ndim == 3)
+    vectors, matrices = geometry['gvec_c'], geometry['rmat_s']
+    batch = gvec_to_xy(**(geometry | {'rmat_s': matrices[0] if shared else matrices}))
+    expected = [
+        gvec_to_xy(gvec, geometry['rmat_d'], matrices[0] if shared else rmat,
+                   geometry['rmat_c'], geometry['tvec_d'], geometry['tvec_s'], geometry['tvec_c'])
+        for gvec, rmat in zip(vectors, matrices, strict=True)
+    ]
+    np.testing.assert_allclose(batch, expected, rtol=1e-6)

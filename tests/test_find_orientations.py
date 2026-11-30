@@ -417,6 +417,27 @@ def test_prepared_fibers_match_discrete_fiber(symmetry, divisions, b_matrix):
                                           matrixutil.uniqueVectors(expected))
 
 
+@pytest.mark.parametrize('antipodal', [False, True])
+def test_fiber_samples_one_turn_about_the_crystal_normal(antipodal: bool) -> None:
+    """Check the fiber geometry independently of HEXRD's quaternion operations."""
+    from scipy.spatial.transform import Rotation
+    from hexrd.core.rotations import discreteFiber
+
+    hkl = np.array([1., -2., 1.])
+    basis = np.array([[0.2, 0.03, -0.07], [0., 0.3, 0.04], [0., 0., 0.4]])
+    normal = basis @ hkl
+    normal /= np.linalg.norm(normal)
+    sample = -normal if antipodal else np.array([0.6, 0., 0.8])
+    count = 24
+    quats, = discreteFiber(hkl, sample, B=basis, ndiv=count)
+    poses = Rotation.from_quat(np.roll(quats.T, -1, axis=1))
+    np.testing.assert_allclose(poses.apply(normal), np.tile(sample, (count, 1)), atol=2e-14)
+    # Include the last step back to the first orientation to check closure and order.
+    steps = poses.inv() * poses[np.roll(np.arange(count), -1)]
+    np.testing.assert_allclose(steps.as_rotvec(), np.tile(2 * np.pi / count * normal, (count, 1)),
+                               atol=2e-14)
+
+
 @pytest.mark.parametrize('n', [0, 1, 3, 5, 8])
 def test_native_fiber_reduction_tails_and_views(n):
     from hexrd.core import rotations, matrixutil
