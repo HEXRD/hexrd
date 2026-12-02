@@ -1,17 +1,13 @@
-import logging
-
 import numpy as np
 from scipy.ndimage import gaussian_filter1d
 
 from hexrd.constants import (
-    ATOM_WEIGHTS_DICT,
     fNT,
     frel,
     fwhm_to_sigma,
     ptableinverse,
     scatfac,
 )
-from hexrd.core.material.utils import calculate_incoherent_scattering_factor
 from hexrd.powder.wppf.phase import (
     Material_Rietveld,
     Phases_Rietveld,
@@ -22,8 +18,6 @@ TDS_MODEL_TYPES = ['warren', 'experimental']
 
 # These are the space group numbers we currently support
 VALID_SGNUMS = [225, 229]
-
-logger = logging.getLogger(__name__)
 
 
 def check_model_type(model: str):
@@ -50,6 +44,9 @@ class TDS_material:
                     only those space groups will be supported for now. Further
                     development is needed to get the correct models for other
                     symmetries.
+
+                    Incoherent (Compton) scattering is not part of this model.
+                    It is computed separately in hexrd.powder.wppf.incoherent.
 
 
     Attributes
@@ -95,7 +92,6 @@ class TDS_material:
         scale: float = 1.0,
         shift: float = 0.0,
         smoothing: float | None = None,
-        include_compton: bool = True,
     ):
         check_model_type(model_type)
         self.model_type = model_type
@@ -107,9 +103,7 @@ class TDS_material:
         self.scale = 1.0 if scale is None else scale
         self.shift = 0.0 if shift is None else shift
         self.smoothing = smoothing
-        self.only_compton = False
 
-        self.include_compton = include_compton
         self.validate()
 
     def validate(self):
@@ -121,13 +115,8 @@ class TDS_material:
                 msg = 'specify material as Material_Rietveld class'
                 raise ValueError(msg)
             if self.mat.sgnum not in VALID_SGNUMS:
-                # msg = (
-                #     'only FCC and BCC crystals are supported at the moment. '
-                #     'Only incoherent scattering will be computed.'
-                # )
-                # logger.warning(msg)
-                self.include_compton = True
-                self.only_compton = True
+                msg = 'only FCC and BCC crystals are supported at the moment.'
+                raise ValueError(msg)
 
             if self.wavelength is None:
                 msg = 'wavelength has to be specified for warren model'
@@ -150,7 +139,7 @@ class TDS_material:
         y[~mask] = 0.0
         return y
 
-    def formfactor(self, q: np.ndarray) -> dict[str, np.ndarray]:
+    def formfactor(self, q: np.ndarray) -> dict[int, np.ndarray]:
         """this function returns the form factors scaled by the number
         of atoms in the unit cell to have it on the same footing as
         the coherent bragg scattering intensities
@@ -161,37 +150,50 @@ class TDS_material:
         "nat" factor!
 
         The powder diffraction is per unit cell and TDS is per Brillouin zone with is
-        one atom always. so make sure they both are per unit cell quantities\
+        one atom always. so make sure they both are per unit cell quantities
+
+        The number of atoms on each site is numat * occupancy, i.e. the
+        number of atoms actually present, which are the ones that vibrate.
+        The result is keyed by the asymmetric site index, so that two sites
+        with the same element (possibly with different U) both contribute.
         """
         s = (q / 4 / np.pi) ** 2
 
         f_anomalous_data = self.mat.f_anomalous_data
         f_anomalous_data_sizes = self.mat.f_anomalous_data_sizes
+        # read every call so refined occupancies are picked up
+        occupancy = self.mat.atom_pos[:, 3]
 
         formfact = {}
-        for i, (a, nat) in enumerate(zip(self.mat.atom_type, self.mat.numat)):
+        for i, (a, nat, occ) in enumerate(
+            zip(self.mat.atom_type, self.mat.numat, occupancy)
+        ):
             k = ptableinverse[a]
-            formfact[k] = np.zeros_like(s)
+            formfact[i] = np.zeros_like(s)
             scattering_factor_k = np.array(scatfac[k])[None, :]
             fNT_k = np.array([fNT[k]])
             frel_k = np.array([frel[k]])
             for ii, ss in enumerate(s):
-                formfact[k][ii] = nat * (
-                    np.squeeze(
-                        np.abs(
-                            _calcxrayformfactor(
-                                self.mat.wavelength,
-                                ss,
-                                np.array([a]),
-                                scattering_factor_k,
-                                fNT_k,
-                                frel_k,
-                                f_anomalous_data[i : i + 1],
-                                f_anomalous_data_sizes[i : i + 1],
+                formfact[i][ii] = (
+                    nat
+                    * occ
+                    * (
+                        np.squeeze(
+                            np.abs(
+                                _calcxrayformfactor(
+                                    self.mat.wavelength,
+                                    ss,
+                                    np.array([a]),
+                                    scattering_factor_k,
+                                    fNT_k,
+                                    frel_k,
+                                    f_anomalous_data[i : i + 1],
+                                    f_anomalous_data_sizes[i : i + 1],
+                                )
                             )
                         )
+                        ** 2
                     )
-                    ** 2
                 )
         return formfact
 
@@ -241,7 +243,6 @@ class TDS_material:
         Ms = dict.fromkeys(M)
 
         for k in M.keys():
-            mass = ATOM_WEIGHTS_DICT[k]
             Ms[k] = M[k] * s**2
             exp2M[k] = np.exp(-2 * Ms[k])
 
@@ -269,12 +270,13 @@ class TDS_material:
         return pre * thermal_diffuse
 
     @property
-    def Mdict(self) -> dict[str, float]:
+    def Mdict(self) -> dict[int, float]:
+        """Debye-Waller M/s^2 = 8 pi^2 U for each asymmetric site, keyed
+        by site index (same keys as formfactor)"""
         self._Mdict = {}
         if not self.mat.aniU:
-            for U, a in zip(self.mat.U, self.mat.atom_type):
-                key = ptableinverse[a]
-                self._Mdict[key] = 8.0 * np.pi**2 * U
+            for i, U in enumerate(self.mat.U):
+                self._Mdict[i] = 8.0 * np.pi**2 * U
         else:
             msg = (
                 'at least one atom has an anisotropic debye-waller factor.'
@@ -309,7 +311,6 @@ class TDS_material:
     @property
     def tds_lineout(self) -> np.ndarray:
         if self.model_type == 'experimental':
-            # The measured signal already contains any incoherent part
             lo = self.scale * np.interp(
                 self.tth,
                 self.model_data[:, 0] + self.shift,
@@ -318,12 +319,7 @@ class TDS_material:
                 right=0.0,
             )
         else:
-            if not self.only_compton:
-                lo = self.calcTDS()
-            else:
-                lo = np.zeros_like(self.q)
-            if self.include_compton:
-                lo += self.compton_scattering_intensity
+            lo = self.calcTDS()
         if self.smoothing is not None:
             lo = gaussian_filter1d(lo, self.smoothing)
         return lo
@@ -342,29 +338,6 @@ class TDS_material:
             v = None
 
         self._smoothing = v
-
-    @property
-    def include_compton(self) -> bool:
-        return self._include_compton
-
-    @include_compton.setter
-    def include_compton(self, val: bool) -> None:
-        # make sure val is bool
-        if not isinstance(val, bool):
-            msg = "input is not boolean type"
-            raise RuntimeError(msg)
-        self._include_compton = val
-        self.compton_scattering_intensity = np.zeros_like(self.q)
-
-        # (16 * np.pi**2 / 180) factor from sum rule or Parseval's theorem
-        # this prefactor is needed for intensity conservation. the 180
-        # arises because everything is computed in 2theta in degree units
-        pre = self.mat.vol / self.mat.wavelength**3 * (16 * np.pi**2 / 180)
-        for atype, nat in zip(self.mat.atom_type, self.mat.numat):
-            elem = ptableinverse[atype]
-            self.compton_scattering_intensity += (
-                pre * nat * calculate_incoherent_scattering_factor(elem, self.q)
-            )
 
 
 class TDS:
@@ -387,14 +360,12 @@ class TDS:
         scale: float | None = None,
         shift: float | None = None,
         cagliotti_uvw: list[float] | None = None,
-        include_compton: bool = True,
     ):
         self.model_type = model_type
         self.tth = tth
         self.model_data = model_data
         self.scale = scale
         self.shift = shift
-        self.include_compton = include_compton
 
         self.TDSmodels = {}
         self.cagliotti = cagliotti_uvw
@@ -417,14 +388,13 @@ class TDS:
             "scale": self.scale,
             "shift": self.shift,
             "smoothing": self.smoothing,
-            "include_compton": self.include_compton,
         }
         for pname in self.phases:
             for wavn, lam in self.phases.wavelength.items():
                 matr = self.phases[pname][wavn]
-                # if matr.sgnum not in VALID_SGNUMS:
-                #     # Skip over materials we can't model yet.
-                #     continue
+                if self.model_type == 'warren' and matr.sgnum not in VALID_SGNUMS:
+                    # Skip over materials we can't model yet.
+                    continue
 
                 kwargs = {
                     **kwargs,
