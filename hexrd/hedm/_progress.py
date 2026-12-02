@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from _thread import LockType
 from collections import deque
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stderr, redirect_stdout
 from contextvars import ContextVar, Token
@@ -290,7 +289,7 @@ class Dashboard(logging.Handler):
     """Thread-safe progress shared by the workflow and the terminal app."""
 
     disable = False  # Same progress interface as tqdm.
-    lock: LockType  # logging.Handler creates this when initialized.
+    lock: threading.RLock  # logging.Handler creates this when initialized.
 
     @staticmethod
     def supported(stream: TextIO) -> bool:

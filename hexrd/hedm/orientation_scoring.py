@@ -78,7 +78,8 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
         if (edges.ndim != 1 or not widths.size or not np.all(np.isfinite(edges)) or not np.all(widths > 0)
                 or not np.allclose(widths, np.mean(widths), rtol=1e-5, atol=1e-10)):
             raise ValueError('Scoring requires finite, increasing and uniformly spaced map edges')
-    if np.any((maps.ring_ids < 0) | (maps.ring_ids >= len(plane_data.unexcluded_hkls))):
+    if (maps.ring_ids.ndim != 1 or maps.ring_ids.dtype.kind not in 'iu' or not maps.ring_ids.size
+            or np.any((maps.ring_ids < 0) | (maps.ring_ids >= len(plane_data.unexcluded_hkls)))):
         raise ValueError('Map ring IDs must index the included plane families')
     report_hkls('Scoring', plane_data.unexcluded_hkls[maps.ring_ids])
     if q_fibers.shape[1] == 0:
@@ -183,7 +184,8 @@ def normalize_ranges(starts: np.ndarray, stops: np.ndarray,
     full-circle spans collapse to the window endpoints. Invalid or overlapping
     ranges raise ValueError. Search indices are odd inside a valid span.
     """
-    if not np.all(starts < stops):
+    if (starts.ndim != 1 or starts.shape != stops.shape or not starts.size or not np.isfinite(offset)
+            or not np.all(np.isfinite(starts) & np.isfinite(stops) & (starts < stops))):
         raise ValueError('Invalid angle ranges')
 
     two_pi = 2 * np.pi

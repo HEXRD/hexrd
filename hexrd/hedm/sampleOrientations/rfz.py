@@ -19,22 +19,25 @@ def insideCyclicFZ(ro: np.ndarray, FZorder: int) -> bool:
 
 
 @numba.njit(cache=True, nogil=True)
-def insideDihedralFZ(ro: np.ndarray, FZorder: int) -> bool | None:
-    if abs(ro[3]) >= np.sqrt(3.0):
+def insideDihedralFZ(ro: np.ndarray, FZorder: int) -> bool:
+    if not np.isfinite(ro[3]):
         return False
     x, y, z = ro[:3] * ro[3]
     if not abs(z) <= constants.BP[FZorder - 1]:
         return False
+    if FZorder == 2:
+        return abs(x) <= 1 and abs(y) <= 1
     s = np.sqrt(3.0) / 2
     if FZorder == 3:
-        return abs(s*x + .5*y) <= 1 and abs(s*x - .5*y) <= 1 and abs(y) <= 1
+        # HEXRD's trigonal crystal frame has a twofold axis along x.
+        return abs(.5*x + s*y) <= 1 and abs(.5*x - s*y) <= 1 and abs(x) <= 1
     if FZorder == 4:
         r = 1. / np.sqrt(2.)
         return abs(x) <= 1 and abs(y) <= 1 and r*abs(x+y) <= 1 and r*abs(x-y) <= 1
     if FZorder == 6:
         return (abs(.5*x+s*y) < 1 and abs(s*x+.5*y) < 1 and abs(.5*x-s*y) < 1
                 and abs(s*x-.5*y) < 1 and abs(x) <= 1 and abs(y) <= 1)
-    return None  # Historical order-two membership result.
+    raise ValueError('Dihedral order must be 2, 3, 4 or 6')
 
 
 @numba.njit(cache=True, nogil=True)
@@ -44,7 +47,7 @@ def insideCubicFZ(ro: np.ndarray, kwrd: str) -> bool:
 
 
 @numba.njit(cache=True, nogil=True)
-def insideFZ(ro: np.ndarray, pgnum: int) -> bool | None:
+def insideFZ(ro: np.ndarray, pgnum: int) -> bool:
     kind, order = FZtypeArray[pgnum - 1], FZorderArray[pgnum - 1]
     if kind == 0:
         return True

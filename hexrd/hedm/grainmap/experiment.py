@@ -13,6 +13,7 @@ import yaml
 from hexrd.core import constants, instrument, material, rotations, valunits
 from hexrd.core.distortion.distortionabc import DistortionABC
 from hexrd.core.material.crystallography import PlaneData
+from hexrd.hedm.grain_data import _grain_ids
 
 logger = logging.getLogger(__name__)
 
@@ -67,20 +68,25 @@ def load_near_field_experiment(
     Use experiment.source_rows[i] for the input row of trial i. The second
     return value gives the corresponding grain ID from column zero of grains.out.
     Completeness and chi-squared thresholds are strict. Angular inputs use degrees.
+    Trial offsets are whole spacing steps on each exponential-map axis within the bound, including zero.
     """
     logger.info('Loading Grain Data...')
     grains = np.loadtxt(grain_out_file, ndmin=2)
+    if grains.shape[1] < 6:
+        raise ValueError('Near-field seed tables require at least six columns')
     selected = np.flatnonzero((grains[:, 1] > comp_thresh) & (grains[:, 2] < chi2_thresh))
-    ids = grains[selected, 0]
+    if not np.isfinite(grains[selected, 3:6]).all():
+        raise ValueError('Selected grain orientations must be finite')
+    ids = _grain_ids(grains[selected, 0])
     if not len(ids):
         raise ValueError('No input grains satisfy the near-field selection thresholds')
-    if not np.all(np.isfinite(ids) & (ids == np.floor(ids)) & (ids >= 0) & (ids < 2**53)) or len(np.unique(ids)) != len(ids):
+    if np.any(ids < 0) or len(np.unique(ids)) != len(ids):
         raise ValueError('Selected grains must have unique, nonnegative integer IDs')
     if not np.isfinite([misorientation_bnd, misorientation_spacing]).all() or misorientation_bnd < 0 or misorientation_spacing <= 0:
         raise ValueError('Misorientation bound must be nonnegative and spacing must be positive')
-    bound = misorientation_bnd * np.pi / 180.0
     spacing = misorientation_spacing * np.pi / 180.0
-    points = np.arange(-bound, bound + spacing * 0.999, spacing)
+    steps = int(np.floor(np.nextafter(misorientation_bnd / misorientation_spacing, np.inf)))
+    points = np.arange(-steps, steps + 1) * spacing
     offsets = np.column_stack([axis.ravel() for axis in np.meshgrid(points, points, points)])
     exp_maps = (offsets + grains[selected, 3:6][:, None, :]).reshape(-1, 3)
 
@@ -94,6 +100,8 @@ def load_near_field_experiment(
     if np.shape(ome_range_deg) != (1, 2) or not np.isfinite(ome_range_deg).all() or nframes < 1:
         raise ValueError('Near-field reconstruction requires one finite omega range and a positive frame count')
     start, stop = ome_range_deg[0]
+    if np.shape(beam_stop_parms) != (2,) or not np.isfinite(beam_stop_parms).all() or beam_stop_parms[1] < 0:
+        raise ValueError('Beam stop requires a finite center and nonnegative height in mm')
     if not 0 < stop - start <= 360:
         raise ValueError('Near-field omega range must increase by at most one turn')
     ome_range = [(start * np.pi / 180.0, stop * np.pi / 180.0)]
@@ -131,4 +139,4 @@ def load_near_field_experiment(
         clip_vals=np.array([panel.cols, panel.rows]), bsp=beam_stop_parms,
         beam_vector=instr.beam_vector, eta_vector=instr.eta_vector,
     )
-    return experiment, np.repeat(ids.astype(np.int64), len(offsets))
+    return experiment, np.repeat(ids, len(offsets))

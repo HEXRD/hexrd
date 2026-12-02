@@ -304,6 +304,46 @@ def isolate_workflow_cache(tmp_path, monkeypatch):
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
 
 
+@pytest.mark.parametrize('kind', ['default', 'special'])
+def test_all_point_groups_against_exhaustive_cubochoric_grid(kind: str) -> None:
+    from itertools import product
+    from hexrd.hedm.sampleOrientations import sampleRFZ
+    from hexrd.hedm.sampleOrientations.conversions import cu2ro, ro2qu
+    from hexrd.hedm.sampleOrientations.rfz import insideFZ
+
+    sampler = sampleRFZ(1, kind, 45.)
+    edges = (np.arange(-sampler.cubN, sampler.cubN + 1) + sampler.shift) * sampler.delta
+    rods = [cu2ro(np.asarray(xyz)) for xyz in product(edges, repeat=3) if max(map(abs, xyz)) <= sampler.ap_2]
+    for group in range(1, 33):
+        sampler.pgnum = group
+        expected = np.asarray([ro2qu(r) for r in rods if insideFZ(r, group)]).reshape(-1, 4)
+        np.testing.assert_allclose(sampler.orientations, expected, rtol=0, atol=2e-15)
+    saved = sampler.orientations
+    for name, value in [('pgnum', 0), ('pgnum', 33), ('avg_ang_spacing', .02), ('avg_ang_spacing', 300.)]:
+        with pytest.raises(ValueError):
+            setattr(sampler, name, value)
+        assert sampler.orientations is saved and sampler.pgnum == 32 and sampler.avg_ang_spacing == 45.
+
+
+def test_fundamental_zones_against_crystal_rotations() -> None:
+    from scipy.spatial.transform import Rotation
+    from hexrd.hedm.sampleOrientations.rfz import insideFZ
+
+    rotations = Rotation.random(400, random_state=628)
+    vectors = rotations.as_rotvec()
+    angle = rotations.magnitude()
+    rods = np.column_stack((vectors / angle[:, None], np.tan(angle / 2)))
+    # In the identity zone no crystal-equivalent pose is closer to the identity.
+    groups = (['C1']*2 + ['C2']*3 + ['D2']*3 + ['C4']*3 + ['D4']*4 + ['C3']*2 +
+              ['D3']*3 + ['C6']*3 + ['D6']*4 + ['T', 'T', 'O', 'T', 'O'])
+    for group, name in enumerate(groups, 1):
+        symmetry = Rotation.create_group(name, axis='Y' if name == 'C2' else 'Z')
+        distances = np.stack([(rotations * op).magnitude() for op in symmetry])
+        expected = angle <= distances.min(axis=0) + 1e-13
+        assert expected.any()
+        np.testing.assert_array_equal([insideFZ(rod, group) for rod in rods], expected, err_msg=f'group {group}')
+
+
 def test_direct_grid_matches_fundamental_zone_sampler():
     from hexrd.hedm.experiment import DirectSearch
     from hexrd.hedm.find_orientations import generate_orientation_grid

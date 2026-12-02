@@ -54,6 +54,9 @@ def test_slow_worker_memory_sample_leaves_keyboard_responsive(monkeypatch) -> No
                 await pilot.press('l', 'ctrl+c')
                 assert log.display != initial and dashboard.cancelled.is_set()
                 assert sample.call_count == 1
+            # Either callback can already be queued when Textual unmounts the screen.
+            app.refresh_progress()
+            app._show_memory(10, 100)
         finally:
             release.set()
 

@@ -222,6 +222,8 @@ def _temporary_roi_cache(series: Iterable[Image]) -> Iterator[None]:
 def _map_rings(experiment: HedmExperiment, plane_data: PlaneData) -> tuple[np.ndarray, np.ndarray]:
     """Select ring families and their calibrated two-theta intervals in radians."""
     ring_ids = _resolve_active_rings(experiment.find_orientations.orientation_maps.active_hkls, plane_data)
+    if not ring_ids.size:
+        raise ValueError('No active diffraction rings remain for indexing')
     half = np.radians(experiment.active_material.two_theta_width) / 2
     ring_tths = plane_data.two_thetas[~plane_data.exclusions][ring_ids]
     return ring_ids, np.column_stack([ring_tths - half, ring_tths + half])

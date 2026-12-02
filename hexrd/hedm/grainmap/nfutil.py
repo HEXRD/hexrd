@@ -11,6 +11,7 @@ import contextlib
 import multiprocessing
 import tempfile
 from collections.abc import Callable, Collection, Iterator, Sequence
+from inspect import getfile
 from multiprocessing.pool import Pool
 from typing import Any, Protocol, TypedDict, TypeVar
 import socket
@@ -18,8 +19,10 @@ import socket
 from hexrd.core import constants, material
 from hexrd.core import rotations
 from hexrd.core.transforms import xfcapi
+from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache
 from hexrd.hed.xrdutil import _project_on_detector_plane
 from hexrd.hedm import xrdutil
+from hexrd.hedm._results import staged_results
 from hexrd.hedm.grainmap.volume import output_grain_map as output_grain_map
 from hexrd.hedm.grainmap.experiment import (
     NearFieldExperiment, load_instrument as load_instrument,
@@ -225,24 +228,6 @@ saving_result_handler = _SavingResultHandler
 checking_result_handler = _CheckingResultHandler
 
 
-@numba.njit(nogil=True, cache=True)
-def _anglesToGVec(angs: np.ndarray, rMat_ss: np.ndarray, rMat_c: np.ndarray) -> np.ndarray:
-    """Transform each lab scattering vector to the sample and then crystal frame."""
-    result = np.empty_like(angs)
-    for i in range(len(angs)):
-        cos_theta = np.cos(0.5 * angs[i, 0])
-        gx = cos_theta * np.cos(angs[i, 1])
-        gy = cos_theta * np.sin(angs[i, 1])
-        gz = np.sin(0.5 * angs[i, 0])
-        sample = rMat_ss[i]
-        sx = sample[0, 0] * gx + sample[1, 0] * gy + sample[2, 0] * gz
-        sy = sample[0, 1] * gx + sample[1, 1] * gy + sample[2, 1] * gz
-        sz = sample[0, 2] * gx + sample[1, 2] * gy + sample[2, 2] * gz
-        for j in range(3):
-            result[i, j] = rMat_c[0, j] * sx + rMat_c[1, j] * sy + rMat_c[2, j] * sz
-    return result
-
-
 @numba.njit(inline='always')
 def _detector_pixel(
     point: np.ndarray, base: np.ndarray, inv_deltas: np.ndarray, clip_vals: np.ndarray,
@@ -256,7 +241,7 @@ def _detector_pixel(
 @numba.njit(nogil=True, cache=True)
 def _quant_and_clip_confidence(
     coords: np.ndarray, angles: np.ndarray, image: np.ndarray, base: np.ndarray,
-    inv_deltas: np.ndarray, clip_vals: np.ndarray, bsp: Sequence[float] | np.ndarray,
+    inv_deltas: np.ndarray, clip_vals: np.ndarray, bsp: Sequence[float] | np.ndarray, packed: bool = False,
 ) -> float:
     """Fraction of predicted spots hitting a nonzero pixel, excluding the beam stop.
 
@@ -268,27 +253,44 @@ def _quant_and_clip_confidence(
         if np.abs(coords[i, 1] - bsp[0]) < bsp[1] / 2.0:
             continue
         x, y = _detector_pixel(coords[i], base, inv_deltas, clip_vals)
-        if x < 0 or y >= image.shape[1] or x >= image.shape[2]:
+        column = x // 8 if packed else x
+        if x < 0 or y >= image.shape[1] or column >= image.shape[2]:
             continue
         frame = np.floor((angles[i] - base[2]) * inv_deltas[2])
         if not 0 <= frame < len(image):
             continue
         z = int(frame)
         in_sensor += 1
-        if image[z, y, x]:
+        value = image[z, y, column]
+        if packed:
+            value = int(value) & (128 >> (x % 8))
+        if value:
             matches += 1
 
     return 0 if in_sensor == 0 else float(matches) / float(in_sensor)
 
 
 
-def _cached_stack(path: str | os.PathLike[str], build: Callable[[], np.ndarray]) -> np.ndarray:
-    try:
-        return np.load(path, mmap_mode='r', allow_pickle=False)
-    except Exception:
-        stack = build()
-        np.save(path, stack)
-        return stack
+def _cached_stack(path: str | os.PathLike[str], key: str | None, build: Callable[[], np.ndarray]) -> np.ndarray:
+    """Keep the public NPY readable and bind its contents to the acquisition that produced it."""
+    path = os.fspath(path)
+    if not path.endswith('.npy'):
+        path += '.npy'
+    stamp = path + '.meta.npz'
+    saved = load_array_cache(stamp, key)
+    if saved is not None:
+        try:
+            stack = np.load(path, mmap_mode='r', allow_pickle=False)
+            if isinstance(stack, np.ndarray) and fingerprint({}, arrays=(stack,)) == saved.get('digest'):
+                return stack
+        except (OSError, ValueError, EOFError):
+            pass
+    stack = build()
+    with staged_results(path) as (temporary,):
+        np.save(temporary, stack)
+    if key is not None:
+        save_array_cache(stamp, key, digest=fingerprint({}, arrays=(stack,)))
+    return stack
 
 
 def get_simulate_diffractions(
@@ -298,7 +300,22 @@ def get_simulate_diffractions(
     """Load a cached bit-packed image stack or simulate it from the grain parameters."""
     if controller is None:
         controller = ProcessController()
-    image_stack = _cached_stack(cache_file, lambda: simulate_diffractions(grain_params, experiment, controller))
+    ex = experiment
+    planes = ex.plane_data
+    distortion = ex.distortion
+    # External distortion callbacks can depend on state outside the experiment.
+    builtin = type(distortion).__module__.startswith('hexrd.core.distortion.')
+    key = None if distortion is not None and not builtin else fingerprint(
+        (ex.nframes, ex.nrows, ex.ncols, ex.chi, ex.ome_range, ex.ome_period, planes.wavelength,
+         getattr(distortion, 'maptype', None), getattr(distortion, 'params', None)),
+        arrays=(xrdutil._fetch_hkls_from_planedata(planes), planes.latVecOps['B'], ex.rMat_d,
+                ex.tVec_d, ex.tVec_s, ex.beam_vector, ex.eta_vector, ex.base, ex.inv_deltas, ex.clip_vals,
+                *grain_params),
+        files=(__file__, getfile(xrdutil.rotation_series_angles), getfile(_project_on_detector_plane),
+               rotations.__file__, xfcapi.__file__, xfcapi.cpp_transforms.__file__, xfcapi.transforms_c_api.__file__,
+               *((getfile(type(distortion)),) if builtin else ())),
+        packages=('numpy', 'scipy', 'numba'))
+    image_stack = _cached_stack(cache_file, key, lambda: simulate_diffractions(grain_params, experiment, controller))
     controller.handle_result('image_stack', image_stack)
     return image_stack
 
@@ -339,7 +356,9 @@ def get_dilated_image_stack(
     image_stack: np.ndarray, experiment: _DilationParameters, controller: ProcessController,
     cache_file: str | os.PathLike[str] = 'gold_cubes_dilated.npy',
 ) -> np.ndarray:
-    return _cached_stack(cache_file, lambda: dilate_image_stack(image_stack, experiment, controller))
+    key = fingerprint((experiment.row_dilation, experiment.col_dilation), arrays=(image_stack,),
+                      files=(__file__,), packages=('scikit-image', 'scipy', 'numpy'))
+    return _cached_stack(cache_file, key, lambda: dilate_image_stack(image_stack, experiment, controller))
 
 
 def dilate_image_stack(
@@ -376,30 +395,21 @@ def _write_pixels(
 def get_offset_size(n_coords: int) -> tuple[int, int]:
     if not USE_MPI:
         return 0, n_coords
-    block = n_coords // world_size
-    offset = rank * block
-    return offset, n_coords - offset if rank == world_size - 1 else block
+    start = rank * n_coords // world_size
+    return start, (rank + 1) * n_coords // world_size - start
 
 
-def gather_confidence(controller: ProcessController, confidence: np.ndarray, n_grains: int, n_coords: int) -> None:
-    global_confidence = np.empty(n_grains * n_coords) if rank == 0 else None
-    # Calculate the send buffer sizes
-    coords_per_rank = n_coords // world_size
-    send_counts = np.full(world_size, coords_per_rank * n_grains)
-    send_counts[-1] = (n_coords - (coords_per_rank * (world_size - 1))) * n_grains
-
+def gather_confidence(controller: ProcessController, confidence: np.ndarray, n_grains: int, n_coords: int) -> np.ndarray:
+    counts = np.diff(np.arange(world_size + 1) * n_coords // world_size) * n_grains
+    gathered = np.empty((n_coords, n_grains)) if rank == 0 else None
     if rank == 0:
-        # Time how long it takes to perform the MPI gather
         controller.start('gather_confidence', 1)
-
-    # Transpose so the data will be more easily re-shaped into its final shape
-    # Must be flattened as well so the underlying data is modified...
-    comm.Gatherv(confidence.T.flatten(), (global_confidence, send_counts), root=0)
-    if rank == 0:
+    comm.Gatherv(np.ascontiguousarray(confidence.T), (gathered, counts), root=0)
+    if gathered is not None:
         controller.finish('gather_confidence')
-        assert global_confidence is not None
-        confidence = global_confidence.reshape(n_coords, n_grains).T
+        confidence = gathered.T
         controller.handle_result("confidence", confidence)
+    return confidence
 
 
 def test_orientations(
@@ -407,25 +417,35 @@ def test_orientations(
     controller: ProcessController,
     multiprocessing_start_method: str = 'fork' if hasattr(os, 'fork') else 'spawn',
 ) -> np.ndarray:
-    """Score a (frames, rows, columns) image stack or a uint8 MSB-first packed stack."""
+    """Score dense or MSB-first packed frames. MPI root returns all voxels, other ranks their own columns."""
     shape = (experiment.nframes, experiment.nrows, experiment.ncols)
-    if image_stack.shape != shape:
-        if image_stack.shape != (*shape[:2], (shape[2] + 7) // 8) or image_stack.dtype != np.uint8:
-            raise ValueError(f'Expected near-field image stack {shape} or its bit-packed uint8 equivalent')
-        image_stack = np.unpackbits(image_stack, axis=2, count=shape[2])
+    if image_stack.shape != shape and not (
+            image_stack.dtype == np.uint8 and image_stack.shape == (*shape[:2], (shape[2] + 7) // 8)):
+        raise ValueError(f'Expected near-field image stack {shape} or its bit-packed uint8 equivalent')
+    if image_stack.dtype.kind not in 'biuf' or (image_stack.dtype.kind == 'f' and not np.isfinite(image_stack).all()):
+        raise ValueError('Near-field images must contain finite real intensities')
+    if image_stack.dtype.kind == 'f' or not image_stack.dtype.isnative:
+        image_stack = image_stack != 0
     n_grains = experiment.n_grains
     chunk_size = controller.get_chunk_size()
     ncpus = controller.get_process_count()
-
-    all_angles = evaluate_diffraction_angles(experiment, controller)
-
+    if chunk_size < 1 or ncpus < 1:
+        raise ValueError('Near-field chunk size and worker count must be positive')
+    test_crds = np.asarray(test_crds, dtype=float)
+    if test_crds.ndim != 2 or test_crds.shape[1] != 3 or not np.isfinite(test_crds).all():
+        raise ValueError('Voxel coordinates must be finite (x, y, z) rows')
     n_coords = controller.limit('coords', len(test_crds))
+    if not 0 <= n_coords <= len(test_crds):
+        raise ValueError('Coordinate limit must be between zero and the number of voxels')
+    all_angles = evaluate_diffraction_angles(experiment, controller)
 
     # Reuse per-grain geometry at every candidate voxel.
     subprocess = 'precompute gVec_cs'
     controller.start(subprocess, len(all_angles))
     precomp = []
     rotations_c = np.asarray(experiment.rMat_c).reshape(-1, 3, 3)
+    if len(rotations_c) != n_grains:
+        raise ValueError('Trial orientation count must match the number of crystal rotations')
     for i, angs in enumerate(all_angles):
         rmat_ss = xfcapi.make_sample_rmat(experiment.chi, angs[:, 2])
         gvec_cs = xfcapi.angles_to_gvec(angs, experiment.beam_vector, experiment.eta_vector,
@@ -466,12 +486,9 @@ def test_orientations(
 
     controller.finish(subprocess)
 
-    # Now gather result to rank 0
     if USE_MPI:
-        gather_confidence(controller, confidence, n_grains, n_coords)
-    else:
-        controller.handle_result("confidence", confidence)
-
+        return gather_confidence(controller, confidence, n_grains, n_coords)
+    controller.handle_result("confidence", confidence)
     return confidence
 
 
@@ -512,6 +529,7 @@ def _grand_loop_inner(
     confidence = np.zeros((len(angles), stop - start))
     distort = _inverse_distortion(experiment)
     rotations_c = np.asarray(experiment.rMat_c).reshape(-1, 3, 3)
+    packed = image_stack.shape[2] != experiment.ncols
     for grain, (gvecs, sample_rotations) in enumerate(precomp):
         omegas = angles[grain][:, 2]
         for column, coordinate in enumerate(coords[start:stop]):
@@ -522,7 +540,7 @@ def _grand_loop_inner(
                 xy = distort(xy)
             confidence[grain, column] = _quant_and_clip_confidence(
                 xy, omegas, image_stack, experiment.base, experiment.inv_deltas,
-                experiment.clip_vals, experiment.bsp,
+                experiment.clip_vals, experiment.bsp, packed,
             )
     return slice(start, stop), confidence
 
@@ -609,23 +627,29 @@ def gen_nf_test_grid_tomo(
 
 
 def gen_nf_cleaned_image_stack(
-    data_folder: str, img_nums: Sequence[int], dark: np.ndarray, nrows: int, ncols: int,
+    data_folder: str, img_nums: Sequence[int], dark: float | np.ndarray, nrows: int, ncols: int,
     process_type: str = 'gaussian', process_args: Sequence[float] = (4.5, 5),
     threshold: float = 1.5, ome_dilation_iter: int = 1, stem: str = 'nf_',
     num_digits: int = 5, ext: str = '.tif',
 ) -> np.ndarray:
     stack = np.empty((len(img_nums), nrows, ncols), dtype=bool)
+    if np.ndim(dark) and np.shape(dark) != (nrows, ncols):
+        raise ValueError('Dark image shape must match the detector')
     first, second = process_args[:2]
     for slot, frame in zip(stack, numbered_images(data_folder, img_nums, stem, num_digits, ext)):
-        corrected = frame - dark
+        if frame.shape != (nrows, ncols):
+            raise ValueError('Frame shape must match the dark image')
+        corrected = np.subtract(frame, dark, dtype=float)
         if process_type == 'gaussian':
             smooth = filters.gaussian(corrected, sigma=first)
             closed = img.grey_closing(smooth, size=(int(second), int(second)))
             slot[:] = img.binary_fill_holes(closed > threshold)
         else:
-            eroded = img.binary_erosion(corrected > threshold, iterations=int(first))
-            slot[:] = img.binary_dilation(eroded, iterations=int(second))
-    return img.binary_dilation(stack, iterations=ome_dilation_iter)
+            mask = corrected > threshold
+            if first:
+                mask = img.binary_erosion(mask, iterations=int(first))
+            slot[:] = img.binary_dilation(mask, iterations=int(second)) if second else mask
+    return img.binary_dilation(stack, iterations=ome_dilation_iter) if ome_dilation_iter else stack
 
 
 def process_raw_confidence(

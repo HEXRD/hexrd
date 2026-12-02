@@ -41,7 +41,7 @@ from hexrd.core.material.material_data import Material
 from hexrd.core.utils.concurrent import distribute_tasks
 from hexrd.hedm.experiment import FitGrains, HedmExperiment
 from hexrd.hedm.fitting.grains import GrainFitError, GrainFitProblem, ReflectionData, Reflections, SpotResults
-from hexrd.hedm.grain_data import GrainData as GrainData, GrainFit, GrainRow, write_results as write_results
+from hexrd.hedm.grain_data import GrainData as GrainData, GrainFit, GrainRow, _grain_ids, write_results as write_results
 from hexrd.hedm.spots import GrainPredictions, SpotMeasurements, SpotTable, _omega_step, _panel_series, measure_spots, predict_spots
 
 logger = logging.getLogger(__name__)
@@ -236,9 +236,7 @@ def select_grains(
     table = np.atleast_2d(np.asarray(grains_table, dtype=float))
     if table.ndim != 2 or table.shape[1] < 15:
         raise ValueError('grains_table must have at least 15 columns')
-    ids = table[:, 0]
-    if not np.all(np.isfinite(ids) & (ids == np.floor(ids)) & (abs(ids) < 2**53)):
-        raise ValueError('Grain IDs must be finite integers within the exact range of a float64 table')
+    ids = _grain_ids(table[:, 0])
     grain_ids = set(ids)
     if len(grain_ids) != len(table):
         raise ValueError('Grain IDs in grains_table must be unique')

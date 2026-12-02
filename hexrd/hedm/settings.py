@@ -50,13 +50,13 @@ MaskedEtaBins = Literal['exclude', 'zero']
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
 class OrientationMaps:
-    threshold: float | None
+    threshold: FiniteFloat | None
     active_hkls: Optional[np.ndarray]   # (n, 3) hkl vectors or (n,) master
                                         # hkl IDs; None -> all rings
     eta_step: float                     # degrees
     file: Optional[str]                 # maps cache; None -> default path
     filter_maps: bool                   # subtract each eta column's median
-    filter_fwhm: Optional[float]        # additionally LoG-filter, this FWHM in pixels
+    filter_fwhm: Annotated[float, Field(gt=0, allow_inf_nan=False)] | None  # LoG width in pixels
     masked_eta_bins: MaskedEtaBins = 'exclude'  # coverage for fully buffered on-panel bins
 
     @classmethod
@@ -98,6 +98,8 @@ class SeedSearch:
     def from_dict(cls, d: dict[str, Any], omega_tolerance_deg: float) -> 'SeedSearch':
         # `method` is a one-entry mapping: {name: {kwargs...}}
         method_dict = d.get('method') or {'label': {}}
+        if not isinstance(method_dict, dict) or len(method_dict) != 1:
+            raise ValueError('seed_search.method must specify one peak-finding method')
         (name, kwargs), = method_dict.items()
         seeds = np.atleast_1d(np.asarray(d.get('hkl_seeds', [])))
         if seeds.ndim != 1 or seeds.size and (seeds.dtype.kind not in 'iu' or np.any(seeds < 0)):
@@ -113,6 +115,8 @@ class SeedSearch:
         step = self._fiber_step_degrees
         if step is None or np.radians(step) != self.fiber_step:
             step = np.degrees(self.fiber_step)
+        if not 0 < step <= 360:
+            raise ValueError('fiber_step must be in (0, 360] degrees')
         return int(360.0 / step)
 
 
@@ -147,7 +151,7 @@ class DirectSearch:
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
 class Omega:
-    tolerance: float           # radians
+    tolerance: Annotated[FiniteFloat, Field(ge=0)]  # radians
     period: np.ndarray         # radians
     scoring_range: tuple[FiniteFloat, FiniteFloat] | None = None  # radians, measured span by default
 
@@ -161,7 +165,7 @@ class Omega:
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> 'Omega':
         period = np.radians(d.get('period', [-180.0, 180.0]))
-        if not np.isclose(abs(period[1] - period[0]), 2 * np.pi,
+        if period.shape != (2,) or not np.isclose(abs(period[1] - period[0]), 2 * np.pi,
                           rtol=0, atol=1e-8):
             raise ValueError('omega period range must be 360 degrees')
         span = d.get('scoring_range')
@@ -171,8 +175,8 @@ class Omega:
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
 class Eta:
-    tolerance: float           # radians
-    mask: Optional[float]      # radians
+    tolerance: Annotated[FiniteFloat, Field(ge=0)]  # radians
+    mask: Annotated[float, Field(ge=0, lt=np.pi / 2)] | None  # radians
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> 'Eta':
@@ -194,8 +198,8 @@ class Eta:
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
 class Clustering:
-    radius: float
-    completeness: float
+    radius: Annotated[FiniteFloat, Field(gt=0)]
+    completeness: Annotated[float, Field(ge=0, le=1)]
     algorithm: ClusteringAlgorithm = ClusteringAlgorithm.DBSCAN
 
     @field_validator('algorithm', mode='before')
@@ -215,7 +219,7 @@ class FindOrientations:
     omega: Omega
     eta: Eta
     clustering: Clustering
-    threshold: float
+    threshold: FiniteFloat
     use_quaternion_grid: Optional[str]  # .npy of trial quats; bypasses generation
     direct_search: DirectSearch | None = None
 

@@ -517,7 +517,7 @@ def test_experiment_parses_synthetic_config(synthetic_config):
     assert fo.clustering.completeness == 0.5
 
 
-@pytest.mark.parametrize('bound', [0., 1., 2.])
+@pytest.mark.parametrize('bound', [0., .25, 1., 1.6, 2.])
 def test_near_field_experiment(synthetic_config, ruby_materials_file, monkeypatch, bound):
     from hexrd.core import rotations
     from hexrd.hedm.grainmap import experiment as nf
@@ -541,7 +541,7 @@ def test_near_field_experiment(synthetic_config, ruby_materials_file, monkeypatc
     np.testing.assert_array_equal(experiment.ome_edges, np.arange(5) * (7./4*np.pi/180) + 2*np.pi/180)
     selected = [0, 2] if bound else [0]
     step = np.pi / 180
-    angles = np.arange(-bound * step, bound * step + step * 0.999, step)
+    angles = np.arange(-int(bound), int(bound) + 1) * step
     offsets = np.column_stack([v.ravel() for v in np.meshgrid(angles, angles, angles)])
     expected = np.concatenate([grains[i, 3:6] + offsets for i in selected])
     np.testing.assert_array_equal(experiment.exp_maps, expected)
@@ -553,7 +553,7 @@ def test_near_field_experiment(synthetic_config, ruby_materials_file, monkeypatc
 
 
 def test_near_field_packed_simulation(synthetic_config: Path, ruby_materials_file: str) -> None:
-    from unittest.mock import Mock, call
+    from unittest.mock import Mock, call, patch
     from hexrd.hedm.grainmap import nfutil
 
     directory = synthetic_config.parent
@@ -582,7 +582,16 @@ def test_near_field_packed_simulation(synthetic_config: Path, ruby_materials_fil
     expected[frame, y, x] = True
     assert expected.any()
     np.testing.assert_array_equal(packed, np.packbits(expected, axis=-1))
-    np.testing.assert_array_equal(nfutil.get_simulate_diffractions(grains, exp, path), packed)
+    with patch.object(nfutil, 'simulate_diffractions', side_effect=AssertionError('cache miss')):
+        np.testing.assert_array_equal(nfutil.get_simulate_diffractions(grains, exp, path), packed)
+    changed = grains.copy()
+    changed[:, 3] += 20
+    expected_changed = nfutil.simulate_diffractions(changed, exp, nfutil.ProcessController())
+    assert not np.array_equal(packed, expected_changed)
+    np.testing.assert_array_equal(nfutil.get_simulate_diffractions(changed, exp, path), expected_changed)
+    np.testing.assert_array_equal(np.load(path), expected_changed)
+    np.save(path, np.zeros_like(packed))
+    np.testing.assert_array_equal(nfutil.get_simulate_diffractions(changed, exp, path), expected_changed)
     by_id = {4: grains[0], 9: grains[0]}
     progress = Mock(spec=nfutil.ProgressObserver)
     controller = nfutil.ProcessController(progress_observer=progress)
@@ -591,6 +600,38 @@ def test_near_field_packed_simulation(synthetic_config: Path, ruby_materials_fil
     assert progress.method_calls == [
         call.start('simulate diffractions', 2), call.update(1), call.update(2), call.finish()
     ]
+
+
+@pytest.mark.parametrize('estimate', [False, True])
+def test_refine_empty_seeds(synthetic_config: Path, ruby_materials_file: str, estimate: bool) -> None:
+    from hexrd.hedm import workflow
+    from hexrd.hedm.grain_data import GrainData
+
+    root = synthetic_config.parent
+    (root / 'materials.h5').symlink_to(ruby_materials_file)
+    doc = next(yaml.safe_load_all(synthetic_config.read_text()))
+    doc['fit_grains'] = {'estimate': 'empty.out'} if estimate else {}
+    synthetic_config.write_text(yaml.safe_dump(doc))
+    exp = HedmExperiment(str(synthetic_config), working_dir=str(root))
+    path = root / 'empty.out' if estimate else Path(exp.accepted_orientations_file)
+    path.write_text('# No grains passed the cutoff\n')
+    with pytest.warns(UserWarning, match='no data'):
+        result = workflow.refine(exp)
+    assert result is not None and result.quaternions.shape == (0, 4)
+    assert GrainData.load(Path(exp.analysis_dir) / 'grains.npz').num_grains == 0
+
+
+@pytest.mark.parametrize('section, setting', [
+    ('omega', {'period': [0]}), ('omega', {'tolerance': -1}), ('eta', {'mask': 90}),
+    ('eta', {'tolerance': float('inf')}), ('clustering', {'radius': 0}),
+    ('clustering', {'completeness': float('nan')}), ('seed_search', {'method': ['label']}),
+    ('orientation_maps', {'threshold': float('nan')}),
+])
+def test_invalid_indexing_settings(section: str, setting: dict) -> None:
+    cfg = {'clustering': {'radius': 1, 'completeness': .9}}
+    cfg.setdefault(section, {}).update(setting)
+    with pytest.raises(ValueError):
+        FindOrientations.from_dict(cfg)
 
 
 @pytest.mark.parametrize('start_method', ['fork', 'spawn'])
@@ -611,7 +652,9 @@ def test_near_field_worker_context(start_method, monkeypatch):
     )
     angles = np.array([[.002, 0., 0.1], [.003, 1., 0.2]])
     sample = xfcapi.make_sample_rmat(0., angles[:, 2])
-    precomp = [(nfutil._anglesToGVec(angles, sample, np.eye(3)), sample)]
+    theta, eta = angles[:, 0] / 2, angles[:, 1]
+    lab = np.column_stack((np.cos(theta) * np.cos(eta), np.cos(theta) * np.sin(eta), np.sin(theta)))
+    precomp = [(np.einsum('nji,nj->ni', sample, lab), sample)]
     coords = np.array([[0., 0., 0.], [.2, 0., 0.], [0., .2, 0.], [0., 0., .2], [.1, .2, 0.]])
     images = np.indices((2, 10, 10)).sum(axis=0) % 2
     args = (images, [angles], precomp, coords, exp)
@@ -633,9 +676,17 @@ def test_near_field_worker_context(start_method, monkeypatch):
         np.testing.assert_array_equal(local, expected[:, 1:4])
         serial = nfutil.ProcessController(ncpus=1)
         packed = np.packbits(images.astype('uint8'), axis=2)
-        np.testing.assert_array_equal(nfutil.test_orientations(packed, exp, coords, serial), local)
+        # All unused bits of the last byte are deliberately set.
+        packed[:, :, -1] |= 0x3f
+        with monkeypatch.context() as patch:
+            patch.setattr(np, 'unpackbits', lambda *a, **kw: pytest.fail('expanded packed detector'))
+            np.testing.assert_array_equal(nfutil.test_orientations(packed, exp, coords, serial), local)
         with pytest.raises(ValueError, match='image stack'):
             nfutil.test_orientations(images[:, :, :-1], exp, coords, serial)
+        with pytest.raises(ValueError, match='chunk size'):
+            nfutil.test_orientations(images, exp, coords, nfutil.ProcessController(chunk_size=-1))
+        with pytest.raises(ValueError, match='coordinates'):
+            nfutil.test_orientations(images, exp, coords[:, :2], serial)
 
     def shift(xy, offset, *, invert):
         assert invert
@@ -1196,6 +1247,32 @@ def test_near_field_confidence_excludes_unobserved_angles_and_remaps_all_trials(
     np.testing.assert_array_equal(scores, [.8, .9, .2])
     with pytest.raises(ValueError, match='every trial'):
         nfutil.process_raw_confidence(confidence, id_remap=[19])
+
+
+def test_mpi_voxel_partition_and_gather(monkeypatch: pytest.MonkeyPatch) -> None:
+    from unittest.mock import Mock
+    from hexrd.hedm.grainmap import nfutil
+
+    monkeypatch.setattr(nfutil, 'USE_MPI', True)
+    monkeypatch.setattr(nfutil, 'world_size', 4, raising=False)
+    expected = np.arange(14.).reshape(2, 7)
+    shards = []
+    for rank in range(4):
+        monkeypatch.setattr(nfutil, 'rank', rank)
+        start, count = nfutil.get_offset_size(7)
+        assert count in (1, 2)
+        shards.append(expected[:, start:start + count])
+
+    def gather(send, receive, root):
+        dst, counts = receive
+        np.testing.assert_array_equal(send, shards[root].T)
+        np.testing.assert_array_equal(counts, [s.size for s in shards])
+        dst[:] = np.concatenate([s.T for s in shards])
+
+    monkeypatch.setattr(nfutil, 'rank', 0)
+    monkeypatch.setattr(nfutil, 'comm', Mock(Gatherv=gather), raising=False)
+    result = nfutil.gather_confidence(nfutil.ProcessController(), shards[0], 2, 7)
+    np.testing.assert_array_equal(result, expected)
 
 
 def test_near_field_ties_are_between_physical_grains() -> None:

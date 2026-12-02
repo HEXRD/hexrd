@@ -52,14 +52,15 @@ def _initial_grains(
     experiment: HedmExperiment, clean: bool, orientations: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray | None]:
     """Resolve the estimate or accepted orientations, carrying quaternions between studies."""
-    directory = Path(experiment.analysis_dir)
-    directory.mkdir(parents=True, exist_ok=True)
-    table, orientations = load_grain_seeds(experiment, clean, orientations, output=directory / 'grains.out')
+    seeds = Path(experiment.analysis_dir) / 'grains.out'
+    seeds.parent.mkdir(parents=True, exist_ok=True)
+    output = None if seeds.exists() else seeds
+    table, orientations = load_grain_seeds(experiment, clean, orientations, output=output)
     if table is None:
         from hexrd.hedm.find_orientations import _index_and_write
 
         activity('Finding initial orientations')
-        result, table = _index_and_write(experiment, write_stage='Write initial grains')
+        result, table = _index_and_write(experiment, write_stage='Write initial grains', write_seeds=output is not None)
         orientations = result.grain_orientations
     return table, orientations
 

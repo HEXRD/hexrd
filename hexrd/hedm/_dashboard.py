@@ -184,6 +184,8 @@ class WorkflowDashboard(App):
         self._memory_sampler.start()
 
     def _show_memory(self, used: int, total: int) -> None:
+        if not self.is_running:
+            return
         self.query_one('#memory-label', Static).update(
             f'HEXRD RAM  {used / 1024**3:.2f} / {total / 1024**3:.1f} GiB')
         self.query_one('#memory-bar', ProgressBar).update(total=total, progress=used)
@@ -206,6 +208,8 @@ class WorkflowDashboard(App):
         self.screen.set_class(event.size.height < 28, 'short')
 
     def refresh_progress(self) -> None:
+        if not self.is_running:
+            return
         finished = self.finished.is_set()
         with self.dashboard.lock:
             stages = {name: replace(item, operation=replace(item.operation) if item.operation else None)

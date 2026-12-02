@@ -626,7 +626,7 @@ def _save_scores(path: Path, trials: np.ndarray, scores: np.ndarray) -> None:
 
 def _index_and_write(experiment: HedmExperiment, *, clean: bool = False,
                      result: FindOrientationsResult | None = None,
-                     write_stage: str = 'Write results') -> tuple[FindOrientationsResult, np.ndarray]:
+                     write_stage: str = 'Write results', write_seeds: bool = True) -> tuple[FindOrientationsResult, np.ndarray]:
     """Compress completed trial scores alongside clustering and writing the grain files."""
     from hexrd.hedm.grain_data import grains_from_orientations
 
@@ -640,7 +640,8 @@ def _index_and_write(experiment: HedmExperiment, *, clean: bool = False,
             nonlocal files, archive
             run.enter_context(stage(write_stage))
             files = run.enter_context(staged_results(
-                experiment.scored_orientations_file, directory / 'grains.out', experiment.accepted_orientations_file,
+                experiment.scored_orientations_file, experiment.accepted_orientations_file,
+                *((directory / 'grains.out',) if write_seeds else ()),
             ))
             activity(f'Compressing {scores.size:,} trial orientations and scores')
             if parallel:
@@ -654,10 +655,10 @@ def _index_and_write(experiment: HedmExperiment, *, clean: bool = False,
             result = find_orientations(experiment, clean=clean, on_scored=start if parallel else None)
         if not files:
             start(result.test_orientations, result.completeness)
-        _, seeds, accepted = files
+        _, accepted, *seeds = files
         qbar = np.atleast_2d(result.grain_orientations)
         np.savetxt(accepted, qbar.T, fmt='%.18e', delimiter='\t')
-        table = grains_from_orientations(qbar, seeds)
+        table = grains_from_orientations(qbar, seeds[0] if seeds else None)
         if archive is not None:
             archive.result()
     return result, table

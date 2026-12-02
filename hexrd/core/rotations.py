@@ -123,8 +123,7 @@ def _quat_to_scipy_rotation(q: NDArray[np.float64]) -> R:
 
 def _scipy_rotation_to_quat(r: R) -> NDArray[np.float64]:
     quat = np.roll(np.atleast_2d(r.as_quat()), 1, axis=1).T
-    # Fix quat would work, but it does too much.  Only need to check positive
-    quat *= np.sign(quat[0, :])
+    quat[:, quat[0] < 0] *= -1
     return quat
 
 

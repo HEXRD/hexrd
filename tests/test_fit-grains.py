@@ -283,3 +283,10 @@ def test_configured_workflow_from_path(
     np.testing.assert_array_equal(fitted.expmap[0], row[3][:3])
     np.testing.assert_array_equal(saved.expmap, fitted.expmap)
     assert workflow.refine(experiment, estimate, canceled=lambda: True) is None
+    final = tmp_path / 'run' / 'grains.out'
+    original = final.read_bytes()
+    assert workflow.refine(experiment, clean=True, canceled=lambda: True) is None
+    assert final.read_bytes() == original
+    Path(experiment.accepted_orientations_file).unlink()
+    assert workflow.refine(experiment, clean=True, canceled=lambda: True) is None
+    assert final.read_bytes() == original

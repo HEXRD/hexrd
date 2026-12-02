@@ -1,7 +1,7 @@
 """Assemble near-field grain maps and export the registered voxel volumes."""
 
 from collections.abc import Sequence
-from dataclasses import fields
+from dataclasses import fields, replace
 from itertools import repeat
 import logging
 from pathlib import Path
@@ -9,6 +9,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 from pydantic.dataclasses import dataclass
+from hexrd.hedm.grain_data import _grain_ids
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +44,8 @@ class GrainMapVolume:
                 np.savetxt(out, vertices, fmt='8 %d %d %d %d %d %d %d %d ')
             out.write(f'CELL_TYPES {cells} \n')
             out.writelines(repeat('12 \n', cells))
-            out.write(f'POINT_DATA {points} \nSCALARS grain_id int \nLOOKUP_TABLE default \n')
+            id_type = 'vtktypeint64' if self.grain_map.dtype == np.int64 else 'int'
+            out.write(f'POINT_DATA {points} \nSCALARS grain_id {id_type} \nLOOKUP_TABLE default \n')
             np.savetxt(out, self.grain_map.ravel(), fmt='%d ')
             out.write(f'FIELD FieldData 1 \nconfidence 1 {points} float \n')
             np.savetxt(out, self.confidence.ravel(), fmt='%e ')
@@ -55,22 +57,31 @@ def assemble_grain_map(
     """Place successive scans into one volume, adding the specified Y shift to each."""
     if not len(data_stems):
         raise ValueError('At least one grain map is required')
+    if np.shape(shifts) != (len(data_stems),) or not np.isfinite(shifts).all():
+        raise ValueError('Supply one finite vertical offset per grain map')
     stems = reversed(data_stems) if top_down else iter(data_stems)
     for i, stem in enumerate(stems):
         path = Path(data_location) / f'{stem}_grain_map_data.npz'
         logger.info('Loading volume %s', path)
         with np.load(path) as data:
-            grains = data['grain_map']
+            grains = _grain_ids(data['grain_map'])
+            if grains.ndim != 3 or not grains.size:
+                raise ValueError('A grain map must have nonempty layer, row and column axes')
             if i == 0:
                 layers, rows, cols = grains.shape
                 shape = (layers * len(data_stems), rows, cols)
                 volume = GrainMapVolume(*(np.empty(shape) for _ in fields(GrainMapVolume)))
             target = slice(i * layers, (i + 1) * layers)
-            volume.grain_map[target] = grains
-            volume.confidence[target] = data['confidence_map']
-            volume.Xs[target] = data['Xs']
-            volume.Ys[target] = data['Ys'] + shifts[i]
-            volume.Zs[target] = data['Zs']
+            if volume.grain_map.dtype.kind == 'f' and (grains.min() < -2**31 or grains.max() >= 2**31):
+                ids = np.empty(shape, dtype=np.int64)
+                ids[:target.start] = volume.grain_map[:target.start]
+                volume = replace(volume, grain_map=ids)
+            for field, key in zip(fields(volume), ('grain_map', 'confidence_map', 'Xs', 'Ys', 'Zs'), strict=True):
+                values = grains if key == 'grain_map' else data[key]
+                if values.shape != (layers, rows, cols):
+                    raise ValueError(f'{path}: {key} must have shape {(layers, rows, cols)}, got {values.shape}')
+                getattr(volume, field.name)[target] = values
+            volume.Ys[target] += shifts[i]
     return volume
 
 
@@ -79,10 +90,13 @@ def output_grain_map(
     vol_spacing: Sequence[float], top_down: bool = True, save_type: Sequence[str] = ('npz',),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Write assembled NPZ, HDF5 or VTK files and return the five voxel fields."""
+    if isinstance(save_type, str):
+        save_type = (save_type,)
+    if unknown := set(save_type) - {'hdf5', 'npz', 'vtk'}:
+        raise ValueError(f'Unknown grain map output formats: {sorted(unknown)}')
     shifts: Sequence[float] | np.ndarray = vol_spacing
     if len(shifts) == 1:
-        step = shifts[0]
-        shifts = np.arange(0, step * len(data_stems) + 1e-12, step)
+        shifts = np.arange(len(data_stems)) * shifts[0]
     volume = assemble_grain_map(data_location, data_stems, shifts, top_down)
     arrays = {f.name: getattr(volume, f.name) for f in fields(volume)}
     stem = f'{output_stem}_assembled'
@@ -95,6 +109,4 @@ def output_grain_map(
             np.savez(stem + '.npz', **arrays)
         elif fmt == 'vtk':
             volume.write_vtk(Path(stem + '.vtk'))
-        else:
-            logger.error('%s is not a valid: hdf5, npz, vtk allowed.', fmt)
     return volume.grain_map, volume.confidence, volume.Xs, volume.Ys, volume.Zs

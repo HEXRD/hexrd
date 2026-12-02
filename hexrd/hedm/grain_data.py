@@ -23,6 +23,21 @@ GrainRow = list[int | float]
 _COLUMN_WIDTHS = (1, 1, 1, 3, 3, 6, 6)
 
 
+def _read_table(path: str | Path, width: int) -> np.ndarray:
+    """Keep the column count when a text file contains zero data rows."""
+    table = np.loadtxt(path, ndmin=2)
+    return table if table.size else np.empty((0, width))
+
+
+def _grain_ids(values: np.ndarray) -> np.ndarray:
+    """Convert grain labels without rounding or overflowing the signed file format."""
+    if values.dtype.kind == 'f' and not np.all(np.isfinite(values) & (values == np.floor(values)) & (abs(values) < 2**53)):
+        raise ValueError('Floating-point grain IDs must be exact finite integers')
+    if values.dtype.kind not in 'iuf' or values.dtype.kind == 'u' and np.any(values > np.iinfo(np.int64).max):
+        raise ValueError('Grain IDs must be representable as signed integers')
+    return values.astype(np.int64, copy=False)
+
+
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
 class GrainData:
     """Column arrays in the standard 21-column grain table.
@@ -42,6 +57,7 @@ class GrainData:
     def __post_init__(self) -> None:
         if self.id.ndim != 1:
             raise ValueError('Grain IDs must be a one-dimensional array')
+        object.__setattr__(self, 'id', _grain_ids(self.id))
         for field, width in zip(fields(self), _COLUMN_WIDTHS, strict=True):
             shape = (len(self.id),) if width == 1 else (len(self.id), width)
             if getattr(self, field.name).shape != shape:
@@ -57,8 +73,7 @@ class GrainData:
 
     @classmethod
     def from_grains_out(cls, fname: str | Path) -> GrainData:
-        table = np.loadtxt(fname, ndmin=2)
-        return cls.from_array(table if table.size else np.empty((0, 21)))
+        return cls.from_array(_read_table(fname, 21))
 
     @classmethod
     def from_array(cls, a: np.ndarray) -> GrainData:
@@ -67,11 +82,7 @@ class GrainData:
             raise ValueError('A grain output table must have 21 columns')
         columns = np.hsplit(a, np.cumsum(_COLUMN_WIDTHS)[:-1])
         ids, completeness, chisq, *tensors = columns
-        if ids.dtype.kind == 'f' and not np.all(np.isfinite(ids) & (ids == np.floor(ids)) & (abs(ids) < 2**53)):
-            raise ValueError('Floating-point grain IDs must be exact finite integers')
-        if ids.dtype.kind not in 'iuf' or ids.dtype.kind == 'u' and np.any(ids > np.iinfo(np.int64).max):
-            raise ValueError('Grain IDs must be representable as signed integers')
-        return cls(ids.ravel().astype(int), completeness.ravel(), chisq.ravel(), *tensors)
+        return cls(ids.ravel(), completeness.ravel(), chisq.ravel(), *tensors)
 
     def write_grains_out(self, fname: str | Path) -> None:
         with closing(GrainDataWriter(filename=fname)) as writer:
@@ -86,9 +97,7 @@ class GrainData:
     @property
     def quaternions(self) -> np.ndarray:
         """Quaternion rows, shape (n, 4)."""
-        if not self.num_grains:
-            return np.empty((0, 4))
-        return rotations.quatOfExpMap(self.expmap.T).T
+        return rotations.quatOfExpMap(self.expmap.T).reshape(4, -1).T
 
     @cached_property
     def rotation_matrices(self) -> np.ndarray:
@@ -156,11 +165,11 @@ def load_grain_seeds(
     estimate = experiment.fit_grains.estimate
     if estimate is not None and not clean:
         activity(f'Reading estimate from {estimate}')
-        return np.loadtxt(estimate, ndmin=2), orientations
+        return _read_table(estimate, 21), orientations
     accepted = Path(experiment.accepted_orientations_file)
     if orientations is None and accepted.is_file():
         activity(f'Reading orientations from {accepted}')
-        orientations = np.loadtxt(accepted, ndmin=2).T
+        orientations = _read_table(accepted, 4).T
     table = grains_from_orientations(orientations, output) if orientations is not None else None
     return table, orientations
 
@@ -175,6 +184,10 @@ def grains_from_orientations(quaternions: np.ndarray, path: str | Path | None = 
     if len(table):
         angle = 2 * np.arccos(np.clip(quaternions[0, :, None], -1., 1.))
         table[:, 3:6] = angle * xfcapi.unit_vector(quaternions[1:].T)
+        # The scalar rounds to ±1 before a small, measurable vector part disappears.
+        poles = (abs(quaternions[0]) == 1) & np.any(quaternions[1:] != 0, axis=0)
+        if np.any(poles):
+            table[poles, 3:6] = rotations.expMapOfQuat(quaternions[:, poles]).reshape(3, -1).T
     if path is not None:
         with closing(GrainDataWriter(path)) as writer:
             for row in table:

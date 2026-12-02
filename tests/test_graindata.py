@@ -30,6 +30,7 @@ def test_orientation_initialization_is_a_complete_grain_table(count: int) -> Non
     table = grains_from_orientations(quaternions)
     data = GrainData.from_array(table)
     assert table.shape == (count, 21) and data.num_grains == count
+    np.testing.assert_array_equal(data.quaternions, quaternions.T)
     np.testing.assert_array_equal(data.id, np.arange(count))
     np.testing.assert_array_equal(data.inv_Vs, np.tile([1, 1, 1, 0, 0, 0], (count, 1)))
 
@@ -80,6 +81,22 @@ def test_rotation_matrices(grains: GrainData) -> None:
         [[0, -1, 0], [1, 0, 0], [0, 0, 1]],
     ]
     np.testing.assert_allclose(rotations, expected, atol=1e-8)
+
+
+def test_exact_half_turns_survive_clustering_and_seeding() -> None:
+    from hexrd.core import rotations
+    matrices = np.stack([2 * np.outer(axis, axis) - np.eye(3) for axis in np.eye(3)])
+    q = rotations.quatOfRotMat(matrices)
+    symmetry = rotations.quatOfLaueGroup('Ci')
+    means = np.column_stack([rotations.quatAverageCluster(np.tile(col[:, None], 2), symmetry).ravel() for col in q.T])
+    result = GrainData.from_array(grains_from_orientations(means))
+    np.testing.assert_allclose(result.rotation_matrices, matrices, atol=1e-15)
+
+
+def test_near_identity_antipodes_preserve_small_rotation() -> None:
+    q = np.array([1., 1e-10, -2e-10, 3e-10])
+    seeds = grains_from_orientations(np.column_stack((q, -q)))
+    np.testing.assert_allclose(seeds[:, 3:6], np.tile(2 * q[1:], (2, 1)), atol=1e-24, rtol=0)
 
 
 def test_quaternions(grains: GrainData) -> None:

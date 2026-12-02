@@ -27,11 +27,11 @@ def gen_nf_dark(
     dark_type: str = 'median', stem: str = 'nf_', num_digits: int = 5, ext: str = '.tif',
 ) -> np.ndarray:
     """Reduce the requested calibration frames to one floating-point image."""
+    if not 0 < num_for_dark <= len(img_nums):
+        raise ValueError('Dark correction requires the requested number of calibration frames')
     numbers = (img_nums[i] for i in range(num_for_dark))
     frames = numbered_images(data_folder, numbers, stem, num_digits, ext)
     if dark_type == 'min':
-        if num_for_dark <= 0:
-            raise ValueError('A minimum dark image requires at least one frame')
         minimum = np.empty((nrows, ncols))
         minimum[:] = next(frames)
         for frame in frames:
@@ -81,14 +81,16 @@ def tomo_reconstruct_layer(
     start_tomo_ang: float = 0.0, end_tomo_ang: float = 360.0, tomo_num_imgs: int = 360,
     center: float = 0.0, pixel_size: float = 0.00148,
 ) -> np.ndarray:
-    sinogram = np.squeeze(rad_stack[:, layer_row, :])
+    sinogram = rad_stack[:, layer_row, :]
     shift = -2 * int(np.round(center / pixel_size))
     aligned = sinogram[:, shift:] if shift >= 0 else sinogram[:, :shift]
     theta = np.linspace(start_tomo_ang, end_tomo_ang, tomo_num_imgs, endpoint=False)
     max_radius = int(cross_sectional_dim / pixel_size / 2.0 * 1.1)
     edge = int(np.round(aligned.shape[1] / 2.0)) - max_radius
     logger.info('Inverting sinogram...')
-    return np.rot90(xformimg.iradon(aligned[:, edge:-edge].T, theta=theta, circle=True), 3)
+    if edge > 0:
+        aligned = aligned[:, edge:-edge]
+    return np.rot90(xformimg.iradon(aligned.T, theta=theta, circle=True), 3)
 
 
 def threshold_and_clean_tomo_layer(
@@ -96,15 +98,19 @@ def threshold_and_clean_tomo_layer(
     min_hole_size: int, edge_cleaning_iter: int | None = None, erosion_iter: int = 1,
     dilation_iter: int = 4,
 ) -> np.ndarray:
-    binary = img.binary_dilation(reconstruction_fbp > recon_thresh, iterations=dilation_iter)
-    binary = img.binary_erosion(binary, iterations=erosion_iter)
+    binary = reconstruction_fbp > recon_thresh
+    if dilation_iter:
+        binary = img.binary_dilation(binary, iterations=dilation_iter)
+    if erosion_iter:
+        binary = img.binary_erosion(binary, iterations=erosion_iter)
     for foreground, limit in ((True, noise_obj_size), (False, min_hole_size)):
-        labels, last = img.label(binary if foreground else ~binary)
-        small = np.bincount(labels.ravel(), minlength=last + 1) < limit
-        # Match the historical component interval [1, last).
-        small[0] = small[last] = False
+        if limit <= 1:
+            continue
+        labels, _ = img.label(binary if foreground else img.binary_fill_holes(binary) & ~binary)
+        small = np.bincount(labels.ravel()) < limit
+        small[0] = False
         binary[small[labels]] = not foreground
-    if edge_cleaning_iter is not None:
+    if edge_cleaning_iter:
         binary = img.binary_erosion(binary, iterations=edge_cleaning_iter)
         binary = img.binary_dilation(binary, iterations=edge_cleaning_iter)
     return binary
@@ -118,12 +124,11 @@ def crop_and_rebin_tomo_layer(
     shape = np.round(np.array(binary_recon.shape) / scaling).astype(int)
     resized = xformimg.resize(binary_recon, shape, preserve_range=True)
     binary = np.floor(resized).astype(bool)
-    edge = int(np.round((binary.shape[0] * voxel_spacing - cross_sectional_dim) / 2.0 / voxel_spacing))
-    binary = binary[edge:-edge, edge:-edge]
+    edges = np.rint((shape - cross_sectional_dim / voxel_spacing) / 2).astype(int)
+    binary = binary[tuple(slice(e, -e) if e > 0 else slice(None) for e in edges)]
     if circular_mask_rad is not None:
-        center = binary.shape[0] / 2
         radius = np.round(circular_mask_rad / voxel_spacing)
-        nx, ny = binary.shape
-        y, x = np.ogrid[-center : nx - center, -center : ny - center]
-        binary[x*x + y*y > radius*radius] = False
+        rows, cols = binary.shape
+        y, x = np.ogrid[:rows, :cols]
+        binary[(x - cols / 2)**2 + (y - rows / 2)**2 > radius**2] = False
     return binary

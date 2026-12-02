@@ -89,7 +89,7 @@ def _sample(pgnum: int, N: int, delta: float, shift: float, ap_2: float,
 
 
 class sampleRFZ:
-    """Sample scalar-first quaternions in a point group's Rodrigues fundamental zone.
+    """Sample scalar-first quaternions in a point group's fundamental zone in HEXRD's crystal frame.
 
     Uses the equal-volume cubochoric grid of Singh and De Graef (2016),
     MSMSE 24, 085013. Spacing is in degrees. Default grids contain the origin,
@@ -113,11 +113,15 @@ class sampleRFZ:
         """Number of cubochoric grid steps from Singh and De Graef, equations 9–10."""
         scale, offset = {'default': (131.97049, .03732), 'special': (125.70471, .07127)}[
             self.sampling_type.lower()]
-        return np.int32(np.rint(scale / (self.avg_ang_spacing - offset)))
+        step = self.avg_ang_spacing - offset
+        n = np.rint(scale / step) if step > 0 else 0
+        if not 1 <= n <= np.iinfo(np.int32).max:
+            raise ValueError(f'Angular spacing {self.avg_ang_spacing}° gives no representable cubochoric grid')
+        return np.int32(n)
 
     def sample(self) -> None:
-        self.orientations = _sample(self.pgnum, int(self.cubN), self.delta, self.shift, self.ap_2,
-                                    self._progress)
+        n = self.cubN
+        self.orientations = _sample(self.pgnum, int(n), self.ap_2 / n, self.shift, self.ap_2, self._progress)
 
     def sample_if_possible(self) -> None:
         required_attributes = ('pgnum', 'avg_ang_spacing', 'sampling_type')
@@ -127,9 +131,25 @@ class sampleRFZ:
         self.sample()
 
     def __setattr__(self, name: str, value: object) -> None:
+        if name not in ('pgnum', 'sampling_type', 'avg_ang_spacing'):
+            object.__setattr__(self, name, value)
+            return
+        if name == 'pgnum' and (isinstance(value, bool) or not isinstance(value, (int, np.integer)) or not 1 <= value <= 32):
+            raise ValueError('Crystallographic point group number must be an integer from 1 to 32')
+        if name == 'sampling_type':
+            if not isinstance(value, str) or value.lower() not in ('default', 'special'):
+                raise ValueError(f'Unknown sampling type {value!r}')
+            value = value.lower()
+        previous = self.__dict__.get(name)
         object.__setattr__(self, name, value)
-        if name in ('pgnum', 'sampling_type', 'avg_ang_spacing'):
+        try:
             self.sample_if_possible()
+        except BaseException:
+            if previous is None:
+                del self.__dict__[name]
+            else:
+                self.__dict__[name] = previous
+            raise
 
     @property
     def cubN(self) -> np.int32:
