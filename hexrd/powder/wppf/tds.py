@@ -168,18 +168,13 @@ class TDS_material:
         f_anomalous_data = self.mat.f_anomalous_data
         f_anomalous_data_sizes = self.mat.f_anomalous_data_sizes
 
-        scattering_factors = np.zeros([self.mat.atom_ntype, 11])
-        for i, a in enumerate(self.mat.atom_type):
-            k = ptableinverse[a]
-            scattering_factors[i, :] = scatfac[k]
-            k = ptableinverse[a]
-            fNT_k = np.array([fNT[k]])
-            frel_k = np.array([frel[k]])
-
         formfact = {}
         for i, (a, nat) in enumerate(zip(self.mat.atom_type, self.mat.numat)):
             k = ptableinverse[a]
             formfact[k] = np.zeros_like(s)
+            scattering_factor_k = np.array(scatfac[k])[None, :]
+            fNT_k = np.array([fNT[k]])
+            frel_k = np.array([frel[k]])
             for ii, ss in enumerate(s):
                 formfact[k][ii] = nat * (
                     np.squeeze(
@@ -188,11 +183,11 @@ class TDS_material:
                                 self.mat.wavelength,
                                 ss,
                                 np.array([a]),
-                                scattering_factors,
+                                scattering_factor_k,
                                 fNT_k,
                                 frel_k,
-                                f_anomalous_data,
-                                f_anomalous_data_sizes,
+                                f_anomalous_data[i : i + 1],
+                                f_anomalous_data_sizes[i : i + 1],
                             )
                         )
                     )
@@ -266,7 +261,10 @@ class TDS_material:
                 (1 - exp2M[k]) + exp2M[k] * (2 * Ms[k] + Ms[k] ** 2) * (C - 1)
             )
 
-        pre = self.mat.vol / self.mat.wavelength**3
+        # (16 * np.pi**2 / 180) factor from sum rule or Parseval's theorem
+        # this prefactor is needed for intensity conservation. the 180
+        # arises because everything is computed in 2theta in degree units
+        pre = self.mat.vol / self.mat.wavelength**3 * (16 * np.pi**2 / 180)
 
         return pre * thermal_diffuse
 
@@ -358,7 +356,10 @@ class TDS_material:
         self._include_compton = val
         self.compton_scattering_intensity = np.zeros_like(self.q)
 
-        pre = self.mat.vol / self.mat.wavelength**3
+        # (16 * np.pi**2 / 180) factor from sum rule or Parseval's theorem
+        # this prefactor is needed for intensity conservation. the 180
+        # arises because everything is computed in 2theta in degree units
+        pre = self.mat.vol / self.mat.wavelength**3 * (16 * np.pi**2 / 180)
         for atype, nat in zip(self.mat.atom_type, self.mat.numat):
             elem = ptableinverse[atype]
             self.compton_scattering_intensity += (
