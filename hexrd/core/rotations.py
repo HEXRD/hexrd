@@ -128,6 +128,30 @@ def _scipy_rotation_to_quat(r: R) -> NDArray[np.float64]:
     return quat
 
 
+def checked_quaternions(values: np.ndarray) -> np.ndarray:
+    """Validate scalar-first unit columns and normalize small serialization errors in bounded blocks."""
+    quaternions = np.asarray(values)
+    if quaternions.ndim != 2 or quaternions.shape[0] != 4:
+        raise ValueError('Orientations must have shape (4, n)')
+    if quaternions.dtype.kind not in 'iuf':
+        raise ValueError('Quaternions must be real numbers')
+    result = quaternions
+    tolerance = 8 * np.finfo(np.float64).eps
+    for start in range(0, quaternions.shape[1], 262144):
+        section = slice(start, start + 262144)
+        block = quaternions[:, section]
+        with np.errstate(over='ignore', invalid='ignore'):
+            norms = np.sqrt(np.einsum('ij,ij->j', block, block, dtype=np.float64))
+        if not np.all(np.isfinite(norms) & (np.abs(norms - 1) <= 1e-5)):
+            raise ValueError('Orientations must be finite unit quaternions')
+        adjust = abs(norms - 1) > tolerance
+        if np.any(adjust):
+            if result is quaternions:
+                result = quaternions.astype(np.float64, copy=True)
+            result[:, section][:, adjust] = block[:, adjust] / norms[adjust]
+    return result
+
+
 def _quat_columns(q: np.ndarray) -> np.ndarray:
     if q.ndim != 3:
         return q

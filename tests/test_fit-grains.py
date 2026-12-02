@@ -271,7 +271,7 @@ def test_configured_workflow_from_path(
     monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path / 'cache'))
 
     indexed = workflow.index(filename, clean=True)
-    expected = np.load(test_data_dir / 'find_orientations_pipeline/ruby_qbar.npy')
+    expected = np.loadtxt(test_data_dir / 'find_orientations_pipeline/ruby_calibrated_qbar.txt', ndmin=2)
     np.testing.assert_allclose(indexed.grain_orientations, expected, rtol=0, atol=1e-12)
     experiment = HedmExperiment(str(filename))
     np.testing.assert_array_equal(np.loadtxt(experiment.accepted_orientations_file),

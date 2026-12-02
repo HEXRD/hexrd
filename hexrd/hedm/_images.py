@@ -17,6 +17,10 @@ if TYPE_CHECKING:
 _FCH5_PARALLEL_MIN_PIXELS = 128 * 1024**2
 
 
+def _file_identity(stat: os.stat_result) -> tuple[int, ...]:
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
 def _fch5_pixels(row: np.ndarray, col: np.ndarray, data: np.ndarray,
                  shape: tuple[int, int], threshold: float | None) -> tuple[np.ndarray, np.ndarray]:
     ids, data = _frame_pixels(row, col, data, shape)

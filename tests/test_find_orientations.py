@@ -240,13 +240,15 @@ def test_publish_index_after_concurrent_writers(tmp_path: Path, monkeypatch: pyt
         path.write_bytes(b'previous run')
     experiment = SimpleNamespace(analysis_dir=str(output), scored_orientations_file=archive,
         accepted_orientations_file=accepted, max_workers=2, active_material=SimpleNamespace(dmin=1.),
-        find_orientations=SimpleNamespace(direct_search=None, orientation_maps=SimpleNamespace(eta_step=1.)),
-        eta_ome_maps_file=str(tmp_path / 'map.npz'), quaternion_grid_file=None)
+        find_orientations=SimpleNamespace(direct_search=None, orientation_maps=SimpleNamespace(
+            eta_step=1., filter_maps=False, file=None, filter_fwhm=None)),
+        eta_ome_maps_file=str(tmp_path / 'map.npz'), quaternion_grid_file=None, image_series_list=[])
     q = np.array([[1., 0., 0., 0.]]).T
     scores = np.array([.95])
     for name in ('_validate_planar_detectors', 'load_plane_data'):
         monkeypatch.setattr(fo, name, lambda *a, **k: None)
-    monkeypatch.setattr(eta_omega, 'build_eta_omega_maps', lambda *a: SimpleNamespace(ring_maps=scores))
+    monkeypatch.setattr(eta_omega, 'build_eta_omega_maps', lambda *a: SimpleNamespace(
+        ring_maps=scores, eta_edges=np.linspace(-np.pi, np.pi, 361)))
     monkeypatch.setattr(fo, 'generate_trial_orientations', lambda *a: q)
     monkeypatch.setattr(fo, 'select_min_samples', lambda *a: 1)
     saving_map, scoring, writing, clustering = (Event() for _ in range(4))
@@ -471,6 +473,20 @@ def test_ruby_pipeline(example_repo_path, test_data_dir, tmp_path, monkeypatch, 
     scored = []
 
     def check_scoring(*args, **kwargs):
+        experiment, planes, maps, quaternions = args
+        if not scored:
+            # The historical ruby fixture used chi = 0 when scoring calibrated fibers.
+            calibrated = _ruby_reference_scores(experiment, planes, maps, quaternions,
+                                                experiment.oscillation_stage.chi)
+            nominal = _ruby_reference_scores(experiment, planes, maps, quaternions, 0.)
+            np.testing.assert_array_equal(nominal, expected_scores)
+            from hexrd.core import rotations
+            for scores, orientation in ((nominal, historical_qbar), (calibrated, expected_qbar)):
+                above_threshold = scores > experiment.find_orientations.clustering.completeness
+                center = rotations.quatAverageCluster(quaternions[:, above_threshold], planes.q_sym)
+                np.testing.assert_allclose(center.reshape(4, 1), orientation, rtol=0, atol=1e-12)
+            assert np.any(calibrated != nominal)
+            reference_scores.append(calibrated)
         scored.append(1)
         return score(*args, **kwargs)
 
@@ -491,7 +507,9 @@ def test_ruby_pipeline(example_repo_path, test_data_dir, tmp_path, monkeypatch, 
 
     reference = test_data_dir / 'find_orientations_pipeline'
     expected_scores = np.load(reference / 'ruby_completeness.npy')
-    expected_qbar = np.load(reference / 'ruby_qbar.npy')
+    reference_scores = []
+    historical_qbar = np.load(reference / 'ruby_qbar.npy')
+    expected_qbar = np.loadtxt(reference / 'ruby_calibrated_qbar.txt', ndmin=2)
     previous_threads = numba.get_num_threads()
     saved_outputs = None
     try:
@@ -524,7 +542,7 @@ def test_ruby_pipeline(example_repo_path, test_data_dir, tmp_path, monkeypatch, 
                     len(series) for series in experiment.image_series_list
                     if series.panel in experiment.detectors)
                 assert map_stage.unit == 'frames'
-            np.testing.assert_array_equal(result.completeness, expected_scores)
+            np.testing.assert_array_equal(result.completeness, reference_scores[0])
             np.testing.assert_allclose(result.grain_orientations, expected_qbar,
                                        rtol=0, atol=1e-12)
             fo.write_results(result, experiment)
@@ -598,6 +616,33 @@ def test_lazy_kernels_preserve_dispatcher_features():
     assert _rotmatofquat.signatures
 
 
+def _ruby_reference_scores(experiment, planes, maps, quats, chi):
+    """Predict ruby reflections with the independent C transform and bin by edge search."""
+    from hexrd.core import rotations
+    from hexrd.core.transforms import xfcapi
+
+    settings = experiment.find_orientations
+    families = [planes.symm_hkls[i].T for i in maps.ring_ids]
+    hkls = np.ascontiguousarray(np.vstack(families), dtype=float)
+    rings = np.repeat(np.arange(len(families)), [len(h) for h in families])
+    eta, omega = maps.eta_edges, maps.omega_edges
+    status = _hit_status_maps(maps.ring_maps, round(settings.eta.tolerance / np.diff(eta)[0]),
+                              round(settings.omega.tolerance / np.diff(omega)[0]), settings.threshold)
+    scores = []
+    for batch in np.array_split(quats.T, 32):
+        angles = np.array([xfcapi.oscill_angles_of_hkls(
+            hkls, chi, rotation, planes.B, planes.wavelength, beam_vec=experiment.indexing_beam,
+            eta_vec=experiment.eta_vector) for rotation in rotations.rotMatOfQuat(batch.T).reshape(-1, 3, 3)])
+        e = (angles[..., 1] + np.pi) % (2 * np.pi) - np.pi
+        o = (angles[..., 2] - omega[0]) % (2 * np.pi) + omega[0]
+        ei, oi = np.searchsorted(eta, e, 'right') - 1, np.searchsorted(omega, o, 'right') - 1
+        allowed = np.logical_or.reduce([(e - lo) % (2*np.pi) < hi - lo for lo, hi in settings.eta.range])
+        visible = allowed & (o >= omega[0]) & (o < omega[-1]) & np.isfinite(angles[..., 0])
+        hits = np.where(visible, status[rings, oi.clip(0, len(omega)-2), ei.clip(0, len(eta)-2)], -1)
+        scores.extend((hits == 1).sum(axis=(1, 2)) / np.maximum(1, (hits >= 0).sum(axis=(1, 2))))
+    return np.asarray(scores)
+
+
 def _reference_scores(angles, args, return_bins=False):
     """Independent scalar oracle, using the established diffraction predictor."""
     scores = []
@@ -662,6 +707,95 @@ def _scoring_inputs(count, beam):
             np.linspace(-np.pi, np.pi, 22), np.array([-np.pi, -0.4, 0.1, np.pi]),
             np.array([-np.pi, 0.9]), -np.pi, maps,
             np.array([0, 0, 1, 1, 1]), 1, 2, 0.65]
+
+
+@pytest.mark.parametrize('chi,beam,eta', [
+    (.34, [0., 0., -1.], [1., 0., 0.]),
+    (-.23, [.17, -.11, -.97], [0., 1., 0.]),
+    (.08, [1., 0., 0.], [0., 0., 1.]),
+])
+def test_calibrated_orientation_scores_against_c_transform(chi, beam, eta):
+    from hexrd.core.transforms import xfcapi
+
+    args = _scoring_inputs(61, beam)
+    args[12:15] = [0, 0, .62]
+    args[2][0, 1:] = [.037, -.092]  # oblique reciprocal lattice
+    angles = np.array([xfcapi.oscill_angles_of_hkls(
+        args[1], chi, rotation, args[2], args[3], beam_vec=args[4], eta_vec=np.array(eta))
+        for rotation in args[0]])
+    expected, cells = _reference_scores(angles, args, return_bins=True)
+    assert np.unique(expected).size > 3
+    bins = np.empty_like(cells)
+    status = _hit_status_maps(args[10], *args[12:15])
+    for lookup in (None, status, _pack_hit_status(status)):
+        np.testing.assert_array_equal(native.scoreOrientations(*args, lookup, bins, None, chi, eta), expected)
+        np.testing.assert_array_equal(bins, cells)
+
+
+def test_omega_map_assigns_every_panel_frame_by_angle():
+    from hexrd.core import imageseries
+    from hexrd.hedm.eta_omega import _omega_grid, _eta_bin_edges
+
+    def frames(starts):
+        edges = np.column_stack((starts, np.asarray(starts) + 1.))
+        return imageseries.open(None, 'array', data=np.zeros((len(edges), 2, 2)), meta={'omega': edges})
+
+    rows, centers, edges, _ = _omega_grid(frames([358, 2, 0]), frames([-1, 1]))
+    np.testing.assert_array_equal(rows, [0, 4, 2, 1, 3])
+    np.testing.assert_allclose(np.degrees(centers), np.arange(358.5, 363.))
+    np.testing.assert_allclose(np.degrees(edges), np.arange(358., 364.))
+    for invalid in ([0, 360], [0, .5]):
+        with pytest.raises(ValueError, match='aligned bins'):
+            _omega_grid(frames(invalid))
+    eta = _eta_bin_edges(.7)
+    np.testing.assert_allclose(eta[[0, -1]], [-np.pi, np.pi])
+    np.testing.assert_allclose(np.diff(eta), 2 * np.pi / (len(eta) - 1))
+
+
+@pytest.mark.parametrize('group', LAUE_GROUPS)
+@pytest.mark.parametrize('min_samples', [1, 4])
+def test_large_search_clustering_agrees_with_pairwise_misorientation(group, min_samples):
+    from scipy.spatial.distance import squareform
+    from sklearn.cluster import dbscan
+    from hexrd.core import rotations
+    from hexrd.hedm.find_orientations import _symmetry_clusters
+
+    rng = np.random.default_rng(3918)
+    base = rng.normal(size=(4, 8))
+    symmetry = rotations.quatOfLaueGroup(group)
+    operators = rotations.quatProductMatrix(symmetry, 'right')
+    points = np.column_stack([(operators[i % len(operators)] @ q) * (-1)**i
+                              for q in base.T for i in range(5)])
+    points += rng.normal(scale=.02, size=points.shape)
+    points /= np.linalg.norm(points, axis=0)
+    points = np.column_stack((points, points[:, 0], points[:, 3], [1., 0, 0, 0]))
+    radius = np.radians(3)
+    expected = 1 + dbscan(squareform(native._quatDistances(points.T, symmetry.T)), eps=radius,
+                          min_samples=min_samples, metric='precomputed')[1]
+    actual = _symmetry_clusters(points, symmetry, radius, min_samples)
+    np.testing.assert_array_equal(actual, expected)
+
+
+def test_requested_spherical_search_keeps_symmetry_above_switch_size(monkeypatch):
+    from hexrd.core import rotations
+    from hexrd.hedm import find_orientations as fo
+    from hexrd.hedm.settings import Clustering, ClusteringAlgorithm
+
+    sym = rotations.quatOfLaueGroup('c2h')
+    trials = np.repeat(np.eye(4)[:, :1], 25002, axis=1)
+    trials[:, -2] = -sym[:, 1]
+    trials[:, -1] = [.5, .5, .5, .5]
+    settings = Clustering(.5, .9, ClusteringAlgorithm.SPH_DBSCAN)
+    experiment = SimpleNamespace(find_orientations=SimpleNamespace(clustering=settings))
+
+    def check_groups(q, labels, symmetry):
+        np.testing.assert_array_equal(labels[:-1], np.ones(len(labels)-1))
+        assert labels[-1] == 0
+        return q[:, :1]
+
+    monkeypatch.setattr(fo, '_cluster_means', check_groups)
+    result = fo.cluster_grains(experiment, SimpleNamespace(q_sym=sym), trials, np.ones(trials.shape[1]), 3)
+    np.testing.assert_array_equal(result, trials[:, :1])
 
 
 @pytest.mark.parametrize('count,beam,grid,drift,wavelength,paired', [
@@ -971,7 +1105,7 @@ def test_shared_ring_histogram_matches_numpy(ranges):
 
     tth = np.resize([0., .1, .5, .8, 1.], (256, 256))
     eta = np.linspace(-np.pi, np.pi, tth.size).reshape(tth.shape)
-    panel = SimpleNamespace(pixel_angles=lambda: (tth, eta), panel_buffer=abs(eta) > .1, shape=tth.shape)
+    panel = SimpleNamespace(pixel_angles=lambda **kw: (tth, eta), panel_buffer=abs(eta) > .1, shape=tth.shape)
     edges = np.linspace(-np.pi, np.pi, 150)
     plan, coverage = _histogram_plan(panel, np.array(ranges), edges)
     assert len(plan.lookups) == (2 if ranges[0][1] == ranges[1][0] else 1)
@@ -1003,7 +1137,7 @@ def test_masked_eta_bins_preserve_signal_and_off_panel_gaps(count_masked: bool, 
     offsets, rows = np.array([0, 4]), np.array([0])
     expected = np.array([[[7., 0. if count_masked else np.nan, np.nan]]])
 
-    panel = SimpleNamespace(pixel_angles=lambda: (tth, eta), panel_buffer=valid, shape=tth.shape)
+    panel = SimpleNamespace(pixel_angles=lambda **kw: (tth, eta), panel_buffer=valid, shape=tth.shape)
     plan, coverage = fo._histogram_plan(panel, rings, edges, count_masked)
     output = np.full(expected.shape, np.nan)
     plan.accumulate(ids, values, offsets, rows, 0., coverage, output)
@@ -1029,6 +1163,7 @@ def test_geometry_cache_invalidates_inputs(tmp_path, monkeypatch):
         'pixels': {'rows': 3, 'columns': 4, 'size': [0.2, 0.2]},
         'transform': {'translation': [0., 0, -100.]}})
     experiment = SimpleNamespace(detectors={'p': detector}, analysis_dir=str(tmp_path),
+                                 eta_vector=np.array([1., 0, 0]), oscillation_stage=SimpleNamespace(translation=np.zeros(3)),
                                  beam=SimpleNamespace(vector=np.array([0., 0, -1.])))
     calls = []
 
@@ -1133,6 +1268,7 @@ def test_fiber_cache_invalidates_search_and_maps(tmp_path, monkeypatch):
     seed = SeedSearch.from_dict({'hkl_seeds': [0]}, 1.0)
     experiment = SimpleNamespace(
         find_orientations=SimpleNamespace(seed_search=seed, threshold=1),
+        indexing_beam=np.array([0., 0, -1.]), eta_vector=np.array([1., 0, 0]),
         oscillation_stage=SimpleNamespace(chi=0.0))
     pd = SimpleNamespace(laue_group='Oh', B=np.eye(3), q_sym=np.ones((4, 1)),
                          unexcluded_hkls=np.array([[1, 0, 0]]))
@@ -1293,7 +1429,8 @@ def test_dashboard_progress_preserves_scores(tmp_path, monkeypatch, workers):
         eta=SimpleNamespace(range=args[7].reshape(-1, 2), tolerance=2*np.pi/32),
         omega=Omega(period=np.array([-np.pi, np.pi]), tolerance=4*np.pi/21))
     experiment = SimpleNamespace(find_orientations=settings, max_workers=workers,
-        beam=SimpleNamespace(vector=args[4]), analysis_dir=str(tmp_path / 'quiet'))
+        indexing_beam=args[4], eta_vector=np.array([1., 0, 0]), oscillation_stage=SimpleNamespace(chi=0.),
+        analysis_dir=str(tmp_path / 'quiet'))
     quiet = io.StringIO()
     monkeypatch.setattr(sys, 'stderr', quiet)
     expected = fo.score_orientations(experiment, plane, maps, quats)
@@ -1484,16 +1621,21 @@ def test_scoring_caches_invalidate_maps_threshold_and_geometry(tmp_path, monkeyp
         eta=SimpleNamespace(range=args[7].reshape(-1, 2), tolerance=2*np.pi/32),
         omega=Omega(period=np.array([-np.pi, np.pi]), tolerance=4*np.pi/21))
     experiment = SimpleNamespace(find_orientations=settings, max_workers=1,
-        beam=SimpleNamespace(vector=args[4]), analysis_dir=str(tmp_path))
+        indexing_beam=args[4], eta_vector=np.array([1., 0, 0]), oscillation_stage=SimpleNamespace(chi=0.),
+        analysis_dir=str(tmp_path))
     predict = native.scoreOrientations
     calls = []
     def record(*a):
         calls.append(1)
         return predict(*a)
     monkeypatch.setattr(native, 'scoreOrientations', record)
-    for change in ('initial', 'cached', 'beam', 'threshold', 'map', 'geometry', 'damaged', 'lazy'):
+    for change in ('initial', 'cached', 'beam', 'tilt', 'eta', 'threshold', 'map', 'geometry', 'damaged', 'lazy'):
         if change == 'beam':
-            experiment.beam.vector = np.array([.2, -.1, -1.])
+            experiment.indexing_beam = args[4] = np.array([.2, -.1, -1.])
+        elif change == 'tilt':
+            experiment.oscillation_stage.chi = .32
+        elif change == 'eta':
+            experiment.eta_vector = np.array([0., 1., 0.])
         elif change == 'threshold':
             settings.threshold = args[14] = 0.95
         elif change == 'map':
@@ -1510,9 +1652,10 @@ def test_scoring_caches_invalidate_maps_threshold_and_geometry(tmp_path, monkeyp
             lazy.ring_maps = lambda: pytest.fail('cached scoring loaded dense maps')
             maps = lazy
         np.testing.assert_array_equal(fo.score_orientations(experiment, current, maps, quats.T),
-                                      predict(*args))
-        assert len(calls) == {'initial': 1, 'cached': 1, 'beam': 1, 'threshold': 1,
-                             'map': 1, 'geometry': 2, 'damaged': 3, 'lazy': 4}[change]
+                                      predict(*args, chi=experiment.oscillation_stage.chi,
+                                              eta_reference=experiment.eta_vector))
+        assert len(calls) == {'initial': 1, 'cached': 1, 'beam': 2, 'tilt': 3, 'eta': 4,
+                              'threshold': 4, 'map': 4, 'geometry': 5, 'damaged': 6, 'lazy': 7}[change]
 
 
 def test_cpp_ring_masks_preserve_multiple_blocks():

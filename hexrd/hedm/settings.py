@@ -61,6 +61,8 @@ class OrientationMaps:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> 'OrientationMaps':
+        if d.get('bin_frames', 1) != 1:
+            raise ValueError('orientation_maps.bin_frames currently supports one frame per omega bin')
         filter_maps = d.get('filter_maps', False)
         if filter_maps is None:
             filter_maps = False
@@ -97,12 +99,12 @@ class SeedSearch:
         # `method` is a one-entry mapping: {name: {kwargs...}}
         method_dict = d.get('method') or {'label': {}}
         (name, kwargs), = method_dict.items()
-        seeds = np.atleast_1d(np.asarray(d.get('hkl_seeds', []), dtype=np.intp))
-        if seeds.ndim != 1:
+        seeds = np.atleast_1d(np.asarray(d.get('hkl_seeds', [])))
+        if seeds.ndim != 1 or seeds.size and (seeds.dtype.kind not in 'iu' or np.any(seeds < 0)):
             raise ValueError(f'hkl_seeds must be a list of ring indices, '
                              f'got {d.get("hkl_seeds")!r}')
         step = d.get('fiber_step', omega_tolerance_deg)
-        return cls(seeds, np.radians(step),
+        return cls(seeds.astype(np.intp), np.radians(step),
                    SeedSearchMethod(name.lower()), kwargs or {}, step)
 
     @property

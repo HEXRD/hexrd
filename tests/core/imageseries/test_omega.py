@@ -124,6 +124,23 @@ def test_make_wedges_decreasing_error(mock_ims):
         OmegaImageSeries(mock_ims)
 
 
+@pytest.mark.parametrize('last', [[9., 9.], [10., 9.], [9., np.nan], [9., np.inf]])
+def test_final_frame_needs_a_finite_positive_width(mock_ims, last):
+    edges = np.column_stack((np.arange(10.), np.arange(1., 11.)))
+    edges[-1] = last
+    mock_ims.metadata['omega'] = edges
+    with pytest.raises(OmegaSeriesError, match='increasing'):
+        OmegaImageSeries(mock_ims)
+
+
+def test_single_frame_and_full_turn_ranges(mock_ims):
+    limits = np.linspace(-180., 180., 11)
+    mock_ims.metadata['omega'] = np.column_stack((limits[:-1], limits[1:]))
+    images = OmegaImageSeries(mock_ims)
+    assert images.omegarange_to_frames(-170., -160.) == [0]
+    assert images.omegarange_to_frames(-170., 190.) == list(range(10))
+
+
 # --- Mapping Tests ---
 
 

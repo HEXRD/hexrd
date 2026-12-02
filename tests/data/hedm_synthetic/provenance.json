@@ -1,0 +1,88 @@
+{
+  "near_field": {
+    "forward_model": "MechVDE element-by-element finite-element diffraction",
+    "git_commit": "a1dcdeac45a3c2e874398cdf22c6b96a83e115c5",
+    "entry_point": "MechVDE.Functions.Processors.simulate_all_of_an_elements_diffraction_to_local_detector_instance",
+    "phase": "4H_SiC",
+    "reconstruction": {
+      "shape_xyz": [12, 8, 10],
+      "voxel_spacing_mm": 0.012,
+      "padding_voxels": 2,
+      "min_confidence": 0.75,
+      "absent_candidate_id": 91,
+      "absent_candidate_exp_map": [0.7, -0.11, -0.26]
+    },
+    "mesh_grain_ids": [
+      19,
+      7,
+      42
+    ],
+    "units": {
+      "counts": "12-bit ADU",
+      "omega_edges_deg": "degrees",
+      "lower_mm": "mm, lower sample corner in x/y/z",
+      "pitch_mm": "mm per original truth cell",
+      "mesh_ids": "x/y/z order",
+      "exp_maps": "radians, crystal to sample, in ids order"
+    },
+    "cases": {
+      "nominal": {
+        "specimen": "nominal",
+        "beam_flux_photons_s": 10000000000.0,
+        "finite_elements": 24,
+        "omega_range_deg": [
+          0.0,
+          180.0
+        ],
+        "counts_sha256_little_endian_uint16_c_order": "30ad8f7cd140588913c6c968679078dac954d6d9471d5ac4c81849da732d4458"
+      },
+      "holdout": {
+        "specimen": "holdout",
+        "beam_flux_photons_s": 10000000000.0,
+        "finite_elements": 24,
+        "omega_range_deg": [
+          7.0,
+          187.00000000000003
+        ],
+        "counts_sha256_little_endian_uint16_c_order": "c76d2a64d05150d8befadea22325a9c265ac1b00f05b5a98276acb67668b13ff"
+      },
+      "refined": {
+        "specimen": "holdout",
+        "beam_flux_photons_s": 10000000000.0,
+        "finite_elements": 192,
+        "omega_range_deg": [
+          7.0,
+          187.00000000000003
+        ],
+        "counts_sha256_little_endian_uint16_c_order": "73ea882f3bbc603cd1f845bc6a9d46e5230b3bd02f605c5ea6bb679792cfe50d"
+      },
+      "saturated": {
+        "specimen": "nominal",
+        "beam_flux_photons_s": 10000000000000.0,
+        "finite_elements": 24,
+        "omega_range_deg": [
+          0.0,
+          180.0
+        ],
+        "counts_sha256_little_endian_uint16_c_order": "9335c87d4f42262c302330ca2301083750a62ee0617da1703cbfd70c8a1f59d1"
+      }
+    }
+  },
+  "far_field": {
+    "forward_model": "generate_far_field.py: elastic Bragg equation, ray-plane intersection and finite Gaussian spots",
+    "phase": "Ta, BCC",
+    "units": {
+      "truth.txt": "rotation vector (rad), centroid (mm), inverse stretch (sample frame Mandel order 11 22 33 23 13 12)"
+    },
+    "cases": {
+      "first": {
+        "left_sha256_frame_ids_indices_data": "7df3b540ecb954e8a6a3d518cb177e946621398aab30c309c6096406f6f80684",
+        "right_sha256_frame_ids_indices_data": "32c41d6293d54ba5df5adc2dea1b0dbf3a93ef41473a629ee6259eb54e12f003"
+      },
+      "second": {
+        "left_sha256_frame_ids_indices_data": "68685163bf76a7ecb518a0942d0d0a0617e20204079dee230d2e68fe978893e2",
+        "right_sha256_frame_ids_indices_data": "a9498808338e5ef8a9bdf315ad0a235a6014e81262b578ccc7259e8946ad8d6e"
+      }
+    }
+  }
+}

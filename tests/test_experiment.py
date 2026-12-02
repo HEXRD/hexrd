@@ -527,8 +527,8 @@ def test_near_field_experiment(synthetic_config, ruby_materials_file, monkeypatc
         pytest.fail('the supplied two-theta limit already determines the material cutoff')
 
     monkeypatch.setattr(nf.instrument, 'max_tth', unexpected_grid)
-    grains = np.array([[0, 0.9, 1., 0.2, 0.3, 0.4], [1, 0.4, 0.5, 0.1, 0.1, 0.1],
-                       [2, 0.6, 0.8, 0.7, 0.8, 0.9]])
+    grains = np.array([[19, 0.9, 1., 0.2, 0.3, 0.4], [1, 0.4, 0.5, 0.1, 0.1, 0.1],
+                       [7, 0.6, 0.8, 0.7, 0.8, 0.9]])
     path = synthetic_config.parent / 'grains.out'
     np.savetxt(path, grains if bound else grains[:1])
     experiment, ids = gen_trial_exp_data(
@@ -547,7 +547,7 @@ def test_near_field_experiment(synthetic_config, ruby_materials_file, monkeypatc
     np.testing.assert_array_equal(experiment.exp_maps, expected)
     np.testing.assert_array_equal(experiment.rMat_c, rotations.rotMatOfExpMap(expected.T))
     np.testing.assert_array_equal(experiment.source_rows, np.repeat(selected, len(offsets)))
-    np.testing.assert_array_equal(ids, np.tile(selected, 27 * int(bound) if bound else 1))
+    np.testing.assert_array_equal(ids, grains[experiment.source_rows, 0])
     experiment.row_dilation = 1
     assert pickle.loads(pickle.dumps(experiment)).row_dilation == 1
 
@@ -569,6 +569,9 @@ def test_near_field_packed_simulation(synthetic_config: Path, ruby_materials_fil
     grains = np.array([[.1, .2, .3, 0., 0., 0., 1., 1., 1., 0., 0., 0.]])
     path = directory / 'simulated.npy'
     packed = nfutil.get_simulate_diffractions(grains, exp, path)
+    voxels = np.array([[0., 0., 0.], [8., 4., 0.], [-8., -4., 0.]])
+    confidence = nfutil.test_orientations(packed, exp, voxels, nfutil.ProcessController())
+    assert confidence[0, 0] == 1. and np.all(confidence[0, 1:] < confidence[0, 0])
 
     instrument_model = nfutil.load_instrument(instrument)
     _, _, angles, xy, _ = instrument_model.simulate_rotation_series(
@@ -603,7 +606,8 @@ def test_near_field_worker_context(start_method, monkeypatch):
         rMat_d=np.eye(3), rMat_c=np.eye(3)[None], tVec_d=np.array([0., 0., -100.]),
         tVec_s=np.zeros(3), base=np.array([-1., -1., 0.]), inv_deltas=np.array([5., 5., 1.]),
         clip_vals=np.array([10, 10]), bsp=np.array([0., 0.]), distortion=None,
-        chi=0., n_grains=1,
+        chi=0., n_grains=1, nframes=2, nrows=10, ncols=10,
+        beam_vector=np.array([0., 0., -1.]), eta_vector=np.array([1., 0., 0.]),
     )
     angles = np.array([[.002, 0., 0.1], [.003, 1., 0.2]])
     sample = xfcapi.make_sample_rmat(0., angles[:, 2])
@@ -627,6 +631,11 @@ def test_near_field_worker_context(start_method, monkeypatch):
                                               nfutil.null_progress_observer(), ncpus=2, chunk_size=2)
         local = nfutil.test_orientations(images, exp, coords, controller, start_method)
         np.testing.assert_array_equal(local, expected[:, 1:4])
+        serial = nfutil.ProcessController(ncpus=1)
+        packed = np.packbits(images.astype('uint8'), axis=2)
+        np.testing.assert_array_equal(nfutil.test_orientations(packed, exp, coords, serial), local)
+        with pytest.raises(ValueError, match='image stack'):
+            nfutil.test_orientations(images[:, :, :-1], exp, coords, serial)
 
     def shift(xy, offset, *, invert):
         assert invert
@@ -1170,6 +1179,111 @@ def test_automatic_maps_follow_mask_policy(synthetic_config: Path, ruby_material
         assert (maps.masked_eta_bins or 'exclude') == policy
         with np.load(experiment.eta_ome_maps_file) as archive:
             assert ('masked_eta_bins' in archive.files) == (policy == 'zero')
+
+
+def test_near_field_confidence_excludes_unobserved_angles_and_remaps_all_trials():
+    from hexrd.hedm.grainmap import nfutil
+
+    frames = np.array([[[1, 0]], [[0, 1]]], dtype=np.uint8)
+    xy = np.array([[0., 0.], [1., 0.], [1., 0.], [1., 0.], [0., 0.]])
+    omega = np.array([.5, 1.5, -.1, 2., np.nan])
+    value = nfutil._quant_and_clip_confidence(xy, omega, frames, np.zeros(3), np.ones(3),
+                                              np.array([2, 1]), np.zeros(2))
+    assert value == 1.
+    confidence = np.array([[.8, .1, .2], [.3, .9, .2]])
+    ids, scores = nfutil.process_raw_confidence(confidence, id_remap=[19, 7], min_thresh=.25)
+    np.testing.assert_array_equal(ids, [19, 7, -1])
+    np.testing.assert_array_equal(scores, [.8, .9, .2])
+    with pytest.raises(ValueError, match='every trial'):
+        nfutil.process_raw_confidence(confidence, id_remap=[19])
+
+
+def test_near_field_ties_are_between_physical_grains() -> None:
+    from hexrd.hedm.grainmap.nfutil import process_raw_confidence
+
+    scores = np.array([[1., .9, .1], [1., .9, .2], [1., .1, .2]])
+    ids = np.array([19, 19, 7], dtype=np.uint16)
+    for order in ([0, 1, 2], [2, 1, 0]):
+        labels, peak = process_raw_confidence(scores[order], (1, 3), ids[order], min_thresh=.2)
+        np.testing.assert_array_equal(labels, [[-1, 19, -1]])
+        np.testing.assert_array_equal(peak, [[1., .9, .2]])
+        legacy, _ = process_raw_confidence(scores[order], id_remap=ids[order], allow_ties=True)
+        assert legacy[0] == ids[order[0]]
+    with pytest.raises(ValueError, match='threshold'):
+        process_raw_confidence(scores, min_thresh=np.nan)
+
+
+@pytest.mark.parametrize('style', ['yaml', 'hdf5'])
+@pytest.mark.parametrize('multiple_beams', [False, True])
+def test_calibration_round_trip_preserves_angular_frame(synthetic_config, tmp_path, style, multiple_beams):
+    from hexrd.core.instrument import HEDMInstrument
+    from hexrd.hedm.experiment import HedmExperiment
+
+    path = tmp_path / 'instrument.yml'
+    geometry = yaml.safe_load(path.read_text())
+    if multiple_beams:
+        geometry['beam'] = {k: {'energy': energy, 'vector': {'azimuth': az, 'polar_angle': 90.}}
+                            for k, energy, az in [('A', 70., 90.), ('B', 90., 80.)]}
+        path.write_text(yaml.safe_dump(geometry))
+        with pytest.raises(ValueError, match='active_beam'):
+            HedmExperiment(str(synthetic_config))
+    instrument = HEDMInstrument(instrument_config=geometry, active_beam_name='B' if multiple_beams else None)
+    with pytest.raises(ValueError, match='unit vector'):
+        instrument.eta_vector = [0., np.nan, 0.]
+    instrument.eta_vector = [0., 1., 0.]
+    target = tmp_path / ('calibration.yml' if style == 'yaml' else 'calibration.hexrd')
+    instrument.write_config(file=str(target), style=style)
+    config = next(yaml.safe_load_all(synthetic_config.read_text()))
+    config['instrument'] = str(target)
+    synthetic_config.write_text(yaml.safe_dump(config))
+    experiment = HedmExperiment(str(synthetic_config))
+    np.testing.assert_array_equal(experiment.eta_vector, instrument.eta_vector)
+    assert experiment.instrument.active_beam_name == instrument.active_beam_name
+    assert experiment.beam.energy == instrument.beam_energy
+    np.testing.assert_allclose(experiment.beam.vector, instrument.beam_vector)
+    xy = np.array([[.2, .4]])
+    expected, _ = instrument.detectors['p0'].cart_to_angles(xy)
+    observed, _ = experiment.instrument.detectors['p0'].cart_to_angles(xy)
+    np.testing.assert_allclose(observed, expected, rtol=0, atol=1e-14)
+
+
+def test_named_panel_applies_its_roi_to_both_workflows(synthetic_config):
+    path = synthetic_config.parent / 'instrument.yml'
+    geometry = yaml.safe_load(path.read_text())
+    geometry['detectors']['p0']['pixels'].update(rows=2, columns=3, roi=[1, 2])
+    path.write_text(yaml.safe_dump(geometry))
+    experiment = HedmExperiment(str(synthetic_config))
+    view, = experiment.image_series_list
+    expected = view._parent[0][1:3, 2:5].toarray()
+    np.testing.assert_array_equal(view[0].toarray(), expected)
+    np.testing.assert_array_equal(experiment.image_series['p0'][0].toarray(), expected)
+    geometry['detectors']['p0']['pixels']['roi'] = [3, 4]
+    path.write_text(yaml.safe_dump(geometry))
+    with pytest.raises(ValueError, match='exceeds image shape'):
+        HedmExperiment(str(synthetic_config))
+
+
+def test_automatic_map_checks_inputs_and_filters_clean_and_cached(synthetic_config, ruby_materials_file):
+    from hexrd.core.material.material_data import Material
+    from hexrd.hedm.eta_omega import load_or_build_eta_omega_maps
+
+    experiment = HedmExperiment(str(synthetic_config))
+    planes = Material('ruby', ruby_materials_file, dmin=1.6, beam_energy=80.).plane_data
+    # Put a synthetic ring over the small panel so changing the threshold changes measured counts.
+    planes.two_thetas[:] = 0
+    options = experiment.config['find_orientations']['orientation_maps']
+    options.update(threshold=0, filter_maps=True)
+    filtered = load_or_build_eta_omega_maps(experiment, planes, clean=True)
+    with np.load(experiment.eta_ome_maps_file) as archive:
+        raw = archive['dataStore']
+    np.testing.assert_array_equal(filtered.ring_maps, raw - np.nanmedian(raw, axis=1, keepdims=True))
+    assert np.any(np.nan_to_num(raw) != np.nan_to_num(filtered.ring_maps))
+    cached = load_or_build_eta_omega_maps(experiment, planes)
+    np.testing.assert_array_equal(cached.ring_maps, filtered.ring_maps)
+    options.update(threshold=1e12, filter_maps=False)
+    updated = load_or_build_eta_omega_maps(experiment, planes)
+    assert np.nanmax(updated.ring_maps) == 0
+    np.testing.assert_array_equal(np.isnan(updated.ring_maps), np.isnan(raw))
 
 
 def test_staged_map_builder_rejects_nonplanar_panels(synthetic_config: Path) -> None:

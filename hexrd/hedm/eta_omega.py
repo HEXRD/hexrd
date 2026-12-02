@@ -4,18 +4,21 @@ import os
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
+from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Optional
 
 import numpy as np
 from pydantic.dataclasses import dataclass
 
-from hexrd.core import constants as const, distortion as distortion_pkg, matrixutil as mutil, rotations
+from hexrd.core import constants as const, distortion as distortion_pkg, rotations
 from hexrd.core.experiment import Detector, ImageSeries, RoiImageSeries, _csr_chunks as _pixel_chunks
 from hexrd.core.extensions import transforms_c_api, transforms as native
 from hexrd.core.material.material_data import PlaneData, load_plane_data_cached
 from hexrd.core.utils.concurrent import map_buffered
 from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache
+from hexrd.hedm._images import _file_identity
 from hexrd.hedm.experiment import HedmExperiment, _AdapterImageSeries
 from hexrd.hedm._progress import activity, check_cancelled, diagnostic, progress_bar, report_hkls, stage
 from hexrd.hedm._results import ResultStream, staged_results
@@ -90,11 +93,45 @@ def _validate_planar_detectors(experiment: HedmExperiment) -> None:
                 f'find-orientations supports planar detectors only; {name!r} is {kind!r}')
 
 
+def _map_input_key(experiment: HedmExperiment, planes: PlaneData) -> str | None:
+    """Identify self-contained acquisition files and the inputs used to bin them."""
+    sources = []
+    for series in experiment.image_series_list:
+        parent = series._parent if isinstance(series, RoiImageSeries) else series
+        if isinstance(parent, _AdapterImageSeries):
+            from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
+            adapter = getattr(parent._series, '_adapter', None)
+            if (not isinstance(adapter, FrameCacheImageSeriesAdapter) or adapter._style not in ('npz', 'fch5')
+                    or not isinstance(adapter._fname, (str, os.PathLike))):
+                return None
+            path = Path(adapter._fname)
+            if adapter._style == 'fch5':
+                import h5py
+                with h5py.File(path, 'r') as f:
+                    if any(not isinstance(f.get(name, getlink=True), h5py.HardLink)
+                           or f[name].is_virtual or f[name].external for name in ('data', 'indices', 'frame_ids')):
+                        return None
+        else:
+            path = Path(parent._filename)
+        sources.append((series.panel, str(path.resolve()), _file_identity(path.stat()),
+                        getattr(series, '_roi', None)))
+    settings = experiment.find_orientations.orientation_maps
+    return fingerprint(dict(sources=sources, geometry={n: asdict(p) for n, p in experiment.detectors.items()},
+                            threshold=settings.threshold, hkls=settings.active_hkls, step=settings.eta_step,
+                            masked=settings.masked_eta_bins, width=experiment.active_material.two_theta_width,
+                            wavelength=planes.wavelength, laue=planes.laue_group, strain=planes.strain_magnitude),
+                       arrays=(experiment.beam.vector, experiment.eta_vector, experiment.oscillation_stage.translation,
+                               planes.B, planes.hkls, planes.exclusions, planes.two_thetas, planes.lattice_parameters,
+                               planes.master_hkl_ids, *planes.symm_hkls,
+                               *(s.omega for s in experiment.image_series_list)),
+                       files=(__file__, native.__file__, transforms_c_api.__file__))
+
+
 @stage('Eta/omega maps')
 def load_or_build_eta_omega_maps(experiment: HedmExperiment, plane_data: PlaneData,
                                  clean: bool = False, *,
                                  _defer_save: Callable[[Callable[[], None]], None] | None = None) -> EtaOmegaMaps:
-    """Load or build eta-omega maps, applying configured filters unless clean.
+    """Load or build raw eta-omega maps, then apply the configured analysis filters.
 
     Saved maps retain their crystallography for fiber generation and scoring.
     ``clean`` forces rebuilding and saving the unfiltered maps.
@@ -102,22 +139,26 @@ def load_or_build_eta_omega_maps(experiment: HedmExperiment, plane_data: PlaneDa
     om = experiment.find_orientations.orientation_maps
     path = experiment.eta_ome_maps_file
     source_cache = os.path.join(_cache_dir(experiment), 'map-source.npz')
+    verify_inputs = om.file is None and bool(experiment.image_series_list)
+    input_key = _map_input_key(experiment, plane_data) if verify_inputs else None
+    if verify_inputs and not clean and os.path.exists(path):
+        previous = load_array_cache(source_cache, fingerprint({}, files=(path,)))
+        clean = input_key is None or previous is None or previous.get('inputs') != input_key
     if clean or not os.path.exists(path):
         activity('Building from detector frames')
         maps = build_eta_omega_maps(experiment, plane_data)
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         activity('Saving eta/omega maps')
         def save() -> None:
-            _save_eta_omega_maps(maps, path, plane_data, np.radians(om.eta_step))
-            save_array_cache(source_cache, fingerprint({}, files=(path,)), content_key=_map_key(maps))
+            _save_eta_omega_maps(maps, path, plane_data, np.radians(360 / (len(maps.eta_edges) - 1)))
+            save_array_cache(source_cache, fingerprint({}, files=(path,)), content_key=_map_key(maps),
+                             inputs=input_key or '')
 
         # A clean run consumes these maps read-only. Filtering below can change them in place.
-        if clean and _defer_save is not None:
+        if clean and _defer_save is not None and not om.filter_maps:
             _defer_save(save)
         else:
             save()
-        if clean:
-            return maps
     else:
         activity('Loading saved maps')
         maps = _load_eta_omega_maps(path, plane_data,
@@ -126,9 +167,11 @@ def load_or_build_eta_omega_maps(experiment: HedmExperiment, plane_data: PlaneDa
         # A named archive supplies its own coverage.
         changed_coverage = (om.file is None
                             and (maps.masked_eta_bins or 'exclude') != om.masked_eta_bins)
-        if changed_coverage or np.any((maps.ring_ids < 0)
-                                      | (maps.ring_ids >= len(map_plane.unexcluded_hkls))):
-            maps = load_or_build_eta_omega_maps(
+        invalid = np.any((maps.ring_ids < 0) | (maps.ring_ids >= len(map_plane.unexcluded_hkls)))
+        if invalid and om.file is not None:
+            raise ValueError('The configured map archive contains ring IDs outside its crystal phase')
+        if changed_coverage or invalid:
+            return load_or_build_eta_omega_maps(
                 experiment, plane_data if changed_coverage else map_plane, clean=True)
         else:
             report_hkls('Map', map_plane.unexcluded_hkls[maps.ring_ids])
@@ -196,29 +239,19 @@ def build_eta_omega_maps(experiment: HedmExperiment,
     ring_ids, two_theta_ranges = _map_rings(experiment, plane_data)
     report_hkls('Map', plane_data.unexcluded_hkls[ring_ids])
 
-    eta_step = np.radians(fo.orientation_maps.eta_step)
     eta_edges = _eta_bin_edges(fo.orientation_maps.eta_step)
     n_eta = len(eta_edges) - 1
-    row_of_frame, omegas, omega_edges, period = _omega_grid(
-        experiment.image_series_list[0])
+    eta_step = np.radians(360 / n_eta)
+    active = [experiment._detector_view(ims) for ims in experiment.image_series_list]
+    if not active:
+        raise ValueError('At least one detector image series is required to build orientation maps')
+    row_of_frame, omegas, omega_edges, period = _omega_grid(*active)
+    panel_rows = dict(zip(map(id, active), np.split(row_of_frame, np.cumsum(list(map(len, active)))[:-1])))
     ring_maps = np.empty((len(two_theta_ranges), len(omegas), n_eta))
     for intensity in ring_maps:
         for start in range(0, len(omegas), 256):
             check_cancelled()
             intensity[start:start + 256].fill(np.nan)
-
-    active = []
-    for ims in experiment.image_series_list:
-        if ims.panel not in experiment.detectors:
-            continue
-        detector = experiment.detectors[ims.panel]
-        shape = (detector.pixels.rows, detector.pixels.columns)
-        if ims.shape != shape:
-            if any(actual < required for actual, required in zip(ims.shape, shape)):
-                raise ValueError(f'Image shape {ims.shape} is smaller than detector '
-                                 f'{ims.panel!r} shape {shape}')
-            ims = RoiImageSeries(ims.panel, ims, [0, 0], shape)
-        active.append(ims)
     panel_order = {name: i for i, name in enumerate(experiment.detectors)}
     active.sort(key=lambda ims: panel_order[ims.panel])
 
@@ -231,7 +264,7 @@ def build_eta_omega_maps(experiment: HedmExperiment,
             processed = 0
             dtype = ims.dtype
             # Preserve NaN gaps; covered bins sum intensities across panels.
-            rows = row_of_frame[:len(ims)]
+            rows = panel_rows[id(ims)]
             if histograms is None:
                 for ring, covered_eta in enumerate(coverage):
                     bins = np.flatnonzero(covered_eta)
@@ -324,7 +357,8 @@ def _iter_panel_bins(experiment: HedmExperiment, active: list[Image], two_theta_
         if panels is None:
             return (*_cached_panel_bin_data(
                 experiment, series.panel, two_theta_ranges, eta_edges, count_masked), None)
-        plan, coverage = _histogram_plan(panels[series.panel], two_theta_ranges, eta_edges, count_masked)
+        plan, coverage = _histogram_plan(panels[series.panel], two_theta_ranges, eta_edges, count_masked,
+                                         experiment.oscillation_stage.translation)
         return None, None, coverage, plan
 
     if experiment.max_workers == 1:
@@ -380,12 +414,12 @@ class _RingHistograms:
             target[valid] = np.where(np.isnan(previous), 0., previous) + counts[valid]
 
 
-def _histogram_plan(panel: InstrumentPanel, two_theta_ranges: np.ndarray,
-                    eta_edges: np.ndarray, count_masked: bool = False) -> tuple[_RingHistograms, np.ndarray]:
+def _histogram_plan(panel: InstrumentPanel, two_theta_ranges: np.ndarray, eta_edges: np.ndarray,
+                    count_masked: bool = False, origin: np.ndarray = const.zeros_3) -> tuple[_RingHistograms, np.ndarray]:
     """Precompute weighted-histogram ordering and share one pixel lookup across disjoint rings."""
     from hexrd.core.utils.panel_buffer import panel_buffer_as_2d_array
 
-    tth, eta = (angles.ravel() for angles in panel.pixel_angles())
+    tth, eta = (angles.ravel() for angles in panel.pixel_angles(origin=origin))
     buffer = panel_buffer_as_2d_array(panel).ravel()
     rings, bins = len(two_theta_ranges), len(eta_edges) - 1
     coverage = np.zeros((rings, bins), dtype=bool)
@@ -422,31 +456,39 @@ def _histogram_plan(panel: InstrumentPanel, two_theta_ranges: np.ndarray,
     return _RingHistograms(tth.size, plans, lookups, masked_only), coverage
 
 
-def _omega_grid(image_series: Image) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Use the legacy wedge handling and arithmetic to preserve map-axis bytes."""
+def _omega_grid(image_series: Image, *others: Image) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Map each acquired frame to its own angular bin on a shared one-turn grid."""
     from hexrd.core.imageseries.omega import OmegaImageSeries
 
-    series = OmegaImageSeries(image_series)  # type: ignore[arg-type]  # Accepts HEDM's metadata/sequence interface.
-    omega_degrees = series.omega
-    period_degrees = omega_degrees[0, 0] + np.r_[0.0, 360.0]
-    rows = np.arange(len(series))
-    if series.nwedges > 1:
-        wedges = series.omegawedges.wedges
-        widths = [(w['ostop']-w['ostart'])/w['nsteps'] for w in wedges]
-        if mutil.uniqueVectors(np.atleast_2d(widths), tol=1e-6).size != 1:
-            raise ValueError('a multi-wedge scan must use one omega step size')
-        lo = wedges[0]['ostart']
-        hi = float(rotations.mapAngle(wedges[-1]['ostop'], period_degrees, units='degrees'))
-        edges_degrees = np.linspace(lo, hi, int((hi-lo)/widths[0])+1)
-        omega_degrees = np.column_stack((edges_degrees[:-1], edges_degrees[1:]))
-        rows = np.flatnonzero([series.omega_to_frame(o)[0] != -1
-                               for o in np.average(omega_degrees, axis=1)])
+    scans = [OmegaImageSeries(ims).omega for ims in (image_series, *others)]  # type: ignore[arg-type]
+    omega_degrees = scans[0]
+    lo = float(omega_degrees[0, 0])
+    width = float(np.mean(np.diff(omega_degrees.astype(float), axis=1)))
+    period_degrees = lo + np.r_[0.0, 360.0]
+    rows_by_panel = []
+    for angles in scans:
+        precision = np.finfo(angles.dtype).eps if angles.dtype.kind == 'f' else 0.
+        tol = min(max(OmegaImageSeries.DFLT_TOL, 2 * precision * np.max(abs(angles))), width / 4)
+        delta = angles[:, 1] - angles[:, 0]
+        if not np.allclose(delta, width, rtol=0, atol=tol):
+            raise ValueError('orientation maps require one omega step size for all frames and panels')
+        starts = (angles[:, 0] - lo) % 360
+        starts[360 - starts <= tol] = 0
+        rows = np.rint(starts / width).astype(np.intp)
+        if (np.any(abs(starts - rows * width) > tol) or np.max(starts + delta) > 360 + tol
+                or len(np.unique(rows)) != len(rows)):
+            raise ValueError('omega frames must occupy distinct, aligned bins within one turn per panel')
+        rows_by_panel.append(rows)
+    count = max(int(r.max()) for r in rows_by_panel) + 1
+    if count != len(omega_degrees) or not np.array_equal(rows_by_panel[0], np.arange(count)):
+        boundaries = lo + np.arange(count + 1) * width
+        omega_degrees = np.column_stack((boundaries[:-1], boundaries[1:]))
     period = np.radians(period_degrees)
     omegas = rotations.mapAngle(np.radians(np.average(omega_degrees, axis=1)), period)
     edges = rotations.mapAngle(np.radians(np.r_[omega_degrees[:, 0], omega_degrees[-1, 1]]), period)
     if abs(edges[0]-edges[-1]) <= const.sqrt_epsf:
         edges[-1] = edges[-2] + np.radians(omega_degrees[0, 1]-omega_degrees[0, 0])
-    return rows, omegas, edges, period
+    return np.concatenate(rows_by_panel), omegas, edges, period
 
 
 def _save_eta_omega_maps(maps: EtaOmegaMaps, path: str,
@@ -506,11 +548,14 @@ def _load_eta_omega_maps(path: str, plane_data: PlaneData,
             ring_of_hkl = {h: i for i, h in enumerate(plane_data.master_hkl_ids)}
             ring_ids = np.array([ring_of_hkl.get(h, len(plane_data.unexcluded_hkls))
                                  for h in d['iHKLList']], dtype=int)
+            if np.any(ring_ids == len(plane_data.unexcluded_hkls)):
+                raise ValueError('The map archive contains reflections excluded from its stored crystal phase')
             half = np.radians(two_theta_width) / 2
             tths = plane_data.two_thetas[~plane_data.exclusions][ring_ids]
             two_theta_ranges = np.column_stack([tths - half, tths + half])
             period = omega_edges[0] + np.r_[0.0, 2 * np.pi]
-            eta_step = float(d['etas'][1] - d['etas'][0])
+            centers = d['etas']
+            eta_step = float(np.diff(centers if len(centers) > 1 else eta_edges)[0])
         else:                 # plain-array archive
             eta_edges, omega_edges = d['eta_edges'], d['omega_edges']
             omegas, period = d['omegas'], d['omega_period']
@@ -550,11 +595,15 @@ def _filter_maps(maps: EtaOmegaMaps, median: bool,
 
 def _eta_bin_edges(step: float) -> np.ndarray:
     """Return full-circle eta edges in radians for a step given in degrees."""
-    n = int(360.0 / step)
-    return rotations.mapAngle(np.radians(step * np.linspace(0.0, n, num=n + 1)) - np.pi)
+    if not np.isfinite(step) or not 0 < step <= 360:
+        raise ValueError('eta_step must be finite and in (0, 360] degrees')
+    n = round(360 / step)
+    return rotations.mapAngle(np.radians((360 / n) * np.linspace(0.0, n, num=n + 1)) - np.pi)
 
 
-def _panel_pixel_angles(detector: Detector, beam_vector: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _panel_pixel_angles(detector: Detector, beam_vector: np.ndarray,
+                        eta_vector: np.ndarray = const.eta_vec,
+                        origin: np.ndarray = const.zeros_3) -> tuple[np.ndarray, np.ndarray]:
     """Return flat two-theta and eta arrays in radians, including distortion."""
     rmat_b = np.eye(3)
     grid_i, grid_j = detector.pixel_coordinates
@@ -571,21 +620,22 @@ def _panel_pixel_angles(detector: Detector, beam_vector: np.ndarray) -> tuple[np
         ac(detector.transform.rotation_matrix),
         ac(rmat_b),
         ac(detector.transform.translation).ravel(),
-        np.zeros(3), np.zeros(3),
-        ac(beam_vector), ac(rmat_b[:, 0]))
+        ac(origin), np.zeros(3),
+        ac(beam_vector), ac(eta_vector))
     return ptth, peta
 
 
 def _panel_bin_data(
         detector: Detector, beam_vector: np.ndarray, two_theta_ranges: np.ndarray,
-        eta_edges: np.ndarray, count_masked: bool = False,
+        eta_edges: np.ndarray, count_masked: bool = False, eta_vector: np.ndarray = const.eta_vec,
+        origin: np.ndarray = const.zeros_3,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return per-pixel eta bins, packed ring masks, and per-ring eta coverage.
 
     Ring ranges and eta edges are in radians.
     """
 
-    ptth, peta = _panel_pixel_angles(detector, beam_vector)
+    ptth, peta = _panel_pixel_angles(detector, beam_vector, eta_vector, origin)
     n_eta = len(eta_edges) - 1
     # Histogram bins are left-closed, with the final bin also right-closed.
     eta_bin = np.minimum(
@@ -606,13 +656,12 @@ def _cached_panel_bin_data(
         eta_edges: np.ndarray, count_masked: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Reuse geometry across scans while still rebuilding maps from live pixels."""
-    from dataclasses import asdict
     import hashlib
-    from pathlib import Path
     from hexrd.core.extensions import transforms, inverse_distortion
     from hexrd.core.utils import panel_buffer
 
     detector = experiment.detectors[panel]
+    geometry = (experiment.eta_vector, experiment.oscillation_stage.translation)
     sources = [Path(__file__),
                Path(transforms_c_api.__file__), Path(transforms.__file__),
                Path(inverse_distortion.__file__), Path(panel_buffer.__file__)]
@@ -629,9 +678,9 @@ def _cached_panel_bin_data(
             sources.append(Path(inspect.getfile(mapping_type)))
         except TypeError:
             return _panel_bin_data(detector, experiment.beam.vector,
-                                   two_theta_ranges, eta_edges, count_masked)
+                                   two_theta_ranges, eta_edges, count_masked, *geometry)
     key = fingerprint(dict(detector=asdict(detector), count_masked=count_masked),
-                      arrays=(experiment.beam.vector, two_theta_ranges, eta_edges),
+                      arrays=(experiment.beam.vector, *geometry, two_theta_ranges, eta_edges),
                       files=sources, packages=('numpy',))
     name = hashlib.sha256(panel.encode()).hexdigest()[:16]
     path = Path(_cache_dir(experiment)) / f'panel-{name}.npz'
@@ -640,7 +689,7 @@ def _cached_panel_bin_data(
         return saved['eta_bin'], saved['ring_masks'], saved['coverage']
 
     eta_bin, masks, coverage = _panel_bin_data(
-        detector, experiment.beam.vector, two_theta_ranges, eta_edges, count_masked)
+        detector, experiment.beam.vector, two_theta_ranges, eta_edges, count_masked, *geometry)
     eta_bin = eta_bin.astype(np.int32)
     save_array_cache(path, key, compressed=True, eta_bin=eta_bin,
                      ring_masks=masks, coverage=coverage)

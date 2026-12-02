@@ -436,6 +436,8 @@ class InstrumentConfig(TypedDict):
     detectors: dict[str, DetectorConfig]
     beam: BeamConfig | dict[str, BeamConfig]
     oscillation_stage: OscillationStageConfig
+    active_beam: NotRequired[str]
+    eta_vector: NotRequired[Sequence[float] | NDArray[np.float64]]
     id: NotRequired[str]
     physics_package: NotRequired[AbstractPhysicsPackage | None]
     calibration_crystal: NotRequired[dict[int | str, CalibrationCrystalConfig]]
@@ -446,7 +448,6 @@ class HEDMInstrument(object):
     Abstraction of XRD instrument.
 
     * Distortion needs to be moved to a class with registry; tuple unworkable
-    * where should reference eta be defined? currently set to default config
     """
 
     def __init__(
@@ -500,6 +501,10 @@ class HEDMInstrument(object):
             if instrument_config.get('physics_package', None) is not None:
                 self.physics_package = instrument_config['physics_package']
 
+            if eta_vector is None and 'eta_vector' in instrument_config:
+                self.eta_vector = instrument_config['eta_vector']
+            if self._active_beam_name is None:
+                self._active_beam_name = instrument_config.get('active_beam')
             xrs_config = instrument_config['beam']
             if 'energy' in xrs_config and 'vector' in xrs_config:
                 # Assume single beam. Load the same way as multibeam
@@ -873,7 +878,7 @@ class HEDMInstrument(object):
         x = np.array(x).flatten()
         if len(x) != 3:
             raise ValueError("eta_vector must be a 3-element array-like")
-        elif np.abs(np.linalg.norm(x) - 1) > np.finfo(float).eps:
+        elif not np.isfinite(x).all() or np.abs(np.linalg.norm(x) - 1) > np.finfo(float).eps:
             raise ValueError("eta_vector must be a unit vector")
         self._eta_vector = x
         # ...maybe change dictionary item behavior for 3.x compatibility?
@@ -936,6 +941,10 @@ class HEDMInstrument(object):
             'oscillation_stage': {'chi': self.chi, 'translation': self.tvec.tolist()},
             'detectors': det_dict,
         }
+        if not np.array_equal(self.eta_vector, eta_vec_DFLT):
+            par_dict['eta_vector'] = np.asarray(self.eta_vector).tolist()
+        if style.lower() == 'yaml' and len(beam_dict) > 1 and self.active_beam_name is not None:
+            par_dict['active_beam'] = self.active_beam_name
         if calibration_dict:
             par_dict['calibration_crystal'] = calibration_dict
 
@@ -1387,7 +1396,7 @@ class HEDMInstrument(object):
             ]
         )
         lab_coords = (ang_centers[:, None, :] + offsets).reshape(-1, 3)
-        det_xy, _, _ = _project_on_detector_plane(
+        det_xy, _, projected = _project_on_detector_plane(
             lab_coords,
             panel.rmat,
             rMat_c,
@@ -1396,8 +1405,13 @@ class HEDMInstrument(object):
             tVec_c,
             self.tvec,
             panel.distortion,
+            self.beam_vector,
+            self.eta_vector,
         )
-
+        if not np.all(projected):
+            corners = np.full((len(projected), 2), np.nan)
+            corners[projected] = det_xy
+            det_xy = corners
         _, on_panel = panel.clip_to_panel(det_xy, buffer_edges=True)
         mask = on_panel.reshape(-1, 4).all(axis=1)
         return det_xy, mask
@@ -1409,8 +1423,16 @@ class HEDMInstrument(object):
         rMat_c: NDArray[np.float64],
         tVec_c: NDArray[np.float64],
     ) -> NDArray[np.float64]:
-        xy = transforms._measuredXY(np.atleast_2d(meas_angles), panel.rmat, rMat_c,
-            self.chi, panel.tvec.ravel(), self.tvec.ravel(), tVec_c.ravel(), self.beam_vector.ravel())
+        if np.array_equal(self.eta_vector, ct.eta_vec):
+            xy = transforms._measuredXY(np.atleast_2d(meas_angles), panel.rmat, rMat_c,
+                self.chi, panel.tvec.ravel(), self.tvec.ravel(), tVec_c.ravel(), self.beam_vector.ravel())
+        else:
+            angles = np.atleast_2d(meas_angles)
+            points, _, valid = _project_on_detector_plane(
+                angles, panel.rmat, rMat_c, self.chi, panel.tvec, tVec_c, self.tvec,
+                beamVec=self.beam_vector, etaVec=self.eta_vector)
+            xy = np.full((len(angles), 2), np.nan)
+            xy[valid] = points
         if panel.distortion is not None:
             xy = np.vstack([panel.distortion.apply_inverse(point[None, :]) for point in xy])
         return xy[0] if meas_angles.ndim == 1 else xy

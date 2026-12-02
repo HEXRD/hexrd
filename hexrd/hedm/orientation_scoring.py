@@ -72,6 +72,14 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
     """
     plane_data = getattr(maps, 'plane_data', None) or plane_data
     fo = experiment.find_orientations
+    q_fibers = rotations.checked_quaternions(q_fibers)
+    for edges in (maps.omega_edges, maps.eta_edges):
+        widths = np.diff(edges)
+        if (edges.ndim != 1 or not widths.size or not np.all(np.isfinite(edges)) or not np.all(widths > 0)
+                or not np.allclose(widths, np.mean(widths), rtol=1e-5, atol=1e-10)):
+            raise ValueError('Scoring requires finite, increasing and uniformly spaced map edges')
+    if np.any((maps.ring_ids < 0) | (maps.ring_ids >= len(plane_data.unexcluded_hkls))):
+        raise ValueError('Map ring IDs must index the included plane families')
     report_hkls('Scoring', plane_data.unexcluded_hkls[maps.ring_ids])
     if q_fibers.shape[1] == 0:
         return np.empty(0)
@@ -94,7 +102,8 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
         fo.eta.tolerance / abs(maps.eta_edges[1] - maps.eta_edges[0])))
 
     bmat = np.ascontiguousarray(plane_data.B)
-    beam_vector = const.beam_vec  # Match the nominal beam used by legacy paintGrid and fibers.
+    beam_vector, eta_vector = experiment.indexing_beam, experiment.eta_vector
+    chi = experiment.oscillation_stage.chi
     n = q_fibers.shape[1]
     workers = max(1, min(experiment.max_workers, n // 2048))
     shape = (len(maps.ring_ids), len(maps.omega_edges)-1, len(maps.eta_edges)-1)
@@ -102,8 +111,8 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
     sources = (__file__, native.__file__, rotations.__file__, const.__file__)
     cache_bins = (np.prod(shape) <= np.iinfo(np.int32).max and
                   n*len(symm_hkls)*8 <= 128*1024**2)
-    bins_key = fingerprint(dict(wavelength=plane_data.wavelength, offset=ome_offset, shape=shape),
-        files=sources, packages=('numpy',), arrays=(q_fibers, symm_hkls, bmat, beam_vector,
+    bins_key = fingerprint(dict(wavelength=plane_data.wavelength, offset=ome_offset, shape=shape, chi=chi),
+        files=sources, packages=('numpy',), arrays=(q_fibers, symm_hkls, bmat, beam_vector, eta_vector,
             maps.eta_edges, maps.omega_edges, valid_eta, valid_ome, ring_for_hkl)) if cache_bins else None
     bins_file = os.path.join(cache_dir, 'reflection-bins.npz')
     cached = load_array_cache(bins_file, bins_key, mmap=True)
@@ -120,6 +129,8 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
     # Only the shape is needed when hit status is cached.
     ring_maps = (np.ascontiguousarray(_intensities(maps)) if hit_status is None else
                  np.broadcast_to(np.zeros(()), shape))
+    if ring_maps.shape != shape:
+        raise ValueError(f'Expected ring maps of shape {shape}, got {ring_maps.shape}')
     cache_bins = cache_bins and bins_key is not None
     window_area = (2 * dpix_eta + 1) * (2 * dpix_ome + 1)
     # Serial lookup construction must pay for each worker's share of scoring.
@@ -150,7 +161,7 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
                 orientations, symm_hkls, bmat, plane_data.wavelength, beam_vector,
                 maps.eta_edges, maps.omega_edges, valid_eta, valid_ome, ome_offset,
                 ring_maps, ring_for_hkl, dpix_eta, dpix_ome, float(fo.threshold), hit_status,
-                bins[start:stop] if bins is not None else None, pairs)
+                bins[start:stop] if bins is not None else None, pairs, chi, eta_vector)
             progress.update(stop - start)
 
         if chunks == 1:

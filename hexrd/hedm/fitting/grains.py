@@ -12,11 +12,15 @@ from scipy import optimize
 
 from hexrd.core import constants, matrixutil as mutil, rotations
 from hexrd.core.extensions import transforms as native
-from hexrd.core.instrument import HEDMInstrument
+from hexrd.core.instrument import CylindricalDetector, HEDMInstrument
 from hexrd.core.transforms import xfcapi
 from hexrd.hedm.xrdutil import apply_correction_to_wavelength
 
 SpotResults = dict[str, list[list[Any]]]
+
+
+class GrainFitError(RuntimeError):
+    """The observations or solver could not determine the requested grain parameters."""
 
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
@@ -90,6 +94,8 @@ class GrainFitProblem:
             data = self.reflections.get(name)
             if data is None or not len(data):
                 continue
+            if isinstance(panel, CylindricalDetector):
+                raise NotImplementedError('grain refinement requires planar detectors')
             measured = data.xyo
             if panel.distortion is not None:
                 measured = np.vstack((panel.distortion.apply(measured[:, :2]).T, measured[:, 2])).T
@@ -203,17 +209,22 @@ class GrainFitProblem:
         """Refine in place with historical settings and unmapped omega branches."""
         selected = slice(None) if vary is None else vary
         scale = np.ones(12) if scale is None else scale
+        if parameters[selected].size == 12:
+            hkls = np.hstack([panel.hkls for panel in self._panels.values()])
+            if np.linalg.matrix_rank(hkls) < 3:
+                raise GrainFitError('the measured HKLs do not span three dimensions for a twelve-parameter fit')
+        trial = parameters.copy()
 
         @lru_cache(maxsize=1)
         def evaluate(key: bytes) -> np.ndarray:
             # MINPACK repeats identical initial evaluations while checking the objective.
-            return self.residual(parameters)
+            return self.residual(trial)
 
         def objective(values: np.ndarray) -> np.ndarray:
-            parameters[selected] = values
-            return evaluate(parameters.tobytes())
+            trial[selected] = values
+            return evaluate(trial.tobytes())
 
-        fitted, _ = optimize.leastsq(
+        fitted, status = optimize.leastsq(
             objective,
             parameters[selected],
             diag=1.0 / scale[selected].ravel(),
@@ -221,6 +232,8 @@ class GrainFitProblem:
             xtol=xtol,
             ftol=ftol,
         )
+        if status not in (1, 2, 3, 4) or not np.isfinite(fitted).all():
+            raise GrainFitError(f'least-squares refinement failed (MINPACK status {status})')
         parameters[selected] = fitted
         return parameters
 

@@ -1,0 +1,8 @@
+beam:
+  energy: 52.0
+  vector: {azimuth: 90.0, polar_angle: 90.0}
+oscillation_stage: {chi: 0.0, translation: [0.0, 0.0, 0.0]}
+detectors:
+  retiga:
+    pixels: {rows: 224, columns: 240, size: [0.006, 0.006]}
+    transform: {tilt: [0.008, 0.0, 0.0], translation: [0.028, -0.018, -3.8]}

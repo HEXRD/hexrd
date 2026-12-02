@@ -72,12 +72,13 @@ def _project_on_detector_plane(
     tVec_s: np.ndarray,
     distortion: Optional[DistortionABC] = None,
     beamVec: np.ndarray = constants.beam_vec,
+    etaVec: np.ndarray = constants.eta_vec,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     utility routine for projecting a list of (tth, eta, ome) onto the
     detector plane parameterized by the args
     """
-    gVec_cs = xfcapi.angles_to_gvec(allAngs, chi=chi, rmat_c=rMat_c, beam_vec=beamVec)
+    gVec_cs = xfcapi.angles_to_gvec(allAngs, beamVec, etaVec, chi, rMat_c)
 
     rMat_ss = xfcapi.make_sample_rmat(chi, allAngs[:, 2])
 

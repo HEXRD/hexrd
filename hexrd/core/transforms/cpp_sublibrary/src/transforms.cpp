@@ -1316,11 +1316,21 @@ static py::array_t<double> scoreOrientations(
     CArray<double> bmat, double wavelength, CArray<double> beam,
     CArray<double> etaEdges, CArray<double> omeEdges, CArray<double> validEta,
     CArray<double> validOme, double offset, StridedArray<double> maps, CArray<Index> rings,
-    Index de, Index dome, double threshold, py::object statusObject, py::object binsObject, py::object pairObject) {
+    Index de, Index dome, double threshold, py::object statusObject, py::object binsObject, py::object pairObject,
+    double chi, py::object etaReference) {
   bool quaternions = rmats.ndim() == 2;
   if (quaternions) checkShape(rmats, {4, -1});
   else { checkShape(rmats, {-1, 3, 3}); rmats = CArray<double>::ensure(rmats); }
   checkShape(beam, {3}); checkShape(hkls, {-1, 3});
+  const double defaultEta[3] = {1, 0, 0}, vinv[6] = {1, 1, 1, 0, 0, 0};
+  CArray<double> suppliedEta;
+  const double *eta = defaultEta;
+  if (!etaReference.is_none()) {
+    suppliedEta = CArray<double>::ensure(etaReference);
+    if (!suppliedEta) throw py::value_error("invalid eta reference");
+    checkShape(suppliedEta, {3});
+    eta = suppliedEta.data();
+  }
   checkShape(maps, {-1, -1, -1}); checkShape(rings, {hkls.shape(0)});
   Index n = rmats.shape(quaternions ? 1 : 0), nhkl = hkls.shape(0);
   Index nome = maps.shape(1), neta = maps.shape(2);
@@ -1334,8 +1344,11 @@ static py::array_t<double> scoreOrientations(
                           beam.data()[2]*beam.data()[2]);
   if (de < 0 || dome < 0 || nome < 1 || neta < 1 || nvalidEta < 2 ||
       nvalidOme < 2 || nvalidEta%2 || nvalidOme%2 ||
-      !std::isfinite(norm) || norm <= eps || std::abs(beam.data()[0]/norm) >= 1.-1.5e-8)
+      !std::isfinite(norm) || norm <= eps || !std::isfinite(chi) ||
+      !(std::hypot(std::hypot(eta[0], eta[1]), eta[2]) > eps))
     throw py::value_error("invalid scoring ranges, beam or tolerances");
+  OscillationGeometry geometry(chi, wavelength, vinv, beam.data(), eta);
+  if (!geometry.consistent) throw py::value_error("beam and eta reference must be independent");
   for (Index i = 0; i < rings.size(); ++i) if (rings.data()[i] < 0 || rings.data()[i] >= maps.shape(0))
     throw py::value_error("reflection ring index is out of bounds");
   CArray<int8_t> status;
@@ -1358,7 +1371,8 @@ static py::array_t<double> scoreOrientations(
     for (int j = 0; j < 3; ++j) squared += reciprocal[3*h+j]*reciprocal[3*h+j];
     lengths[h] = std::sqrt(squared);
   }
-  bool nominal = std::abs(beam.data()[0]/norm) <= 1e-14 &&
+  bool nominal = chi == 0. && eta[0] > 0. && eta[1] == 0. && eta[2] == 0. &&
+                 std::abs(beam.data()[0]/norm) <= 1e-14 &&
                  std::abs(beam.data()[1]/norm) <= 1e-14 && beam.data()[2] < 0 &&
                  std::abs(offset) < 100.;
   auto validity = [](const double *edges, Index count, const double *bounds, Index size) {
@@ -1402,8 +1416,6 @@ static py::array_t<double> scoreOrientations(
   std::vector<Index> reflectionBins(4*nhkl, -1);
   std::vector<double> angles(std::max(Index(1), 6*nhkl));
   py::array_t<double> scores(n); double *output = scores.mutable_data();
-  const double vinv[6] = {1, 1, 1, 0, 0, 0}, eta[3] = {1, 0, 0};
-  OscillationGeometry geometry(0., wavelength, vinv, beam.data(), eta);
   const int8_t *lookup = statusObject.is_none() ? nullptr : status.data();
   CArray<int32_t> bins;
   int32_t *cells = nullptr;
@@ -1673,7 +1685,8 @@ PYBIND11_MODULE(transforms, m) {
         py::arg("valid_eta"), py::arg("valid_omega"), py::arg("omega_offset"),
         py::arg("ring_maps"), py::arg("ring_for_hkl"), py::arg("dpix_eta"),
         py::arg("dpix_omega"), py::arg("threshold"), py::arg("hit_status") = py::none(),
-        py::arg("bin_indices") = py::none(), py::arg("paired_counts") = py::none());
+        py::arg("bin_indices") = py::none(), py::arg("paired_counts") = py::none(),
+        py::arg("chi") = 0., py::arg("eta_reference") = py::none());
 
   m.def("make_binary_rot_mat", &makeBinaryRotMat,
         "Function that computes a rotation matrix from a binary vector");

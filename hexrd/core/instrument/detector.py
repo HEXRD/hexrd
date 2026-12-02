@@ -833,9 +833,9 @@ class Detector:
                 function_name=self.distortion.maptype,
                 parameters=encode(self.distortion.params),
             )
-        detector['saturation_level'] = float(
-            self.saturation_level if sat_level is None else sat_level
-        )
+        saturation = self.saturation_level if sat_level is None else sat_level
+        if saturation is not None:
+            detector['saturation_level'] = float(saturation)
         if panel_buffer is None:
             panel_buffer = copy.deepcopy(self.panel_buffer)
         if isinstance(panel_buffer, np.ndarray):
@@ -912,10 +912,11 @@ class Detector:
     def angularPixelSize(
         self, xy: np.ndarray, rMat_s: np.ndarray | None = None,
         tVec_s: np.ndarray | None = None, tVec_c: np.ndarray | None = None,
+        *, xy_pitch: tuple[float, float] | None = None,
     ) -> np.ndarray:
         """Return the angular extent of each pixel at its raw detector coordinates."""
         return xrdutil.angularPixelSize(
-            np.atleast_2d(xy), (self.pixel_size_row, self.pixel_size_col),
+            np.atleast_2d(xy), xy_pitch or (self.pixel_size_row, self.pixel_size_col),
             self.rmat, ct.identity_3x3 if rMat_s is None else rMat_s, self.tvec,
             ct.zeros_3x1 if tVec_s is None else tVec_s,
             ct.zeros_3x1 if tVec_c is None else tVec_c,
@@ -1412,6 +1413,7 @@ class Detector:
                 self.bvec,
                 eta_ranges,
                 ome_ranges,
+                self.evec,
             )
             allAngs[:, 2] = mapAngle(allAngs[:, 2], ome_period)
 
@@ -1426,6 +1428,7 @@ class Detector:
                 tVec_s,
                 self.distortion,
                 self.bvec,
+                self.evec,
             )
             xys_p, on_panel = self.clip_to_panel(det_xy)
             valid_xys.append(xys_p)
@@ -1439,7 +1442,7 @@ class Detector:
 
             # reflection angles (voxel centers) and pixel size in (tth, eta)
             valid_angs.append(allAngs[on_panel, :])
-            ang_pixel_size.append(self.angularPixelSize(xys_p))
+            ang_pixel_size.append(self.angularPixelSize(xys_p, xy_pitch=(self.pixel_size_col, self.pixel_size_row)))
         return valid_ids, valid_hkls, valid_angs, valid_xys, ang_pixel_size
 
     @staticmethod

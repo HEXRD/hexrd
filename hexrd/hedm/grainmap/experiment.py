@@ -6,7 +6,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
-from pydantic import SkipValidation
+from pydantic import Field, SkipValidation
 from pydantic.dataclasses import dataclass
 import yaml
 
@@ -46,6 +46,8 @@ class NearFieldExperiment:
     inv_deltas: np.ndarray
     clip_vals: np.ndarray
     bsp: SkipValidation[Sequence[float] | np.ndarray]
+    beam_vector: np.ndarray = Field(default_factory=lambda: constants.beam_vec.copy())
+    eta_vector: np.ndarray = Field(default_factory=lambda: constants.eta_vec.copy())
 
 
 def load_instrument(yml: str | Path) -> instrument.HEDMInstrument:
@@ -62,14 +64,20 @@ def load_near_field_experiment(
 ) -> tuple[NearFieldExperiment, np.ndarray]:
     """Load trial orientations, detector geometry, and the selected crystal phase.
 
-    Use experiment.source_rows[i] to find the input grain for trial i. The
-    second return value preserves the historical gen_trial_exp_data ID order
-    and length, including at misorientation bounds wider than one step.
+    Use experiment.source_rows[i] for the input row of trial i. The second
+    return value gives the corresponding grain ID from column zero of grains.out.
     Completeness and chi-squared thresholds are strict. Angular inputs use degrees.
     """
     logger.info('Loading Grain Data...')
     grains = np.loadtxt(grain_out_file, ndmin=2)
     selected = np.flatnonzero((grains[:, 1] > comp_thresh) & (grains[:, 2] < chi2_thresh))
+    ids = grains[selected, 0]
+    if not len(ids):
+        raise ValueError('No input grains satisfy the near-field selection thresholds')
+    if not np.all(np.isfinite(ids) & (ids == np.floor(ids)) & (ids >= 0) & (ids < 2**53)) or len(np.unique(ids)) != len(ids):
+        raise ValueError('Selected grains must have unique, nonnegative integer IDs')
+    if not np.isfinite([misorientation_bnd, misorientation_spacing]).all() or misorientation_bnd < 0 or misorientation_spacing <= 0:
+        raise ValueError('Misorientation bound must be nonnegative and spacing must be positive')
     bound = misorientation_bnd * np.pi / 180.0
     spacing = misorientation_spacing * np.pi / 180.0
     points = np.arange(-bound, bound + spacing * 0.999, spacing)
@@ -78,8 +86,16 @@ def load_near_field_experiment(
 
     logger.info('Loading Instrument Data...')
     instr = load_instrument(det_file)
+    if len(instr.detectors) != 1:
+        raise ValueError('Near-field reconstruction requires one detector per image stack')
     panel = next(iter(instr.detectors.values()))
-    start, stop = ome_range_deg[0][:2]
+    if panel.detector_type != 'planar':
+        raise ValueError('Near-field reconstruction requires a planar detector')
+    if np.shape(ome_range_deg) != (1, 2) or not np.isfinite(ome_range_deg).all() or nframes < 1:
+        raise ValueError('Near-field reconstruction requires one finite omega range and a positive frame count')
+    start, stop = ome_range_deg[0]
+    if not 0 < stop - start <= 360:
+        raise ValueError('Near-field omega range must increase by at most one turn')
     ome_range = [(start * np.pi / 180.0, stop * np.pi / 180.0)]
     ome_period = (ome_range[0][0], (start + 360.0) * np.pi / 180.0)
     step = (stop - start) / nframes * np.pi / 180.0
@@ -113,6 +129,6 @@ def load_near_field_experiment(
         base=np.array([axis[0] for axis in axes]),
         inv_deltas=1.0 / np.array([axis[1] - axis[0] for axis in axes]),
         clip_vals=np.array([panel.cols, panel.rows]), bsp=beam_stop_parms,
+        beam_vector=instr.beam_vector, eta_vector=instr.eta_vector,
     )
-    steps = int(misorientation_bnd / misorientation_spacing)
-    return experiment, np.tile(selected, 27 * steps) if steps else selected
+    return experiment, np.repeat(ids.astype(np.int64), len(offsets))

@@ -67,6 +67,10 @@ class GrainData:
             raise ValueError('A grain output table must have 21 columns')
         columns = np.hsplit(a, np.cumsum(_COLUMN_WIDTHS)[:-1])
         ids, completeness, chisq, *tensors = columns
+        if ids.dtype.kind == 'f' and not np.all(np.isfinite(ids) & (ids == np.floor(ids)) & (abs(ids) < 2**53)):
+            raise ValueError('Floating-point grain IDs must be exact finite integers')
+        if ids.dtype.kind not in 'iuf' or ids.dtype.kind == 'u' and np.any(ids > np.iinfo(np.int64).max):
+            raise ValueError('Grain IDs must be representable as signed integers')
         return cls(ids.ravel().astype(int), completeness.ravel(), chisq.ravel(), *tensors)
 
     def write_grains_out(self, fname: str | Path) -> None:
@@ -163,22 +167,14 @@ def load_grain_seeds(
 
 def grains_from_orientations(quaternions: np.ndarray, path: str | Path | None = None) -> np.ndarray:
     """Build a standard grain table from quaternion columns, optionally writing its text file."""
-    quaternions = np.asarray(quaternions)
-    if quaternions.ndim != 2 or quaternions.shape[0] != 4:
-        raise ValueError('Orientations must have shape (4, n)')
+    quaternions = rotations.checked_quaternions(quaternions)
     table = np.zeros((quaternions.shape[1], 21))
     table[:, 0] = np.arange(len(table))
     table[:, 1] = 1.0
     table[:, 9:12] = 1.0
     if len(table):
-        expmap = 2 * np.arccos(quaternions[0, :, None]) * xfcapi.unit_vector(quaternions[1:].T)
-        finite = np.isfinite(expmap)
-        if not finite.all():
-            # Scalar and SIMD multiplication can propagate different NaN payloads.
-            for i in np.flatnonzero(~finite.all(axis=1)):
-                q = quaternions[:, i]
-                expmap[i] = 2 * np.arccos(q[0]) * xfcapi.unit_vector(q[1:])
-        table[:, 3:6] = expmap
+        angle = 2 * np.arccos(np.clip(quaternions[0, :, None], -1., 1.))
+        table[:, 3:6] = angle * xfcapi.unit_vector(quaternions[1:].T)
     if path is not None:
         with closing(GrainDataWriter(path)) as writer:
             for row in table:

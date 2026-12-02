@@ -34,13 +34,23 @@ def test_orientation_initialization_is_a_complete_grain_table(count: int) -> Non
     np.testing.assert_array_equal(data.inv_Vs, np.tile([1, 1, 1, 0, 0, 0], (count, 1)))
 
 
-def test_orientation_seed_preserves_nonfinite_bits() -> None:
+def test_orientation_seed_rejects_nonfinite_values(tmp_path) -> None:
     a, b = np.array([0x7ff8000000000001, 0xfff8000000000033], dtype=np.uint64).view(np.float64)
     quaternions = np.tile([[a, b, a, b], [-np.inf, np.inf, 0.1, -np.inf]], (5, 1))
-    with np.errstate(invalid='ignore'):
-        expected = [2 * np.arccos(q[0]) * xfcapi.unit_vector(q[1:]) for q in quaternions]
-        actual = grains_from_orientations(quaternions.T)[:, 3:6]
-    np.testing.assert_array_equal(actual.view(np.uint64), np.asarray(expected).view(np.uint64))
+    output = tmp_path / 'grains.out'
+    with pytest.raises(ValueError, match='finite unit'):
+        grains_from_orientations(quaternions.T, output)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize('value', [1.5, np.nan, float(2**53)])
+def test_float_grain_ids_cannot_be_silently_rounded(value):
+    from hexrd.hedm.fitgrains import select_grains
+    row = np.zeros((1, 21))
+    row[0, 0] = value
+    for read in (select_grains, GrainData.from_array):
+        with pytest.raises(ValueError, match='integers'):
+            read(row)
 
 
 @pytest.mark.parametrize(('suffix', 'write', 'read'), [

@@ -275,6 +275,7 @@ def scoreOrientations(
     hit_status: NDArray[np.int8] | None = ...,
     bin_indices: NDArray[np.int32] | None = ...,
     paired_counts: NDArray[np.uint8] | None = ...,  # Flat byte counts or tiled 4-bit counts per ring.
+    chi: float = ..., eta_reference: FloatArray | None = ...,
     /,
 ) -> NDArray[np.float64]: ...
 def oscillAnglesOfHKLs(

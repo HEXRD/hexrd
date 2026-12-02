@@ -99,7 +99,7 @@ def test_solve_preserves_fixed_parameters_and_settings(
     vary = np.array([True] * 6 + [False] * 6)
     scale = np.arange(1.0, 13.0)
     with patch.object(
-        grains.optimize, 'leastsq', return_value=(np.ones(6), None)
+        grains.optimize, 'leastsq', return_value=(np.ones(6), 1)
     ) as solve:
         result = problem.fit(parameters, vary, scale)
     assert result is parameters
@@ -153,10 +153,25 @@ def test_preparation_is_reused_without_mutating_measurements(
         for _ in range(3):
             assert objective(values).tobytes() == expected.tobytes()
         assert distortion.apply.call_count == 1
-        return values, None
+        return values, 1
 
     monkeypatch.setattr(grains.optimize, 'leastsq', solve)
-    problem.fit(env['parameters'].copy())
+    problem.fit(env['parameters'].copy(), vary=np.arange(3))
+
+
+def test_underdetermined_and_unsuccessful_fits_preserve_parameters(problem, env, monkeypatch):
+    parameters = env['parameters'].copy()
+    with pytest.raises(grains.GrainFitError, match='span three dimensions'):
+        problem.fit(parameters)
+
+    def exhausted(objective, values, **options):
+        objective(values + .25)
+        return values + .25, 5
+
+    monkeypatch.setattr(grains.optimize, 'leastsq', exhausted)
+    with pytest.raises(grains.GrainFitError, match='status 5'):
+        problem.fit(parameters, vary=np.arange(3))
+    np.testing.assert_array_equal(parameters, env['parameters'])
 
 
 def test_detector_order_and_empty_panels(env: dict, problem: GrainFitProblem) -> None:

@@ -268,9 +268,12 @@ def _quant_and_clip_confidence(
         if np.abs(coords[i, 1] - bsp[0]) < bsp[1] / 2.0:
             continue
         x, y = _detector_pixel(coords[i], base, inv_deltas, clip_vals)
-        if x < 0:
+        if x < 0 or y >= image.shape[1] or x >= image.shape[2]:
             continue
-        z = int(np.floor((angles[i] - base[2]) * inv_deltas[2]))
+        frame = np.floor((angles[i] - base[2]) * inv_deltas[2])
+        if not 0 <= frame < len(image):
+            continue
+        z = int(frame)
         in_sensor += 1
         if image[z, y, x]:
             matches += 1
@@ -316,13 +319,14 @@ def simulate_diffractions(
         translation = np.ascontiguousarray(grain[3:6])
         angles, _ = xrdutil.rotation_series_angles(
             hkls, bmat, rotation, np.ascontiguousarray(grain[6:12]), wavelength,
-            experiment.chi, beam, [(-np.pi, np.pi)], experiment.ome_range,
+            experiment.chi, experiment.beam_vector, [(-np.pi, np.pi)], experiment.ome_range,
+            experiment.eta_vector,
         )
         if len(angles):
             angles[:, 2] = rotations.mapAngle(angles[:, 2], experiment.ome_period)
             xy, _, valid = _project_on_detector_plane(
                 angles, experiment.rMat_d, rotation, experiment.chi, experiment.tVec_d,
-                translation, experiment.tVec_s,
+                translation, experiment.tVec_s, beamVec=experiment.beam_vector, etaVec=experiment.eta_vector,
             )
             if distort is not None:
                 xy = distort(xy)
@@ -403,7 +407,12 @@ def test_orientations(
     controller: ProcessController,
     multiprocessing_start_method: str = 'fork' if hasattr(os, 'fork') else 'spawn',
 ) -> np.ndarray:
-    """Compute confidence for each trial grain at each voxel coordinate in mm."""
+    """Score a (frames, rows, columns) image stack or a uint8 MSB-first packed stack."""
+    shape = (experiment.nframes, experiment.nrows, experiment.ncols)
+    if image_stack.shape != shape:
+        if image_stack.shape != (*shape[:2], (shape[2] + 7) // 8) or image_stack.dtype != np.uint8:
+            raise ValueError(f'Expected near-field image stack {shape} or its bit-packed uint8 equivalent')
+        image_stack = np.unpackbits(image_stack, axis=2, count=shape[2])
     n_grains = experiment.n_grains
     chunk_size = controller.get_chunk_size()
     ncpus = controller.get_process_count()
@@ -419,7 +428,8 @@ def test_orientations(
     rotations_c = np.asarray(experiment.rMat_c).reshape(-1, 3, 3)
     for i, angs in enumerate(all_angles):
         rmat_ss = xfcapi.make_sample_rmat(experiment.chi, angs[:, 2])
-        gvec_cs = _anglesToGVec(angs, rmat_ss, rotations_c[i])
+        gvec_cs = xfcapi.angles_to_gvec(angs, experiment.beam_vector, experiment.eta_vector,
+                                        experiment.chi, rotations_c[i])
         precomp.append((gvec_cs, rmat_ss))
     controller.finish(subprocess)
 
@@ -468,19 +478,19 @@ def test_orientations(
 def evaluate_diffraction_angles(
     experiment: NearFieldExperiment, controller: ProcessController | None = None,
 ) -> list[np.ndarray]:
-    """Predict the angles on an expanded panel for each trial orientation."""
+    """Predict Bragg angles before applying the detector bounds at each voxel."""
     if controller is None:
         controller = ProcessController()
     all_angles = []
-    ref_gparams = np.array([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0])
-    for exp_map in _steps(controller, 'evaluate diffraction angles', experiment.exp_maps):
-        gparams = np.hstack([exp_map, ref_gparams])
-        sim_results = xrdutil.simulateGVecs(
-            experiment.plane_data, experiment.detector_params, gparams,
-            panel_dims=[(-10, -10), (10, 10)], pixel_pitch=experiment.pixel_size,
-            ome_range=experiment.ome_range, ome_period=experiment.ome_period,
-        )
-        all_angles.append(sim_results[2])
+    planes = experiment.plane_data
+    hkls = xrdutil._fetch_hkls_from_planedata(planes)
+    for rotation in _steps(controller, 'evaluate diffraction angles', np.asarray(experiment.rMat_c).reshape(-1, 3, 3)):
+        angles, _ = xrdutil.rotation_series_angles(
+            hkls, planes.latVecOps['B'], rotation, np.array([1., 1., 1., 0., 0., 0.]),
+            planes.wavelength, experiment.chi, experiment.beam_vector,
+            [(-np.pi, np.pi)], experiment.ome_range, experiment.eta_vector)
+        angles[:, 2] = rotations.mapAngle(angles[:, 2], experiment.ome_period)
+        all_angles.append(angles)
     return all_angles
 
 
@@ -507,7 +517,7 @@ def _grand_loop_inner(
         for column, coordinate in enumerate(coords[start:stop]):
             xy = xfcapi.gvec_to_xy(gvecs, experiment.rMat_d, sample_rotations,
                                    rotations_c[grain], experiment.tVec_d, experiment.tVec_s,
-                                   coordinate)
+                                   coordinate, beam_vec=experiment.beam_vector)
             if distort is not None:
                 xy = distort(xy)
             confidence[grain, column] = _quant_and_clip_confidence(
@@ -621,18 +631,33 @@ def gen_nf_cleaned_image_stack(
 def process_raw_confidence(
     raw_confidence: np.ndarray, vol_shape: Sequence[int] | None = None,
     id_remap: Sequence[int] | np.ndarray | None = None, min_thresh: float = 0.0,
+    *, allow_ties: bool = False,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Return grain IDs and peak confidence at each voxel.
+
+    Scores at or below the threshold and ties between distinct grain IDs get
+    label -1. Multiple trials for one ID can tie. With ``allow_ties=True``
+    input order breaks ties between grains, as in historical exports.
+    """
     logger.info('Compiling confidence map...')
-    confidence = np.max(raw_confidence, axis=0)
-    grains = np.argmax(raw_confidence, axis=0)
+    if raw_confidence.ndim != 2 or not len(raw_confidence) or not np.isfinite(raw_confidence).all():
+        raise ValueError('Expected finite confidence values with shape (trial orientations, voxels)')
+    if not np.isfinite(min_thresh):
+        raise ValueError('The minimum confidence threshold must be finite')
+    ids = np.arange(len(raw_confidence)) if id_remap is None else np.asarray(id_remap)
+    if (ids.shape != (len(raw_confidence),) or ids.dtype.kind not in 'iu'
+            or np.any(ids < 0) or np.any(ids > np.iinfo(np.int64).max)):
+        raise ValueError('id_remap must supply an integer grain ID for every trial orientation')
+    winners = raw_confidence.argmax(axis=0)
+    confidence = raw_confidence[winners, np.arange(len(winners))]
+    grains = ids.astype(np.int64, copy=False)[winners]
+    unassigned = confidence <= min_thresh
+    if not allow_ties:
+        for grain_id, scores in zip(ids, raw_confidence):
+            unassigned |= (scores == confidence) & (grain_id != grains)
+    grains[unassigned] = -1
     if vol_shape is not None:
-        confidence, grains = confidence.reshape(vol_shape), grains.reshape(vol_shape)
-    grains[confidence <= min_thresh] = -1
-    if id_remap is not None:
-        # Preserve the original remapping interval [0, largest indexed grain).
-        last = grains.max()
-        mask = (grains >= 0) & (grains < last)
-        grains[mask] = np.asarray(id_remap)[grains[mask]]
+        return grains.reshape(vol_shape), confidence.reshape(vol_shape)
     return grains, confidence
 
 

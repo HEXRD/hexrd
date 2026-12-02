@@ -1,0 +1,12 @@
+beam:
+  energy: 52.0
+  vector: {azimuth: 87.5, polar_angle: 88.0}
+eta_vector: [0.0, 1.0, 0.0]
+oscillation_stage: {chi: 0.075, translation: [0.06, -0.04, 0.03]}
+detectors:
+  left:
+    pixels: {rows: 256, columns: 192, size: [0.090, 0.115]}
+    transform: {tilt: [0.015, -0.022, 0.009], translation: [-16.0, -3.1, -110.0]}
+  right:
+    pixels: {rows: 256, columns: 192, size: [0.105, 0.095]}
+    transform: {tilt: [-0.020, 0.027, -0.012], translation: [6.8, -3.2, -104.0]}

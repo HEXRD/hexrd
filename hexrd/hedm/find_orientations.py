@@ -11,7 +11,7 @@ from typing import Optional
 import numpy as np
 from pydantic.dataclasses import dataclass
 
-from hexrd.core import constants as const, matrixutil as mutil, rotations
+from hexrd.core import constants as const, distortion as distortion_pkg, matrixutil as mutil, rotations
 from hexrd.core.experiment import Detector
 from hexrd.core.extensions import transforms_c_api, transforms as native
 from hexrd.core.material.material_data import Material, PlaneData, load_plane_data_cached
@@ -120,7 +120,7 @@ def generate_trial_orientations(experiment: HedmExperiment, plane_data: PlaneDat
     grid_file = experiment.quaternion_grid_file
     if grid_file is not None:
         activity('Loading quaternion grid')
-        return np.load(grid_file, mmap_mode='r')
+        return rotations.checked_quaternions(np.load(grid_file, mmap_mode='r', allow_pickle=False))
     if fo.direct_search is not None:
         spacing = fo.direct_search.average_angular_spacing
         eta_tol, ome_tol = np.degrees([fo.eta.tolerance, fo.omega.tolerance])
@@ -198,7 +198,7 @@ def _load_or_generate_fibers(experiment: HedmExperiment, plane_data: PlaneData,
                rotations.__file__, mutil.__file__, xfcapi.__file__,
                xfcapi.cpp_transforms.__file__, transforms_c_api.__file__, const.__file__]
     key = fingerprint(settings, files=sources, packages=('numpy', 'scipy', 'scikit-image'),
-                      arrays=(maps.eta_edges, maps.omega_edges, maps.omegas,
+                      arrays=(experiment.indexing_beam, experiment.eta_vector, maps.eta_edges, maps.omega_edges, maps.omegas,
                               maps.two_theta_ranges, maps.ring_ids,
                               plane_data.unexcluded_hkls, plane_data.B, plane_data.q_sym))
     cached = load_array_cache(cache_file, key)
@@ -232,7 +232,7 @@ def generate_orientation_fibers(experiment: HedmExperiment, plane_data: PlaneDat
         raise ValueError('seed_search: hkl_seeds must be given for seeded search')
     seed_hkls = plane_data.unexcluded_hkls[maps.ring_ids[seed_ids]]
     seed_tths = np.average(maps.two_theta_ranges, axis=1)[seed_ids]
-    d_omega = maps.omegas[1] - maps.omegas[0]
+    d_omega = np.diff(maps.omegas if len(maps.omegas) > 1 else maps.omega_edges)[0]
 
     # Resolve lazy maps once before distributing independent copies to peak finders.
     intensities = _intensities(maps)
@@ -256,7 +256,7 @@ def generate_orientation_fibers(experiment: HedmExperiment, plane_data: PlaneDat
     workers = max(1, min(experiment.max_workers, len(centers)))
     with progress_bar(total=len(centers), desc='Generating fibers', unit='fiber', disable=None) as progress:
         def generate(center: tuple[np.ndarray, np.ndarray, float, float, float]) -> np.ndarray:
-            result = _fiber(*center, chi, csym)
+            result = _fiber(*center, chi, csym, experiment.indexing_beam, experiment.eta_vector)
             progress.update(1)
             return result
 
@@ -312,9 +312,10 @@ _prepare_fiber = rotations._prepare_fiber
 
 
 def _fiber(crystal: np.ndarray, fiber_rotations: np.ndarray, tth: float, eta_c: float,
-           ome_c: float, chi: float, csym: np.ndarray) -> np.ndarray:
+           ome_c: float, chi: float, csym: np.ndarray,
+           beam: np.ndarray = const.beam_vec, eta: np.ndarray = const.eta_vec) -> np.ndarray:
     """Build one fiber using discreteFiber's arithmetic and uniqueVectors' groups."""
-    sample = xfcapi.angles_to_gvec(np.atleast_2d([tth, eta_c, ome_c]), chi=chi)
+    sample = xfcapi.angles_to_gvec(np.atleast_2d([tth, eta_c, ome_c]), beam, eta, chi)
     fiber = rotations._sample_fiber(crystal, fiber_rotations, sample).squeeze()
     reduced = native._reduceFiber(fiber, csym)
     return (reduced if reduced is not None else mutil.uniqueVectors(
@@ -326,11 +327,11 @@ def _cached_min_samples(experiment: HedmExperiment, plane_data: PlaneData, maps:
 
     fo = experiment.find_orientations
     key = fingerprint(dict(chi=experiment.oscillation_stage.chi, wavelength=plane_data.wavelength,
-        completeness=fo.clustering.completeness,
+        completeness=fo.clustering.completeness, panels=[s.panel for s in experiment.image_series_list],
         detectors={name: asdict(panel) for name, panel in experiment.detectors.items()}),
-        arrays=(plane_data.B, plane_data.master_hkl_ids, experiment.beam.vector,
+        arrays=(plane_data.B, plane_data.master_hkl_ids, experiment.beam.vector, experiment.eta_vector,
                 experiment.oscillation_stage.translation,
-                experiment.image_series_list[0].omega,
+                *(s.omega for s in experiment.image_series_list),
                 (getattr(maps, 'plane_data', None) or plane_data).master_hkl_ids,
                 maps.ring_ids, fo.seed_search.hkl_seeds, fo.eta.range, *plane_data.symm_hkls),
         files=(__file__, native.__file__, rotations.__file__, xfcapi.__file__, const.__file__),
@@ -350,7 +351,7 @@ def estimate_min_samples(experiment: HedmExperiment, plane_data: PlaneData,
 
     Count visible seed-ring reflections on the instrument within eta/omega
     ranges, then use half the completeness threshold times the smallest count,
-    floored and bounded below by two. Panel distortion is ignored.
+    floored and bounded below by two.
     """
     fo = experiment.find_orientations
     chi = experiment.oscillation_stage.chi
@@ -368,13 +369,6 @@ def estimate_min_samples(experiment: HedmExperiment, plane_data: PlaneData,
 
     eta_ranges = fo.eta.range
     valid_eta = normalize_ranges(eta_ranges[:, 0], eta_ranges[:, 1], -np.pi)
-    omega = experiment.image_series_list[0].omega
-    ome_lo = omega[0, 0]
-    # one span per omega wedge, so gaps in a multi-wedge scan don't count
-    new_wedge = np.r_[True, ~np.isclose(omega[1:, 0], omega[:-1, 1])]
-    valid_ome = normalize_ranges(omega[new_wedge, 0],
-                                 omega[np.r_[new_wedge[1:], True], 1], ome_lo)
-
     def in_spans(values: np.ndarray, spans: np.ndarray) -> np.ndarray:
         """Test membership in sorted, interleaved start/stop spans."""
         idx = np.searchsorted(spans, values, side='right')
@@ -385,31 +379,42 @@ def estimate_min_samples(experiment: HedmExperiment, plane_data: PlaneData,
     quats /= np.linalg.norm(quats, axis=0)
 
     ac = np.ascontiguousarray
-    panels = [(detector, ac(detector.transform.rotation_matrix),
-               ac(detector.transform.translation).ravel())
-              for detector in experiment.detectors.values()]
+    panels = []
+    for series in experiment.image_series_list:
+        detector = experiment.detectors[series.panel]
+        omega = series.omega
+        offset = omega[0, 0]
+        start = np.r_[True, ~np.isclose(omega[1:, 0], omega[:-1, 1], rtol=0, atol=1e-10)]
+        spans = normalize_ranges(omega[start, 0], omega[np.r_[start[1:], True], 1], offset)
+        dist = detector.distortion
+        distortion = distortion_pkg.get_mapping(dist.function_name, dist.parameters) if dist.function_name else None
+        panels.append((detector, ac(detector.transform.rotation_matrix), ac(detector.transform.translation).ravel(),
+                       offset, spans, distortion))
     min_reflections = np.inf
     for rmat_c in rotations.rotMatOfQuat(quats).reshape(-1, 3, 3):
         a0, a1 = xfcapi.oscill_angles_of_hkls(
             symm_hkls, chi, rmat_c, bmat, plane_data.wavelength,
-            beam_vec=experiment.beam.vector)
+            beam_vec=experiment.beam.vector, eta_vec=experiment.eta_vector)
         angs = np.vstack([a0, a1])
         ok = ~np.isnan(angs[:, 0])
 
         eta = np.mod(angs[:, 1] + np.pi, 2 * np.pi) - np.pi
         ok &= in_spans(eta, valid_eta)
-        ome = np.mod(angs[:, 2] - ome_lo, 2 * np.pi) + ome_lo
-        ok &= in_spans(ome, valid_ome)
 
         # Count a reflection once per panel it hits.
         count = 0
         angs = angs[ok]
-        gvecs = xfcapi.angles_to_gvec(angs, chi=chi, rmat_c=rmat_c)
+        gvecs = xfcapi.angles_to_gvec(angs, experiment.beam.vector, experiment.eta_vector, chi, rmat_c)
         rmats_s = _sample_rmats(chi, angs[:, 2])
-        for detector, rmat_d, tvec_d in panels:
+        for detector, rmat_d, tvec_d, offset, spans, distortion in panels:
+            scanned = in_spans((angs[:, 2] - offset) % (2 * np.pi) + offset, spans)
+            if not np.any(scanned):
+                continue
             xy = transforms_c_api.gvecToDetectorXYArray(
-                ac(gvecs), rmat_d, rmats_s, rmat_c, tvec_d,
+                ac(gvecs[scanned]), rmat_d, ac(rmats_s[scanned]), rmat_c, tvec_d,
                 ac(experiment.oscillation_stage.translation), np.zeros(3), experiment.beam.vector)
+            if distortion is not None:
+                xy = distortion.apply_inverse(xy)
             count += int(np.count_nonzero(_clip_to_panel(detector, xy)))
         min_reflections = min(min_reflections, count)
         if 0.5 * fo.clustering.completeness * min_reflections < 3:
@@ -477,14 +482,63 @@ def _dbscan(points: np.ndarray, eps: float, min_samples: int) -> np.ndarray:
     return labels
 
 
+def _symmetry_clusters(quats: np.ndarray, symmetry: np.ndarray, cutoff: float,
+                       min_samples: int) -> np.ndarray:
+    """DBSCAN in the crystal misorientation metric, querying one neighborhood at a time.
+
+    With min_samples=1 this gives the connected components of single linkage
+    at cutoff. Keep duplicate trials as weights and visit seeds in input order.
+    """
+    from scipy.spatial import cKDTree
+
+    points, inverse, counts = np.unique(quats.T, axis=0, return_inverse=True, return_counts=True)
+    tree = cKDTree(points)
+    operators = rotations.quatProductMatrix(symmetry, 'right')
+    # Include roundoff at the chord boundary, then test the actual misorientation.
+    chord = 2 * np.sin(min(cutoff, np.pi) / 4)
+    radius = np.sqrt(chord**2 + 8 * np.max(abs(np.sum(points**2, axis=1) - 1)) + 1e-14)
+
+    def neighbors(i: int) -> np.ndarray:
+        equivalents = operators @ points[i]
+        near = tree.query_ball_point(np.vstack((equivalents, -equivalents)), radius)
+        ids = np.unique(np.concatenate(near)).astype(np.intp)
+        dots = np.max(abs(points[ids] @ equivalents.T), axis=1)
+        return ids[2 * np.arccos(np.minimum(dots, 1.)) <= cutoff]
+
+    labels = np.zeros(len(points), dtype=np.intp)
+    visited = np.zeros(len(points), dtype=bool)
+    cluster = 0
+    for seed in inverse:
+        if visited[seed]:
+            continue
+        visited[seed] = True
+        near = neighbors(seed)
+        if counts[near].sum() < min_samples:
+            continue
+        cluster += 1
+        labels[seed] = cluster
+        pending: list[int] = []
+        while True:
+            labels[near[labels[near] == 0]] = cluster
+            unvisited = near[~visited[near]]
+            visited[unvisited] = True
+            pending.extend(unvisited.tolist())
+            if not pending:
+                break
+            near = neighbors(pending.pop())
+            if counts[near].sum() < min_samples:
+                near = near[:0]
+    return labels[inverse]
+
+
 @stage('Clustering')
 def cluster_grains(experiment: HedmExperiment, plane_data: PlaneData,
                    q_fibers: np.ndarray, completeness: np.ndarray,
                    min_samples: int = 1) -> np.ndarray:
     """Return averaged (4, n) grain quaternions from high-completeness trials.
 
-    Above 25,000 candidates, quaternion-metric algorithms use orthographic
-    DBSCAN to bound memory. Euclidean algorithms merge duplicate centroids.
+    Large spherical searches query symmetry-equivalent orientations in a tree.
+    Euclidean algorithms merge duplicate centroids.
     """
     Algo = ClusteringAlgorithm
 
@@ -498,14 +552,15 @@ def cluster_grains(experiment: HedmExperiment, plane_data: PlaneData,
                f'{n:,}/{q_fibers.shape[1]:,} (score > {fo.clustering.completeness:.1%})')
     diagnostic('Best trial', f'{np.max(completeness):.1%}' if len(completeness) else 'No trials')
     if n <= 1:
-        diagnostic('Grains', f'{n:,}')
-        return keep.copy() if n else np.zeros((4, 0))
+        result = keep.copy() if min_samples <= 1 or fo.clustering.algorithm is Algo.FCLUSTERDATA else keep[:, :0].copy()
+        diagnostic('Grains', f'{result.shape[1]:,}')
+        return result
 
     algorithm = fo.clustering.algorithm
     if n > 25000 and algorithm in (Algo.SPH_DBSCAN, Algo.FCLUSTERDATA):
-        algorithm = Algo.ORT_DBSCAN
-
-    if algorithm is Algo.FCLUSTERDATA:
+        labels = _symmetry_clusters(keep, qsym, np.radians(radius),
+                                    min_samples if algorithm is Algo.SPH_DBSCAN else 1)
+    elif algorithm is Algo.FCLUSTERDATA:
         from scipy.cluster.hierarchy import fcluster, linkage
         distances = native._quatDistances(keep.T, qsym.T)
         labels = fcluster(linkage(distances), np.radians(radius), criterion='distance')
@@ -547,6 +602,9 @@ def _merge_duplicates(qbar: np.ndarray, qsym: np.ndarray, radius: float) -> np.n
     from scipy.cluster.hierarchy import fcluster, linkage
 
     cutoff = np.radians(radius)
+    if qbar.shape[1] > 25000:
+        labels = _symmetry_clusters(qbar, qsym, cutoff, 1)
+        return qbar if len(np.unique(labels)) == len(labels) else _cluster_means(qbar, labels, qsym)
     distances = native._quatDistances(qbar.T, qsym.T)
     if np.all(distances > cutoff):
         return qbar

@@ -272,10 +272,11 @@ def rotation_series_angles(
     beam: np.ndarray,
     eta_ranges: AngleRanges,
     omega_ranges: AngleRanges,
+    eta_vector: np.ndarray = constants.eta_vec,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return allowed Bragg angles and corresponding HKLs for both omega solutions."""
     solutions = xfcapi.oscill_angles_of_hkls(
-        hkls[:, 1:], chi, rotation, bmat, wavelength, v_inv=stretch, beam_vec=beam
+        hkls[:, 1:], chi, rotation, bmat, wavelength, v_inv=stretch, beam_vec=beam, eta_vec=eta_vector
     )
     return _filter_hkls_eta_ome(hkls, np.vstack(solutions), eta_ranges, omega_ranges)
 
@@ -323,7 +324,7 @@ def simulateGVecs(
     )
     if not len(angles):
         return np.empty(0), np.empty(0), np.empty(0), np.empty(0), np.empty(0)
-    xy, rotations, _ = _project_on_detector_plane(
+    xy, rotations, on_plane = _project_on_detector_plane(
         angles,
         rMat_d,
         rMat_c,
@@ -337,7 +338,7 @@ def simulateGVecs(
     indices = np.flatnonzero(
         np.all((xy >= panel_dims[0]) & (xy <= panel_dims[1]), axis=1)
     )
-    xy, angles, hkls = xy[indices], angles[indices], hkls[indices]
+    xy, angles, hkls = xy[indices], angles[on_plane][indices], hkls[on_plane][indices]
     angles[:, 2] = rot.mapAngle(angles[:, 2], ome_period)
     sizes = angularPixelSize(
         xy,
@@ -572,6 +573,8 @@ def make_reflection_patches(
     *,
     full_output: bool = True,
     pixels_only: bool = False,
+    eta_vector: np.ndarray = constants.eta_vec,
+    detector_edges: tuple[np.ndarray, np.ndarray] | None = None,
     executor: Executor | None = None,
     _batch: _PixelPatches | None = None,
 ) -> Iterator[Patch]:
@@ -587,8 +590,11 @@ def make_reflection_patches(
     nrows, ncols = detector['pixels']['rows'], detector['pixels']['columns']
     dy, dx = detector['pixels']['size']
     # Retain the historical edge arithmetic for anisotropic pixels.
-    row_edges = np.arange(nrows + 1)[::-1] * dx - 0.5 * nrows * dy
-    col_edges = np.arange(ncols + 1) * dy - 0.5 * ncols * dx
+    if detector_edges is None:
+        row_edges = np.arange(nrows + 1)[::-1] * dx - 0.5 * nrows * dy
+        col_edges = np.arange(ncols + 1) * dy - 0.5 * ncols * dx
+    else:
+        row_edges, col_edges = detector_edges
     distortion_cfg = detector.get(distortion_key)
     distortion = None
     if distortion_cfg is not None:
@@ -611,6 +617,7 @@ def make_reflection_patches(
             tvec_s,
             distortion,
             beamVec=beam,
+            etaVec=eta_vector,
         )[0]
 
     omega = np.zeros(len(tth_eta)) if omega is None else omega.ravel()
@@ -649,6 +656,7 @@ def make_reflection_patches(
         )
 
     if (pixels_only and not full_output and distortion is None
+            and np.array_equal(eta_vector, constants.eta_vec)
             and np.max(np.abs(beam.ravel() - [0., 0., -1.])) < 1e-15
             and np.max(np.abs(rmat_c.T @ rmat_c - np.eye(3))) < 1e-14 and len(omega)):
         # In the lab frame the scattered rays depend only on two-theta and eta.
@@ -663,7 +671,7 @@ def make_reflection_patches(
         def fallback(i: int) -> Patch:
             return next(make_reflection_patches(
                 instr_cfg, tth_eta[i:i+1], ang_pixel_size[i:i+1], omega[i:i+1], tth_tol,
-                eta_tol, rmat_c, tvec_c, npdiv, full_output=False,
+                eta_tol, rmat_c, tvec_c, npdiv, full_output=False, detector_edges=detector_edges,
             ))
 
         if _batch is not None:

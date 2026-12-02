@@ -23,6 +23,7 @@ from scipy.sparse import csr_array
 
 from hexrd.core.experiment import ImageSeries as ExperimentImages, RoiImageSeries
 from hexrd.core.utils.concurrent import map_buffered
+from hexrd.hedm._images import _file_identity
 from hexrd.core.imageseries.baseclass import ImageSeries, unwrap_image_series
 from hexrd.core.imageseries.imageseriesabc import RegionType
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _readonly_frame, read_fch5_frame
@@ -485,10 +486,6 @@ def _build_foreground(
     if not view.can_index:
         series.integer_dtype = view.dtype
     return series
-
-
-def _file_identity(stat: os.stat_result) -> tuple[int, ...]:
-    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def _exchange(adapter: FrameCacheImageSeriesAdapter, threshold: float) -> tuple[Path, str]:

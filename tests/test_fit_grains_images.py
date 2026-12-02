@@ -22,6 +22,7 @@ import pytest
 from scipy.sparse import csr_array, csr_matrix
 from hexrd.hedm._fit_images import sample_pixels
 from hexrd.core import imageseries
+from hexrd.hedm.experiment import HedmExperiment
 from hexrd.core.imageseries.load._fch5 import _column_reader
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
 from hexrd.hedm import _fit_images as backend
@@ -71,6 +72,15 @@ def reader(
 ) -> backend._FitImageSeries:
     source = FrameCacheImageSeriesAdapter(filename, style=style, **kwargs)
     return backend._FitImageSeries(source, cache_size_mb)
+
+
+def _ruby_detector_frames(config: Path, source: imageseries.ImageSeries, directory: Path) -> HedmExperiment:
+    reference = HedmExperiment(str(config), load_images=False)
+    instrument = reference.instrument
+    instrument.detectors['GE'].rows, instrument.detectors['GE'].cols = map(int, source.shape)
+    return HedmExperiment.from_objects(
+        instrument, {'GE': source}, reference.get_active_material()._material.planeData,
+        dict(reference.config, analysis_name=str(directory)))
 
 
 @pytest.fixture
@@ -125,13 +135,12 @@ def test_dashboard_can_cancel_a_stalled_detector_read(cache_file, tmp_path, monk
     from textual.widgets import RichLog
     from hexrd.hedm._dashboard import WorkflowDashboard
     from hexrd.hedm._progress import Dashboard, stage
-    from hexrd.hedm.experiment import HedmExperiment
 
     path = cache_file(np.ones((2, 4, 4)))
     if through_fit:
         ruby = request.getfixturevalue('example_repo_path') / 'NIST_ruby/single_GE'
         source = imageseries.open(str(path), 'frame-cache', style='fch5')
-        experiment = HedmExperiment(str(ruby / 'include/ruby_config.yml')).with_images({'GE': source}, analysis_dir=tmp_path)
+        experiment = _ruby_detector_frames(ruby / 'include/ruby_config.yml', source, tmp_path)
         experiment.max_workers = 2
         seeds = np.repeat(np.loadtxt(ruby / 'results/ruby-b035e/scan-0/grains.out', ndmin=2)[:1], 16, axis=0)
         seeds[:, 0] = np.arange(len(seeds))
@@ -205,8 +214,6 @@ def test_detector_reader_rejects_replaced_geometry(cache_file) -> None:
 def test_file_fit_from_dashboard_thread_starts_fresh_workers(
     cache_file, example_repo_path: Path, tmp_path: Path, monkeypatch, style: str, with_shared_handle: bool,
 ) -> None:
-    from hexrd.hedm.experiment import HedmExperiment
-
     config = example_repo_path / 'NIST_ruby/single_GE/include/ruby_config.yml'
     if style == 'npz':
         path = tmp_path / 'frames.npz'
@@ -216,7 +223,7 @@ def test_file_fit_from_dashboard_thread_starts_fresh_workers(
     else:
         path = cache_file(np.ones((2, 4, 4)))
     source = imageseries.open(str(path), 'frame-cache', style=style)
-    experiment = HedmExperiment(str(config)).with_images({'GE': source}, analysis_dir=tmp_path)
+    experiment = _ruby_detector_frames(config, source, tmp_path)
     experiment.max_workers = 2
     if with_shared_handle:
         # Such handles can only be serialized during multiprocessing's spawn.
@@ -232,7 +239,6 @@ def test_seed_predictions_overlap_detector_read(
     cache_file: Callable[..., Path], example_repo_path: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from hexrd.hedm._progress import Dashboard, activity
-    from hexrd.hedm.experiment import HedmExperiment
 
     ruby = example_repo_path / 'NIST_ruby/single_GE'
     frames = np.zeros((8, 64, 64))
@@ -243,9 +249,8 @@ def test_seed_predictions_overlap_detector_read(
         edges = np.arange(9) * 45.
         f['metadata/omega'][...] = np.column_stack((edges[:-1], edges[1:]))
     source = imageseries.open(str(path), 'frame-cache', style='fch5')
-    exp = HedmExperiment(str(ruby / 'include/ruby_config.yml')).with_images({'GE': source}, analysis_dir=tmp_path)
+    exp = _ruby_detector_frames(ruby / 'include/ruby_config.yml', source, tmp_path)
     panel = exp.instrument.detectors['GE']
-    panel.rows = panel.cols = 64
     panel.pixel_size_row = panel.pixel_size_col = 6.4
     seeds = np.repeat(np.loadtxt(ruby / 'results/ruby-b035e/scan-0/grains.out', ndmin=2)[:1], 17, axis=0)
     seeds[:, 0] = np.arange(len(seeds))[::-1]

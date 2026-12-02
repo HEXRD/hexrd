@@ -29,7 +29,9 @@ class OmegaImageSeries(ImageSeries):
     def __init__(self, ims: ImageSeries) -> None:
         if 'omega' not in ims.metadata:
             raise OmegaSeriesError('Imageseries has no omega metadata')
-        self._omega: NDArray[np.float64] = ims.metadata['omega']
+        self._omega: NDArray[np.float64] = np.asarray(ims.metadata['omega'])
+        if self._omega.ndim != 2 or self._omega.shape[1] != 2 or self._omega.size == 0:
+            raise OmegaSeriesError('omega metadata must have a nonempty (frames, 2) shape')
         if len(ims) != len(self._omega):
             raise OmegaSeriesError(f'omega array mismatch: array has {len(self._omega)} frames, expecting {len(ims)}')
         super().__init__(ims)
@@ -38,18 +40,16 @@ class OmegaImageSeries(ImageSeries):
     def _make_wedges(self, tol: float = DFLT_TOL) -> None:
         om = self.omega
         widths = om[:, 1] - om[:, 0]
+        if not np.isfinite(om).all() or np.any(om[:, 1] <= om[:, 0]):
+            raise OmegaSeriesError('omega array must be increasing within each frame and finite')
         delta = widths[0]
         starts = [0]
         gaps = np.abs(om[1:, 0] - om[:-1, 1]) > tol
         if np.any(gaps) or np.any(np.abs(widths[1:] - delta) > tol):
             for i, width in enumerate(widths[1:], 1):
-                if delta <= 0:
-                    raise OmegaSeriesError('omega array must be increasing')
                 if gaps[i - 1] or abs(width - delta) > tol:
                     starts.append(i)
                     delta = width
-        elif len(om) > 1 and delta <= 0:
-            raise OmegaSeriesError('omega array must be increasing')
 
         self._omegawedges = OmegaWedges(len(om))
         self._wedge_om = np.empty((len(starts), 3))
@@ -88,7 +88,7 @@ class OmegaImageSeries(ImageSeries):
             mapped = start + (om - start) % self.TAU
             if mapped < self._wedge_om[i, 1]:
                 frame = int(np.floor((mapped - start) / self._wedge_om[i, 2]))
-                return self._wedge_f[i, 0] + frame, i
+                return self._wedge_f[i, 0] + min(frame, self._wedge_f[i, 1] - 1), i
         return -1, -1
 
     def omegarange_to_frames(self, omin: float, omax: float) -> list[int] | tuple[()]:
@@ -98,6 +98,13 @@ class OmegaImageSeries(ImageSeries):
             return ()
         f1, w1 = self.omega_to_frame(omax)
         if w1 < 0:
+            return ()
+        if w0 == w1 and f1 == f0:
+            span = omax - omin
+            if abs(span) < self.TAU and span % self.TAU < self._wedge_om[w0, 2]:
+                return [f0]
+            if abs(self._wedge_om[w0, 1] - self._wedge_om[w0, 0] - self.TAU) < self.DFLT_TOL:
+                return [*range(f0, sum(self._wedge_f[w0])), *range(self._wedge_f[w0, 0], f0)]
             return ()
         if w0 == w1 and f1 > f0:
             return list(range(f0, f1 + 1))

@@ -44,6 +44,8 @@ def context(tmp_path: Path) -> fg.FitGrainsContext:
     plane_data.wavelength = 0.5
     series = MagicMock(spec=OmegaImageSeries)
     series.metadata = {'omega': np.array([[0.0, 1.0]])}
+    series.omega = series.metadata['omega']
+    series.nwedges = 1
     return fg.FitGrainsContext(
         plane_data,
         instrument,
@@ -228,6 +230,131 @@ def test_later_pass_with_insufficient_spots_stops_refit(context, monkeypatch) ->
         result = fg.fit_grain(9, np.ones(12), context)
     assert result.chisq == np.inf
     assert fit.call_count == score.call_count == 1
+
+
+def test_extraction_only_and_insufficient_eligible_observations(context, monkeypatch):
+    parameters = np.r_[np.zeros(6), np.ones(3), np.zeros(3)]
+    settings = replace(context.settings, do_fit=False, refit=(2., 1.))
+    context = replace(context, settings=settings)
+    records = spots(15)
+    context.instrument.pull_spots.return_value = ([True] * 15, records)
+    problem = MagicMock()
+    problem.chisq.return_value = .25
+    monkeypatch.setattr(fg.FitGrainsContext, 'problem', lambda *args: problem)
+    result = fg.fit_grain(9, parameters, context)
+    np.testing.assert_array_equal(result.parameters, parameters)
+    assert result.chisq == .25 and context.instrument.pull_spots.call_count == 2
+    problem.fit.assert_not_called()
+    for spot in records['panel'][3:]:
+        spot[4] = 100
+    with pytest.warns(RuntimeWarning, match='15 detected, 3 eligible'):
+        result = fg.fit_grain(9, parameters, replace(context, settings=replace(settings, do_fit=True)))
+    assert result.completeness == 1 and result.chisq == np.inf
+    np.testing.assert_array_equal(result.parameters, parameters)
+    problem.fit.assert_not_called()
+
+
+def test_panels_use_their_own_omega_windows_and_refit_steps():
+    from hexrd.core import imageseries
+    from hexrd.hedm.fitting.grains import ReflectionData
+    from hexrd.hedm.spots import predict_spots
+
+    instrument = MagicMock(spec=HEDMInstrument)
+    instrument.detectors = dict.fromkeys(('a', 'b'), SimpleNamespace(pixel_size_row=.1, pixel_size_col=.2))
+    scans = {}
+    for name, start, step in [('a', 0., 1.), ('b', 20., .25)]:
+        edges = start + step * np.arange(3)
+        scans[name] = OmegaImageSeries(imageseries.open(
+            None, 'array', data=np.zeros((2, 2, 2)), meta={'omega': np.column_stack((edges[:-1], edges[1:]))}))
+
+    def simulate(planes, grains, eta_ranges, ome_ranges, ome_period):
+        values = np.asarray(ome_ranges)
+        return dict.fromkeys(scans, tuple([values] for _ in range(5)))
+
+    instrument.simulate_rotation_series.side_effect = simulate
+    geometry, = predict_spots(instrument, MagicMock(), [np.ones(12)], scans, [], (0., 2*np.pi))
+    for name, expected in [('a', [0., 2.]), ('b', [20., 20.5])]:
+        np.testing.assert_allclose(np.degrees(geometry[name].angles[0]), expected)
+    measured = ReflectionData(np.ones((3, 1)), np.zeros((1, 3)))
+    observed = fg.GrainObservations(dict.fromkeys(scans, measured), 2, 2)
+    calculated = dict.fromkeys(scans, np.array([[0., 0., np.radians(.5)]]))
+    kept = fg.refine_valid_reflections(observed, calculated, instrument, scans, (1., 1.))
+    assert len(kept.panels['a']) == 1 and len(kept.panels['b']) == 0
+
+
+@pytest.mark.parametrize('omega,message', [
+    ([[0., 1.], [1., 1.5]], 'one omega step'),
+    ([[0., 1.], [360., 361.]], 'Repeated omega'),
+    ([[0., 181.], [181., 362.]], 'one turn'),
+])
+def test_fit_rejects_ambiguous_frame_sampling(omega, message):
+    from hexrd.core import imageseries
+    from hexrd.hedm.spots import _omega_step
+    series = OmegaImageSeries(imageseries.open(
+        None, 'array', data=np.zeros((len(omega), 1, 1)), meta={'omega': np.asarray(omega)}))
+    with pytest.raises(ValueError, match=message):
+        _omega_step(series)
+
+
+@pytest.mark.parametrize('eta', [[1., 0., 0.], [0., 1., 0.]])
+def test_fit_samples_physical_rectangular_detector_pixels(eta):
+    from hexrd.core.instrument import PlanarDetector
+    from hexrd.hedm.xrdutil import make_reflection_patches
+
+    panel = PlanarDetector(rows=128, cols=96, pixel_size=(.3, .7), tvec=[0., 0., -100.], evec=np.array(eta))
+    cfg = panel.config_dict(chi=.13, tvec=np.zeros(3))
+    angles = np.radians([[3., 23.], [4., -33.]])
+    sizes = np.radians(np.full_like(angles, .08))
+    options = dict(eta_vector=panel.evec, detector_edges=(panel.row_edge_vec, panel.col_edge_vec), npdiv=2)
+    full = list(make_reflection_patches(cfg, angles, sizes, **options))
+    fast = make_reflection_patches(cfg, angles, sizes, full_output=False, pixels_only=True, **options)
+    for measured, shortcut in zip(full, fast, strict=True):
+        xy = np.column_stack([v.ravel() for v in measured[4]])
+        ij = panel.cartToPixel(xy, pixels=True)
+        for patch in (measured, shortcut):
+            np.testing.assert_array_equal(np.column_stack([v.ravel() for v in patch[-1]]), ij)
+
+
+def test_refinement_recovers_known_oblique_lattice_and_calibrated_geometry():
+    from scipy.spatial.transform import Rotation
+    from hexrd.core.transforms import xfcapi
+    from hexrd.hedm.fitting.grains import GrainFitProblem, ReflectionData
+
+    instrument = HEDMInstrument()
+    instrument.chi = .17
+    instrument.tvec = np.array([.2, -.15, .1])
+    instrument.beam_vector = np.array([84., 88.])
+    instrument.eta_vector = np.array([0., 1., 0.])
+    name, panel = next(iter(instrument.detectors.items()))
+    panel.tilt = np.array([.02, -.03, .04])
+    panel.tvec = np.array([11., -7., -260.])
+    truth = np.array([.24, -.38, .17, .08, -.13, .05, 1.002, .997, 1.001, .0006, -.0007, .0008])
+    bmat = np.array([[.29, -.035, .021], [0., .23, -.045], [0., 0., .27]])
+    hkls = np.array([(h, k, l) for h in (-2, -1, 1, 2) for k in (-1, 1) for l in (-2, 0, 2)])
+    crystal = Rotation.from_rotvec(truth[:3]).as_matrix()
+    solutions = xfcapi.oscill_angles_of_hkls(hkls, instrument.chi, crystal, bmat, .16,
+                                             truth[6:], instrument.beam_vector, instrument.eta_vector)
+    angles, h = np.vstack(solutions), np.tile(hkls, (2, 1))
+    visible = np.isfinite(angles).all(axis=1)
+    tth, eta, omega = angles[visible].T
+    beam = instrument.beam_vector
+    x = instrument.eta_vector - (beam @ instrument.eta_vector) * beam
+    x /= np.linalg.norm(x)
+    y = np.cross(-beam, x)
+    rays = (np.outer(np.sin(tth) * np.cos(eta), x) + np.outer(np.sin(tth) * np.sin(eta), y)
+            + np.outer(np.cos(tth), beam))
+    stage = Rotation.from_rotvec([instrument.chi, 0., 0.]) * Rotation.from_rotvec(
+        np.column_stack([np.zeros_like(omega), omega, np.zeros_like(omega)]))
+    origins = instrument.tvec + stage.apply(truth[3:6])
+    normal = panel.rmat[:, 2]
+    distance = ((panel.tvec - origins) @ normal) / (rays @ normal)
+    xy = ((origins + distance[:, None] * rays - panel.tvec) @ panel.rmat)[:, :2]
+    np.testing.assert_allclose(instrument._get_meas_xy(panel, angles[visible], crystal, truth[3:6]), xy, atol=1e-10)
+    measured = ReflectionData(h[visible].T, np.column_stack((xy, omega)))
+    problem = GrainFitProblem(instrument, {name: measured}, bmat, .16)
+    np.testing.assert_allclose(problem.residual(truth), 0., atol=1e-10)
+    seed = truth + np.random.default_rng(91).normal(scale=2e-4, size=12)
+    np.testing.assert_allclose(problem.fit(seed), truth, rtol=0, atol=1e-8)
 
 
 def test_overlap_saturation_and_completeness(context, tmp_path) -> None:

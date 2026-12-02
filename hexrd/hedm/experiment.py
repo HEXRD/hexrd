@@ -4,11 +4,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from copy import copy, deepcopy
 import os
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Any, Self, cast
 
 import numpy as np
 
-from hexrd.core.experiment import Beam, Experiment, ImageSeries
+from hexrd.core import constants
+from hexrd.core.experiment import Beam, Experiment, ImageSeries, RoiImageSeries
 # Keep the historical import paths available to clients and pickled settings.
 from hexrd.hedm._images import (
     _AdapterImageSeries, _FCH5_PARALLEL_MIN_PIXELS as _FCH5_PARALLEL_MIN_PIXELS,
@@ -35,16 +36,69 @@ class HedmExperiment(Experiment):
     # In-memory experiments have no material definitions file.
     _materials_file: str | None  # type: ignore[assignment]
 
+    @property
+    def eta_vector(self) -> np.ndarray:
+        """Lab direction defining zero azimuth in the calibrated beam frame."""
+        if hasattr(self, '_instrument') or 'eta_vector' in self._instrument_config:
+            return np.asarray(self.instrument.eta_vector)
+        return constants.eta_vec
+
+    @property
+    def indexing_beam(self) -> np.ndarray:
+        """Keep an exactly axial beam axial after conversion from spherical angles."""
+        beam = self.beam.vector
+        return (constants.beam_vec if np.allclose(beam, constants.beam_vec, rtol=0,
+                                                  atol=np.finfo(float).eps) else beam)
+
     def __init__(self, filename: str, study: int | None = None, *,
                  working_dir: str | None = None, new_file_placement: bool = False,
                  load_images: bool = True) -> None:
         self._default_working_dir = working_dir
         self._default_file_placement = new_file_placement
         super().__init__(filename, study, load_images=load_images)
+        self.image_series_list = [self._detector_view(s) for s in self.image_series_list]
+        names = [s.panel for s in self.image_series_list]
+        if len(set(names)) != len(names):
+            raise ValueError('Each detector panel requires a single image series with its frame omega metadata')
         self._configure_hedm()
+
+    def _detector_view(self, series: ImageSeries | RoiImageSeries) -> ImageSeries | RoiImageSeries:
+        """Apply the calibrated ROI once, preserving already-cropped panel inputs."""
+        name = series.panel
+        if name not in self.detectors:
+            raise ValueError(f'Unknown detector panel {name!r}')
+        pixels = self.detectors[name].pixels
+        shape = (pixels.rows, pixels.columns)
+        if not isinstance(series, RoiImageSeries) and series.shape == shape:
+            return series
+        parent = series._parent if isinstance(series, RoiImageSeries) else series
+        offset = series._roi if isinstance(series, RoiImageSeries) else pixels.roi
+        offset = [0, 0] if offset is None else offset
+        if len(offset) != 2 or any(o < 0 or o + n > size for o, n, size in zip(offset, shape, parent.shape)):
+            raise ValueError(f'Detector {name!r} ROI at {offset} with shape {shape} exceeds image shape {parent.shape}')
+        return series if isinstance(series, RoiImageSeries) else RoiImageSeries(name, parent, offset, shape)
 
     def _configure_hedm(self) -> None:
         self._find_orientations: FindOrientations | None = None
+        beams = self._instrument_config.get('beam', {})
+        if 'energy' not in beams and len(beams) > 1:
+            import h5py
+            from hexrd.core.instrument import HEDMInstrument
+
+            if not hasattr(self, '_instrument'):
+                active = self.config.get('active_beam', self._instrument_config.get('active_beam'))
+                path = self._path(self.config['instrument'])
+                if active is None and h5py.is_hdf5(path):
+                    with h5py.File(path) as archive:
+                        active = archive['instrument'].attrs.get('active_beam')
+                if isinstance(active, bytes):
+                    active = active.decode()
+                if active not in beams:
+                    raise ValueError(f'Select active_beam from the calibrated beams {tuple(beams)}')
+                self._instrument = HEDMInstrument(instrument_config=self._instrument_config,
+                                                  active_beam_name=active, max_workers=self.max_workers)
+            instr = self._instrument
+            self.beam = Beam(instr.beam_energy, instr.beam_vector, instr.source_distance, instr.energy_correction)
         if self.active_material.two_theta_width is None:
             self.active_material.two_theta_width = 0.25
         self.fit_grains = FitGrains.from_dict(
@@ -131,8 +185,11 @@ class HedmExperiment(Experiment):
         for panel, series in image_series.items():
             if panel not in self.detectors:
                 raise ValueError(f'unknown detector panel: {panel}')
-            images[panel] = series if isinstance(series, OmegaImageSeries) else OmegaImageSeries(series)
-            views.append(_AdapterImageSeries(panel, series, max_workers=self.max_workers))
+            adapter = _AdapterImageSeries(panel, series, max_workers=self.max_workers)
+            view = self._detector_view(adapter)
+            images[panel] = (OmegaImageSeries(cast('DetectorImages', view)) if isinstance(view, RoiImageSeries) else
+                             series if isinstance(series, OmegaImageSeries) else OmegaImageSeries(series))
+            views.append(view)
         self._image_series, self.image_series_list = images, views
 
     def get_active_material(self) -> Material:

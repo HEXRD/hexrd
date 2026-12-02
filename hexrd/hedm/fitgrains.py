@@ -40,9 +40,9 @@ from hexrd.core.material.crystallography import PlaneData
 from hexrd.core.material.material_data import Material
 from hexrd.core.utils.concurrent import distribute_tasks
 from hexrd.hedm.experiment import FitGrains, HedmExperiment
-from hexrd.hedm.fitting.grains import GrainFitProblem, ReflectionData, Reflections, SpotResults
+from hexrd.hedm.fitting.grains import GrainFitError, GrainFitProblem, ReflectionData, Reflections, SpotResults
 from hexrd.hedm.grain_data import GrainData as GrainData, GrainFit, GrainRow, write_results as write_results
-from hexrd.hedm.spots import GrainPredictions, SpotMeasurements, SpotTable, measure_spots, predict_spots
+from hexrd.hedm.spots import GrainPredictions, SpotMeasurements, SpotTable, _omega_step, _panel_series, measure_spots, predict_spots
 
 logger = logging.getLogger(__name__)
 OVERLAP_TABLE_FILE = 'overlap_table.npz'
@@ -237,8 +237,8 @@ def select_grains(
     if table.ndim != 2 or table.shape[1] < 15:
         raise ValueError('grains_table must have at least 15 columns')
     ids = table[:, 0]
-    if not np.all(np.isfinite(ids) & (ids == np.floor(ids))):
-        raise ValueError('Grain IDs must be finite integers')
+    if not np.all(np.isfinite(ids) & (ids == np.floor(ids)) & (abs(ids) < 2**53)):
+        raise ValueError('Grain IDs must be finite integers within the exact range of a float64 table')
     grain_ids = set(ids)
     if len(grain_ids) != len(table):
         raise ValueError('Grain IDs in grains_table must be unique')
@@ -273,24 +273,30 @@ def fit_grain(
             observations, extracted = extract(grain_id, parameters, tolerance, predictions=first_predictions)
         else:
             observations, extracted = extract(grain_id, parameters, tolerance)
-        if observations.detected_count <= 12:
+        if observations.detected_count <= 12 or 3 * observations.count <= len(parameters) + 1:
             warnings.warn(
-                f'Not enough valid reflections ({observations.detected_count}) to fit, exiting',
+                f'Not enough valid reflections ({observations.detected_count} detected, '
+                f'{observations.count} eligible) to fit, exiting',
                 RuntimeWarning,
                 stacklevel=2,
             )
             chisq = np.inf
             break
         problem = context.problem(observations.panels)
-        parameters = problem.fit(parameters)
-        # The refit already validates the mapped predictions for the final pass.
-        if i + 1 == len(tolerances) and settings.refit is not None:
-            calculated = problem.predict(parameters, context.omega_period)
-            refined = refine_valid_reflections(observations, calculated, context.instrument,
-                                               context.image_series, settings.refit)
-            if refined.count > 12:
-                problem = context.problem(refined.panels)
+        try:
+            if settings.do_fit:
                 parameters = problem.fit(parameters)
+            if settings.do_fit and i + 1 == len(tolerances) and settings.refit is not None:
+                calculated = problem.predict(parameters, context.omega_period)
+                refined = refine_valid_reflections(observations, calculated, context.instrument,
+                                                   context.image_series, settings.refit)
+                if refined.count > 12:
+                    problem = context.problem(refined.panels)
+                    parameters = problem.fit(parameters)
+        except GrainFitError as exc:
+            warnings.warn(f'Grain {grain_id}: {exc}', RuntimeWarning, stacklevel=2)
+            chisq = np.inf
+            break
         chisq = problem.chisq(parameters, context.omega_period)
     completeness = observations.completeness
     return GrainFitResult(
@@ -392,9 +398,7 @@ def refine_valid_reflections(
 ) -> GrainObservations:
     """Retain centroids within pixel and omega-step tolerances of the fit."""
     refined: dict[str, ReflectionData] = {}
-    ims = next(iter(imgser_dict.values()))
-    start, stop = ims.metadata['omega'][0]
-    omega_step = stop - start
+    images = _panel_series(instrument, imgser_dict)
     for name, spots in observations.panels.items():
         if not len(spots):
             continue
@@ -404,7 +408,7 @@ def refine_valid_reflections(
         xy_tolerance = np.array([panel.pixel_size_col, panel.pixel_size_row]) * refit[0]
         xy_ok = np.all(abs(measured[:, :2] - calculated[:, :2]) <= xy_tolerance, axis=1)
         omega_error = np.degrees(rotations.angularDifference(measured[:, 2], calculated[:, 2]))
-        keep = xy_ok & (omega_error <= refit[1] * omega_step)
+        keep = xy_ok & (omega_error <= refit[1] * _omega_step(images[name]))
         refined[name] = spots.select(keep)
     return replace(observations, panels=refined)
 
@@ -500,9 +504,8 @@ def _spawn_state(context: FitGrainsContext, processes: BaseContext) -> FitGrains
 def _predict_batch(rows: np.ndarray, first: int) -> tuple[int, int]:
     ctx, seeds = _worker_context, _worker_seeds
     assert ctx is not None and seeds is not None
-    series = next(iter(ctx.image_series.values()))
     predictions = predict_spots(ctx.instrument, ctx.plane_data, rows[:, 3:15],
-                                series, ctx.eta_ranges, ctx.omega_period)
+                                ctx.image_series, ctx.eta_ranges, ctx.omega_period)
     stored = sum(seeds.store(i, geometry) for i, geometry in enumerate(predictions, first))
     return len(predictions), stored
 

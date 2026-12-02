@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing, nullcontext
 from pathlib import Path
 from typing import Any, Literal, NamedTuple, cast
@@ -15,7 +15,7 @@ from pydantic.dataclasses import dataclass
 from scipy import ndimage
 
 from hexrd.core.imageseries.omega import OmegaImageSeries
-from hexrd.core.instrument import HEDMInstrument, hedm_instrument as instrument_api
+from hexrd.core.instrument import CylindricalDetector, HEDMInstrument, hedm_instrument as instrument_api
 from hexrd.core.instrument.detector import Detector
 from hexrd.core.material.crystallography import PlaneData
 from hexrd.hedm import xrdutil
@@ -29,10 +29,10 @@ def _spot_frames(series: OmegaImageSeries, angles: np.ndarray) -> np.ndarray:
     if getattr(lookup, '__func__', None) is not OmegaImageSeries.omega_to_frame:
         return np.fromiter((lookup(a)[0] for a in angles.flat), int).reshape(angles.shape)
     frames = np.full(angles.shape, -1, dtype=int)
-    for (start, stop, step), (first, _) in zip(series._wedge_om, series._wedge_f):
+    for (start, stop, step), (first, count) in zip(series._wedge_om, series._wedge_f):
         mapped = start + np.mod(angles - start, series.TAU)
         use = (frames < 0) & (mapped < stop)
-        frames[use] = first + np.floor((mapped[use] - start) / step).astype(int)
+        frames[use] = first + np.minimum(np.floor((mapped[use] - start) / step).astype(int), count - 1)
     return frames
 
 
@@ -156,6 +156,35 @@ class PanelPredictions(NamedTuple):
 GrainPredictions = dict[str, PanelPredictions]
 
 
+def _panel_series(instrument: HEDMInstrument, images: Mapping[str, OmegaImageSeries]) -> dict[str, OmegaImageSeries]:
+    if any(isinstance(panel, CylindricalDetector) for panel in instrument.detectors.values()):
+        raise NotImplementedError('fit-grains spot extraction requires planar detectors')
+    return {name: images[name] if name in images else cast(OmegaImageSeries, instrument_api._parse_imgser_dict(
+        images, name, roi=panel.roi, group=panel.group)) for name, panel in instrument.detectors.items()}
+
+
+def _omega_step(series: OmegaImageSeries) -> float:
+    """Width of a frame on this panel in degrees, as used for spot centroids."""
+    step = float(series.omega[0, 1] - series.omega[0, 0])
+    if series.nwedges > 1:
+        wedges = series._wedge_om
+        if not np.allclose(wedges[:, 2], step, rtol=0, atol=series.DFLT_TOL):
+            raise ValueError('spot extraction requires one omega step size within each detector panel')
+        intervals = []
+        for lo, hi, _ in wedges:
+            start = (lo - wedges[0, 0]) % 360
+            stop = start + hi - lo
+            intervals.append((start, min(360., stop)))
+            if stop > 360. + series.DFLT_TOL:
+                intervals.append((0., stop - 360.))
+        edges = np.array(sorted(intervals))
+        if np.any(edges[1:, 0] < edges[:-1, 1] - series.DFLT_TOL):
+            raise ValueError('Repeated omega coverage on one panel is ambiguous for spot extraction')
+    elif series.omega[-1, 1] - series.omega[0, 0] > 360. + OmegaImageSeries.DFLT_TOL:
+        raise ValueError('spot extraction requires at most one turn per detector panel')
+    return step
+
+
 def _complete_windows(
     series: OmegaImageSeries, predictions: PanelPredictions, mask: np.ndarray, ome_grid: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -182,17 +211,21 @@ def _sampling_mask(panel: Detector, sampler: Callable | None) -> np.ndarray:
 
 def predict_spots(
     instrument: HEDMInstrument, plane_data: PlaneData, grains: Sequence | np.ndarray,
-    series: OmegaImageSeries, eta_ranges: xrdutil.AngleRanges, ome_period: tuple | np.ndarray,
+    series: OmegaImageSeries | Mapping[str, OmegaImageSeries], eta_ranges: xrdutil.AngleRanges,
+    ome_period: tuple | np.ndarray,
 ) -> list[GrainPredictions]:
     """Predict each grain's reflections using scan geometry alone."""
-    wedges = [np.radians([w['ostart'], w['ostop']]) for w in series.omegawedges.wedges]
-    panels = instrument.simulate_rotation_series(
-        plane_data, grains, eta_ranges=eta_ranges, ome_ranges=wedges, ome_period=ome_period,
-    )
+    by_panel = _panel_series(instrument, series) if isinstance(series, Mapping) else dict.fromkeys(instrument.detectors, series)
+    schedules: dict[tuple, list[str]] = defaultdict(list)
+    for name, images in by_panel.items():
+        schedules[tuple((w['ostart'], w['ostop']) for w in images.omegawedges.wedges)].append(name)
     results: list[GrainPredictions] = [{} for _ in grains]
-    for name, columns in panels.items():
-        for result, fields in zip(results, zip(*columns), strict=True):
-            result[name] = PanelPredictions(*fields)
+    for wedges, names in schedules.items():
+        panels = instrument.simulate_rotation_series(
+            plane_data, grains, eta_ranges=eta_ranges, ome_ranges=np.radians(wedges), ome_period=ome_period)
+        for name in names:
+            for result, fields in zip(results, zip(*panels[name]), strict=True):
+                result[name] = PanelPredictions(*fields)
     return results
 
 
@@ -253,14 +286,9 @@ def measure_spots(
     if ome_period is None:
         ome_period = np.radians(oims0.omega[0, 0] + np.array([0.0, 360.0]))
 
-    delta_omega = oims0.omega[0, 1] - oims0.omega[0, 0]
-
-    _, ome_grid = instrument_api.make_tolerance_grid(
-        delta_omega, ome_tol, 1, adjust_window=True
-    )
-
+    series = _panel_series(instrument, imgser_dict)
     if sim_results is None:
-        sim_results, = predict_spots(instrument, plane_data, [grain_params], oims0, eta_ranges, ome_period)
+        sim_results, = predict_spots(instrument, plane_data, [grain_params], series, eta_ranges, ome_period)
 
     next_invalid_peak_id = -100
     signal: list[np.ndarray] = []
@@ -274,10 +302,9 @@ def measure_spots(
             det_xy, mask = instrument._get_panel_mask(
                 tth_tol, eta_tol, predictions.angles, panel, rMat_c, tVec_c
             )
-            omega_image_series = instrument_api._parse_imgser_dict(
-                imgser_dict, detector_id, roi=panel.roi, group=panel.group
-            )
-            assert isinstance(omega_image_series, OmegaImageSeries)
+            omega_image_series = series[detector_id]
+            delta_omega = _omega_step(omega_image_series)
+            _, ome_grid = instrument_api.make_tolerance_grid(delta_omega, ome_tol, 1, adjust_window=True)
             patch_ids, frames, evaluated = _complete_windows(omega_image_series, predictions, mask, ome_grid)
             hkl_ids, hkls_p, ang_centers, xy_centers, ang_pixel_size = (item[mask] for item in predictions)
             nrows, ncols = panel.shape
@@ -311,6 +338,9 @@ def measure_spots(
                     rmat_c=rMat_c,
                     tvec_c=tVec_c,
                     npdiv=npdiv,
+                    eta_vector=instrument.eta_vector,
+                    detector_edges=((panel.row_edge_vec, panel.col_edge_vec)
+                                    if panel.pixel_size_row != panel.pixel_size_col else None),
                     full_output=False,
                     executor=getattr(omega_image_series._adapter, 'executor', None),
                     pixels_only=interp == 'nearest' and not full_record,
