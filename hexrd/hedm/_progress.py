@@ -22,7 +22,7 @@ from pydantic.dataclasses import dataclass
 
 logger = logging.getLogger('hexrd.hedm')
 _dashboard: ContextVar[Dashboard | Literal[False] | None] = ContextVar('hedm_dashboard', default=None)
-_active: ContextVar[_Stage | None] = ContextVar('hedm_stage', default=None)
+_active: ContextVar[_Progress | None] = ContextVar('hedm_stage', default=None)
 _abort: ContextVar[threading.Event | None] = ContextVar('orientation_abort', default=None)
 StudyLog = tuple[str, tuple[str, ...]]
 study_log: ContextVar[StudyLog | None] = ContextVar('hedm_study_log', default=None)
@@ -33,14 +33,20 @@ STAGES = ('Configuration', 'Material', 'Eta/omega maps', 'Fibers',
 
 
 @dataclass
-class _Stage:
-    status: str = 'pending'
+class _Progress:
     started: float = 0.
-    elapsed: float = 0.
+    updated: float = 0.
     count: int = 0
     total: int = 0
     unit: str = ''
     detail: str = ''
+
+
+@dataclass
+class _Stage(_Progress):
+    status: str = 'pending'
+    elapsed: float = 0.
+    operation: _Progress | None = None
 
 
 @contextmanager
@@ -118,7 +124,7 @@ def stage(name: str) -> Iterator[None]:
             # Initial grains can invoke indexing inside the fitting workflow.
             item = dashboard.stages.get(name) or _Stage()
             token = _active.set(item)
-            item.status, item.started = 'running', started
+            item.status, item.started, item.updated = 'running', started, started
             item.count = item.total = 0
             item.detail = ''
     try:
@@ -152,6 +158,26 @@ def skip_stage(name: str, detail: str) -> None:
     logger.info('%s skipped: %s', name, detail)
 
 
+@contextmanager
+def operation(detail: str) -> Iterator[None]:
+    """Show temporary work with its own clock and counter inside a dashboard stage."""
+    dashboard, parent = _dashboard.get(), _active.get()
+    if not dashboard or not isinstance(parent, _Stage):
+        yield
+        return
+    dashboard.check_cancelled()
+    work = _Progress(started=monotonic(), detail=detail)
+    with dashboard.lock:
+        parent.operation = work
+    token = _active.set(work)
+    try:
+        yield
+    finally:
+        _active.reset(token)
+        with dashboard.lock:
+            parent.operation = None
+
+
 class _ProgressBar(Protocol):
     disable: bool
     def update(self, count: int = 1) -> object: ...
@@ -177,6 +203,8 @@ def progress_bar(**kwargs: Any) -> Iterator[_ProgressBar]:
             dashboard.check_cancelled()
             with dashboard.lock:
                 item.count += count
+                if count:
+                    item.updated = monotonic()
 
         yield SimpleNamespace(update=update, disable=False)
 
@@ -211,6 +239,7 @@ def activity(message: str, *, progress: tuple[int, int, str] | None = None) -> N
         with dashboard.lock:
             if (item := _active.get()) is not None:
                 item.detail = message
+                item.updated = monotonic()
                 if progress is not None:
                     item.count, item.total, item.unit = progress
 

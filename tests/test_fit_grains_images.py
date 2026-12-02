@@ -580,7 +580,7 @@ def test_empty_foreground_stays_sparse(cache_file) -> None:
         stack.enter_context(stage('Detector images'))
         series = stack.enter_context(backend.foreground_cache({'det': raw}, 10., True, lambda: False))
         item = dashboard.stages['Detector images']
-        assert (item.count, item.total, item.unit) == (2, 2, 'frame')
+        assert (item.count, item.total, item.unit) == (2, 2, 'frames')
         np.testing.assert_array_equal(series['det'].omega, raw.omega)
         view = series['det']._adapter
         assert isinstance(view, backend.SpotImageSeries)
@@ -714,6 +714,102 @@ def test_indexing_handoff(cache_file, tmp_path, monkeypatch, stale: bool, enable
         if not stale:
             np.testing.assert_array_equal(result['panel']._adapter.arrays[0], np.tile([10, 11, 12], 3))
     on_build.assert_not_called()
+
+
+@pytest.mark.parametrize('fallback', [False, True])
+def test_map_dashboard_reports_frame_reads_before_binning(
+    cache_file: Callable[[np.ndarray], Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fallback: bool,
+) -> None:
+    import asyncio
+    from textual.widgets import ProgressBar, Static
+    from hexrd.core.imageseries.load import _fch5
+    from hexrd.hedm._dashboard import WorkflowDashboard
+    from hexrd.hedm._progress import Dashboard, progress_bar, stage
+
+    monkeypatch.setenv('XDG_CACHE_HOME', str(tmp_path))
+    for module in (backend, _fch5):
+        monkeypatch.setattr(module, '_can_map_chunks', lambda file: False)  # Stream as on a network mount.
+    frames = np.zeros((3, 40, 40))
+    frames[:, :2, :12] = 1
+    frames[:, 1, 2:4] = 12
+    series = backend._AdapterImageSeries('eiger', str(cache_file(frames)), 'frame-cache', {'style': 'fch5'})
+    experiment = SimpleNamespace(fit_grains=SimpleNamespace(
+        threshold=9., do_fit=True, image_cache=backend.ImageCache(max_size_mb=1)))
+    sample, last_read, binning = Event(), Event(), Event()
+    make_reader = backend.foreground_reader
+
+    def slow_reader(
+        group: dict[str, h5py.Dataset], count: int, shape: tuple[int, int], threshold: float,
+    ) -> tuple[Callable[[int], backend.CSRFrame | None], np.ndarray]:
+        prepared = make_reader(group, count, shape, threshold)
+        assert prepared is not None
+        read, lengths = prepared
+
+        def read_frame(i: int) -> backend.CSRFrame | None:
+            if i == 1:  # The index builder samples the middle frame first.
+                assert sample.wait(15)
+            elif i == 2:
+                assert last_read.wait(15)
+                if fallback:
+                    return None
+            return read(i)
+
+        return read_frame, lengths
+
+    monkeypatch.setattr(backend, 'foreground_reader', slow_reader)
+    dashboard = Dashboard()
+
+    def workflow() -> None:
+        dashboard.start()
+        try:
+            with stage('Eta/omega maps'), progress_bar(total=5, unit='frames') as bar:
+                bar.update(2)  # An earlier panel has already been binned.
+                for chunk in backend.indexed_frames(experiment, series, np.arange(3), 11., 1):
+                    np.testing.assert_array_equal(chunk[1], [12., 12.])
+                    bar.update(len(chunk[3]))
+                    assert binning.wait(15)
+        finally:
+            dashboard.close()
+
+    app = WorkflowDashboard(dashboard, workflow, 'indexing.yml')
+
+    async def interact() -> None:
+        async with app.run_test() as pilot:
+            bar = app.query_one('#progress', ProgressBar)
+            detail = app.query_one('#detail', Static)
+
+            async def wait_for(condition: Callable[[], bool]) -> None:
+                async with asyncio.timeout(15):
+                    while not condition():
+                        assert not app.finished.is_set(), app.failure
+                        await pilot.pause(.02)
+
+            try:
+                await wait_for(lambda: 'Sampling frame 2 of 3' in str(detail.render()))
+                assert bar.total is None
+                with monkeypatch.context() as clock:
+                    clock.setattr('hexrd.hedm._dashboard.monotonic', lambda: monotonic() + 8)
+                    app.refresh_progress()
+                    assert 'Last update' in str(app.query_one('#counts', Static).render())
+                sample.set()
+                await wait_for(lambda: bar.total == 3 and 0 < bar.progress < 3)
+                assert 'eiger · Streaming HDF5 frames and indexing detector pixels' in str(detail.render())
+                assert dashboard.stages['Eta/omega maps'].count == 2
+                last_read.set()
+                await wait_for(lambda: (bar.progress, bar.total) == (3, 5))
+                expected_detail = 'Reading FCH5 frame' if fallback else 'Binning indexed pixels'
+                assert expected_detail in str(detail.render())
+            finally:
+                for gate in (sample, last_read, binning):
+                    gate.set()
+            async with asyncio.timeout(15):
+                while not app.finished.is_set():
+                    await pilot.pause(.02)
+
+    asyncio.run(interact())
+    assert app.failure is None
+    item = dashboard.stages['Eta/omega maps']
+    assert item.operation is None and (item.status, item.count, item.total) == ('done', 5, 5)
 
 
 @pytest.mark.skipif(sys.platform != 'linux', reason='Exercises Linux non-block-backed storage')

@@ -3,6 +3,8 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Iterator
+from contextlib import ExitStack
+from time import monotonic
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -40,17 +42,21 @@ def _fch5_chunks(
     from hexrd.core.extensions import transforms
     from hexrd.core.imageseries.load._fch5 import foreground_reader, frame_reader
     from hexrd.core.utils.concurrent import map_buffered
-    from hexrd.hedm._progress import activity, check_cancelled
+    from hexrd.hedm._progress import activity, check_cancelled, operation
 
-    with adapter._fch5_group_cm() as group:
-        frames = group['frame_ids'][()].reshape(-1, 2)
-        shape, dtype = tuple(adapter.shape), adapter.dtype
-        compact = None
-        if threshold is not None and np.isfinite(threshold) and dtype == np.float64 and max(shape) < 2**31:
-            # The compactor uses a strict cut. Map histograms include equality.
-            compact = foreground_reader(group, len(adapter), shape, np.nextafter(threshold, -np.inf))
-        columns = frame_reader(group) if compact is None else None
-        data, indices = group['data'], group['indices']
+    with ExitStack() as stack:
+        with operation(f'{panel} · Opening detector frame cache'):
+            group = stack.enter_context(adapter._fch5_group_cm())
+            activity(f'{panel} · Reading FCH5 frame boundaries')
+            frames = group['frame_ids'][()].reshape(-1, 2)
+            shape, dtype = tuple(adapter.shape), adapter.dtype
+            activity(f'{panel} · Preparing FCH5 pixel decoder')
+            compact = None
+            if threshold is not None and np.isfinite(threshold) and dtype == np.float64 and max(shape) < 2**31:
+                # The compactor uses a strict cut. Map histograms include equality.
+                compact = foreground_reader(group, len(adapter), shape, np.nextafter(threshold, -np.inf))
+            columns = frame_reader(group) if compact is None else None
+            data, indices = group['data'], group['indices']
 
         def read(index: int) -> tuple[np.ndarray, np.ndarray]:
             bounds = frames[index]
@@ -75,15 +81,20 @@ def _fch5_chunks(
             largest = max(1, int(lengths.max(initial=0)))
             workers = max(1, min(12, max_workers, len(frames), os.cpu_count() or 1,
                                  psutil.virtual_memory().available // (64 * largest)))
-            activity(f'Reading {panel} with {workers} FCH5 decoder threads')
+            activity(f'{panel} · Reading and binning FCH5 frames ({workers} decoders)')
             with ThreadPoolExecutor(workers) as pool:
                 for i, (ids, vals) in enumerate(map_buffered(pool, read, range(len(frames)), 2 * workers)):
                     check_cancelled()
                     yield ids, vals.astype(np.float64, copy=False), np.array([0, len(ids)]), row_of_frame[i:i+1]
         else:
             def serial() -> Iterator[tuple[np.ndarray, np.ndarray]]:
+                next_report = 0.
                 for i in range(len(frames)):
                     check_cancelled()
+                    now = monotonic()
+                    if now >= next_report:
+                        activity(f'{panel} · Reading FCH5 frame {i + 1:,} of {len(frames):,} for binning')
+                        next_report = now + 0.25
                     yield read(i)
             yield from _pixel_chunks(serial(), row_of_frame, max_pixels)
 

@@ -95,6 +95,7 @@ class WorkflowDashboard(App):
         self._memory_sampler: threading.Thread | None = None
         self.failure: BaseException | None = None
         self.selected: str | None = None
+        self._progress_started = 0.
         self.ended: float | None = None
         self.presented = False
         self.recent_grains: tuple[tuple[int, float, float], ...] = ()
@@ -207,7 +208,8 @@ class WorkflowDashboard(App):
     def refresh_progress(self) -> None:
         finished = self.finished.is_set()
         with self.dashboard.lock:
-            stages = {name: replace(item) for name, item in self.dashboard.stages.items()}
+            stages = {name: replace(item, operation=replace(item.operation) if item.operation else None)
+                      for name, item in self.dashboard.stages.items()}
             events = list(self.dashboard.events)
             self.dashboard.events.clear()
             diagnostics = dict(self.dashboard.diagnostics)
@@ -246,9 +248,10 @@ class WorkflowDashboard(App):
         if self.selected is None and not table.has_focus:
             table.move_cursor(row=list(stages).index(name))
         item = stages[name]
-        elapsed = now - item.started if item.status == 'running' else item.elapsed
+        work = item.operation or item
+        elapsed = now - work.started if item.status == 'running' else item.elapsed
         summary = finished and self.failure is None and self.selected is None
-        detail = item.detail or item.status.capitalize()
+        detail = work.detail or item.status.capitalize()
         if name == 'Fit grains' and item.status == 'pending':
             if stages['Detector images'].status == 'running':
                 detail = 'Waiting for detector pixels before measuring spots'
@@ -262,21 +265,27 @@ class WorkflowDashboard(App):
         self.query_one('#detail', Static).update(detail)
         counts = self.query_one('#counts', Static)
         counts.display = not summary
-        counts.update(
-            f'{item.count:,} / {item.total:,} {item.unit}' if item.total else '—')
+        count_text = f'{work.count:,} / {work.total:,} {work.unit}' if work.total else '—'
+        since_update = now - (work.updated or work.started)
+        if item.status == 'running' and since_update >= 5:
+            count_text += f'\nLast update {since_update:,.0f} s ago'
+        counts.update(count_text)
         bar = self.query_one('#progress', ProgressBar)
         bar.display = not summary and item.status not in ('pending', 'skipped') and not (
-            finished and not item.total and item.status != 'done')
+            finished and not work.total and item.status != 'done')
+        if work.started != self._progress_started:
+            bar.update(total=None, progress=0)
+            self._progress_started = work.started
         bar.update(
-            total=item.total or (1 if item.status == 'done' else None),
-            progress=item.count if item.total else int(item.status == 'done'))
-        rate = item.count / elapsed if elapsed and item.count else 0
+            total=work.total or (1 if item.status == 'done' else None),
+            progress=work.count if work.total else int(item.status == 'done'))
+        rate = work.count / elapsed if elapsed > 0 and work.count else 0
         metric, caption = (('Mean completeness', 'MEAN COMPLETENESS') if self.dashboard.fitting
                            else ('Best trial', 'BEST COMPLETENESS'))
         self.query_one('#throughput-caption', Label).update(caption if finished else 'THROUGHPUT')
         throughput = '—'
         if rate:
-            throughput = (f'{rate:,.0f} {item.unit}/s' if rate >= 1 else f'{1 / rate:,.1f} s/{item.unit}')
+            throughput = (f'{rate:,.0f} {work.unit}/s' if rate >= 1 else f'{1 / rate:,.1f} s/{work.unit}')
         self.query_one('#throughput', Static).update(diagnostics.get(metric, '—') if finished else throughput)
         log = self.query_one(RichLog)
         for event in events:

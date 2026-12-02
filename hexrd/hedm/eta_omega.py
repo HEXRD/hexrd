@@ -20,7 +20,7 @@ from hexrd.core.utils.concurrent import map_buffered
 from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache
 from hexrd.hedm._images import _file_identity
 from hexrd.hedm.experiment import HedmExperiment, _AdapterImageSeries
-from hexrd.hedm._progress import activity, check_cancelled, diagnostic, progress_bar, report_hkls, stage
+from hexrd.hedm._progress import activity, check_cancelled, diagnostic, operation, progress_bar, report_hkls, stage
 from hexrd.hedm._results import ResultStream, staged_results
 from hexrd.hedm.settings import MaskedEtaBins
 
@@ -140,12 +140,14 @@ def load_or_build_eta_omega_maps(experiment: HedmExperiment, plane_data: PlaneDa
     path = experiment.eta_ome_maps_file
     source_cache = os.path.join(_cache_dir(experiment), 'map-source.npz')
     verify_inputs = om.file is None and bool(experiment.image_series_list)
+    if verify_inputs:
+        activity('Checking detector sources for the map cache')
     input_key = _map_input_key(experiment, plane_data) if verify_inputs else None
     if verify_inputs and not clean and os.path.exists(path):
         previous = load_array_cache(source_cache, fingerprint({}, files=(path,)))
         clean = input_key is None or previous is None or previous.get('inputs') != input_key
     if clean or not os.path.exists(path):
-        activity('Building from detector frames')
+        activity('Preparing detector geometry and eta/omega grids')
         maps = build_eta_omega_maps(experiment, plane_data)
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
         activity('Saving eta/omega maps')
@@ -260,12 +262,12 @@ def build_eta_omega_maps(experiment: HedmExperiment,
                        unit='frames', disable=None) as progress):
         for ims, (eta_bin, ring_masks, coverage, histograms) in _iter_panel_bins(
                 experiment, active, two_theta_ranges, eta_edges):
-            activity(f'Binning frames from {ims.panel}')
             processed = 0
             dtype = ims.dtype
             # Preserve NaN gaps; covered bins sum intensities across panels.
             rows = panel_rows[id(ims)]
             if histograms is None:
+                activity(f'{ims.panel} · Initializing ring coverage')
                 for ring, covered_eta in enumerate(coverage):
                     bins = np.flatnonzero(covered_eta)
                     for start in range(0, len(rows), 256):
@@ -288,6 +290,7 @@ def build_eta_omega_maps(experiment: HedmExperiment,
             if len(np.unique(rows)) != len(rows):
                 workers = 1
             chunk_size = 1 if workers > 1 else (262144 if not progress.disable else 8_000_000)
+            activity(f'{ims.panel} · Reading and binning detector frames')
             if isinstance(ims, _AdapterImageSeries):
                 from hexrd.hedm._fit_images import indexed_frames
                 chunks = indexed_frames(experiment, ims, rows, threshold, chunk_size)
@@ -361,11 +364,12 @@ def _iter_panel_bins(experiment: HedmExperiment, active: list[Image], two_theta_
                                          experiment.oscillation_stage.translation)
         return None, None, coverage, plan
 
-    if experiment.max_workers == 1:
-        yield from zip(active, map(load, active))
-    else:
-        with ThreadPoolExecutor(1) as pool:
-            yield from zip(active, map_buffered(pool, load, active, 2))
+    with (ThreadPoolExecutor(1) if experiment.max_workers > 1 else nullcontext()) as pool:
+        results = map(load, active) if pool is None else map_buffered(pool, load, active, 2)
+        for series in active:
+            with operation(f'{series.panel} · Preparing detector angle and ring lookups'):
+                bins = next(results)
+            yield series, bins
 
 
 _bin_pixels = native._binPixels

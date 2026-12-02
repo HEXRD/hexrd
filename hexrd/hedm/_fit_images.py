@@ -29,7 +29,7 @@ from hexrd.core.imageseries.imageseriesabc import RegionType
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _readonly_frame, read_fch5_frame
 from hexrd.core.imageseries.load._fch5 import CSRFrame, ColumnReader, _can_map_chunks, _column, foreground_reader
 from hexrd.core.imageseries.omega import OmegaImageSeries
-from hexrd.hedm._progress import activity, check_cancelled
+from hexrd.hedm._progress import activity, check_cancelled, operation
 from hexrd.hedm.experiment import HedmExperiment, ImageCache, _AdapterImageSeries, _FCH5_PARALLEL_MIN_PIXELS
 
 
@@ -406,6 +406,26 @@ class _FitCanceled(Exception):
     """Stop foreground construction and let the fit return its cancellation result."""
 
 
+def _index_reporter(panel: str, total: int) -> _ImageProgress:
+    """Report reader phases and completed index writes to the dashboard and analysis log."""
+    detail = f'{panel} · Preparing detector pixel index'
+    next_log = 0.
+
+    def report(value: str | int) -> None:
+        nonlocal detail, next_log
+        if isinstance(value, str):
+            detail = f'{panel} · {value}'
+            activity(detail)
+            logger.info('%s', detail)
+        else:
+            activity(detail, progress=(value, total, 'frames'))
+            if value and (value == total or monotonic() >= next_log):
+                logger.info('%s · Indexed %s of %s frames', panel, f'{value:,}', f'{total:,}')
+                next_log = monotonic() + 30
+
+    return report
+
+
 def _build_foreground(
     view: _FitImageSeries,
     directory: Path,
@@ -417,6 +437,7 @@ def _build_foreground(
         return None
     workers = min(12, os.cpu_count() or 1)
     middle = len(view) // 2
+    read_phase = 'Reading frames'
     if view.can_index:
         if report:
             report('Opening the frame cache and reading frame boundaries')
@@ -433,6 +454,7 @@ def _build_foreground(
             import psutil
 
             # Streaming holds decoded columns for each in-flight frame.
+            read_phase = 'Streaming HDF5 frames'
             workers = min(workers, max(1, psutil.virtual_memory().available //
                                        (64 * int(lengths.max(initial=1)))))
     else:
@@ -465,7 +487,9 @@ def _build_foreground(
     directory.mkdir()
     offsets = [0]
     if report:
-        report(f'Indexing {len(view):,} detector frames')
+        report(f'{read_phase} and indexing detector pixels ({workers} workers)')
+        report(0)
+    next_report = 0.
     with ExitStack() as stack:
         pool = stack.enter_context(ThreadPoolExecutor(max_workers=workers))
         files = [stack.enter_context((directory / key).open('wb'))
@@ -480,8 +504,9 @@ def _build_foreground(
             for part, stream, dtype in zip(frame, files, (np.float64, np.int32, np.int32)):
                 stream.write(np.ascontiguousarray(part, dtype=dtype).data)
             offsets.append(offsets[-1] + len(frame[0]))
-            if report and (i % 24 == 0 or i + 1 == len(view)):
+            if report and (monotonic() >= next_report or i + 1 == len(view)):
                 report(i + 1)
+                next_report = monotonic() + 0.25
     series = SpotImageSeries(view, str(directory), np.asarray(offsets, dtype=np.int64))
     if not view.can_index:
         series.integer_dtype = view.dtype
@@ -508,20 +533,25 @@ def indexed_frames(experiment: HedmExperiment, series: _AdapterImageSeries, rows
             and isinstance(adapter._fname, (str, os.PathLike))):
         with ExitStack() as stack:
             stack.callback(view.close)
-            try:
-                slot, token = _exchange(adapter, cut)
-                slot.parent.mkdir(parents=True, exist_ok=True)
-                work = Path(stack.enter_context(TemporaryDirectory(dir=slot.parent)))
-                path = work / 'pixels'
-                # External/virtual datasets can change independently of the source inode.
-                local = all(not d.is_virtual and not d.external and
-                            os.path.samefile(d.file.filename, adapter._fname)
-                            for d in view._datasets().values())
-                compact = _build_foreground(view, path, cut, check_cancelled) if local else None
-            except OSError:
-                compact = None
+            with operation(f'{series.panel} · Preparing detector pixel index'):
+                report = _index_reporter(str(series.panel), len(view))
+                report('Checking frame cache for the fit-grains pixel index')
+                try:
+                    slot, token = _exchange(adapter, cut)
+                    slot.parent.mkdir(parents=True, exist_ok=True)
+                    work = Path(stack.enter_context(TemporaryDirectory(dir=slot.parent)))
+                    path = work / 'pixels'
+                    # External/virtual datasets can change independently of the source inode.
+                    local = all(not d.is_virtual and not d.external and
+                                os.path.samefile(d.file.filename, adapter._fname)
+                                for d in view._datasets().values())
+                    compact = _build_foreground(view, path, cut, check_cancelled, report) if local else None
+                except OSError as exc:
+                    logger.info('%s · Using original detector frames: %s', series.panel, exc)
+                    compact = None
             if compact is not None:
                 stack.callback(compact.close)
+                activity(f'{series.panel} · Binning indexed pixels into eta/omega maps')
                 values, columns, pointers, offsets = compact.arrays
                 for i, (lo, hi) in enumerate(zip(offsets, offsets[1:])):
                     check_cancelled()
@@ -726,22 +756,14 @@ def foreground_cache(
             build = enabled or (saved is None and eager_integer and _small_npz_index(view))
             if not (saved is not None or view.can_index or build and eager_integer):
                 continue
-            next_log = 0.
+            update = _index_reporter(name, len(omega))
 
             def report(value: str | int) -> None:
-                nonlocal next_log, on_build
-                if isinstance(value, str):
-                    logger.info('%s · %s', name, value)
-                    activity(f'{name} · {value}')
-                else:
-                    if value == 0 and on_build is not None:
-                        on_build()
-                        on_build = None
-                    message = f'{name} · Indexed {value:,} of {len(omega):,} frames'
-                    activity(message, progress=(value, len(omega), 'frame'))
-                    if value and (value == len(omega) or monotonic() >= next_log):
-                        logger.info('%s', message)
-                        next_log = monotonic() + 30
+                nonlocal on_build
+                if value == 0 and on_build is not None:
+                    on_build()
+                    on_build = None
+                update(value)
 
             cached: SpotImageSeries | None
             try:
@@ -751,7 +773,7 @@ def foreground_cache(
                     cached = SpotImageSeries(view, *saved)
                     cached.integer_dtype = view.dtype
                     detail = f'{name} · Reused detector index for {len(view):,} frames'
-                    activity(detail, progress=(len(view), len(view), 'frame'))
+                    activity(detail, progress=(len(view), len(view), 'frames'))
                     logger.info('%s', detail)
                 elif (canceled is not None and view.can_index
                         and type(view.frame_cache) is FrameCacheImageSeriesAdapter
