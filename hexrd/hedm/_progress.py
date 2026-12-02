@@ -29,7 +29,7 @@ study_log: ContextVar[StudyLog | None] = ContextVar('hedm_study_log', default=No
 FIT_STAGES = ('Configuration', 'Initial grains', 'Fit material', 'Detector images',
               'Predict reflections', 'Fit grains', 'Write results')
 STAGES = ('Configuration', 'Material', 'Eta/omega maps', 'Fibers',
-          'Sampling', 'Scoring', 'Clustering', 'Write trial grid', 'Write results')
+          'Sampling', 'Scoring', 'Clustering', 'Write results')
 
 
 @dataclass

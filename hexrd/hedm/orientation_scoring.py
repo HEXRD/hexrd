@@ -1,7 +1,6 @@
 """Predict reflection coverage and score trial grain orientations."""
 import os
 from concurrent.futures import ThreadPoolExecutor
-from time import perf_counter, thread_time
 
 import numpy as np
 
@@ -109,7 +108,6 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
     workers = max(1, min(experiment.max_workers, n // 2048))
     shape = (len(maps.ring_ids), len(maps.omega_edges)-1, len(maps.eta_edges)-1)
     cache_dir = _cache_dir(experiment)
-    activity('Preparing angular coverage and reflection lookups')
     sources = (__file__, native.__file__, rotations.__file__, const.__file__)
     cache_bins = (np.prod(shape) <= np.iinfo(np.int32).max and
                   n*len(symm_hkls)*8 <= 128*1024**2)
@@ -146,26 +144,16 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
         return native._scoreOrientationBins(bins, hit_status)
     bins = np.empty((n, 2, len(symm_hkls)), dtype=np.int32) if cache_bins else None
     pairs = None
-    chunks = max(workers, (n + 262143) // 262144)
-    # A missing eta column can never contribute, at any omega. Share this
-    # projection across batches before packing the three-state hit map.
-    covered_eta = None
-    if hit_status is not None and bins is None and chunks > 1:
-        covered_eta = hit_status.max(axis=1) >= 0
     if hit_status is not None and hit_status.size >= 16*1024**2:
         if bins is None and n >= 1_000_000:
             pairs = _paired_hit_counts(hit_status, maps.eta_edges, maps.omega_edges, valid_eta, valid_ome)
         hit_status = _pack_hit_status(hit_status)
     scores = np.empty(n)
-    worker_count = '1 worker' if workers == 1 else f'{workers} workers'
-    workload = f'{n:,} trials, {len(symm_hkls):,} reflections per trial, {worker_count}'
-    diagnostic('Score workload', workload)
     with progress_bar(total=n, desc='Scoring orientations', unit='orientation', disable=None) as progress:
+        chunks = max(workers, (n + 262143) // 262144)
         bounds = np.linspace(0, n, chunks + 1, dtype=int)
-        activity(workload)
 
-        def score_chunk(start: int, stop: int) -> float:
-            cpu_start = thread_time()
+        def score_chunk(start: int, stop: int) -> None:
             orientations = q_fibers[:, start:stop]
             if orientations.dtype != np.float64:
                 orientations = rotations.rotMatOfQuat(orientations).reshape(-1, 3, 3)
@@ -173,22 +161,15 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
                 orientations, symm_hkls, bmat, plane_data.wavelength, beam_vector,
                 maps.eta_edges, maps.omega_edges, valid_eta, valid_ome, ome_offset,
                 ring_maps, ring_for_hkl, dpix_eta, dpix_ome, float(fo.threshold), hit_status,
-                bins[start:stop] if bins is not None else None, pairs, chi, eta_vector, covered_eta)
-            cpu_seconds = thread_time() - cpu_start
+                bins[start:stop] if bins is not None else None, pairs, chi, eta_vector)
             progress.update(stop - start)
-            return cpu_seconds
 
-        started = perf_counter()
         if chunks == 1:
-            cpu_seconds = score_chunk(0, n)
+            score_chunk(0, n)
         else:
             with ThreadPoolExecutor(workers) as pool:
-                cpu_seconds = sum(pool.map(score_chunk, bounds[:-1], bounds[1:]))
-        elapsed = perf_counter() - started
-        if elapsed > 0:
-            rate = f'{n/elapsed:,.0f} trials/s over {elapsed:.2f} s ({cpu_seconds/elapsed:.1f} CPUs busy on average)'
-            diagnostic('Scoring rate', rate)
-            activity(f'{workload}\n{rate}')
+                for _ in pool.map(score_chunk, bounds[:-1], bounds[1:]):
+                    pass
     if bins is not None:
         save_array_cache(bins_file, bins_key, bins=bins)
     return scores

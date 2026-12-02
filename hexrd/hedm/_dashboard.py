@@ -55,7 +55,6 @@ class WorkflowDashboard(App):
     .caption { color: #91a5be; }
     .value { text-style: bold; color: #6de0d2; }
     #panels { height: 11; margin: 0 1; }
-    #panels.indexing { height: 12; }
     #workflow { width: 3fr; border: round #24425a; padding: 0 1; }
     DataTable { background: #0b1120; height: 1fr; }
     DataTable > .datatable--header { background: #121e32; color: #91a5be; }
@@ -111,7 +110,7 @@ class WorkflowDashboard(App):
                 with Vertical(classes='metric'):
                     yield Label(caption, id=name + '-caption', classes='caption')
                     yield Static('—', id=name, classes='value', markup=False)
-        with Horizontal(id='panels', classes='' if self.dashboard.fitting else 'indexing'):
+        with Horizontal(id='panels'):
             with Vertical(id='workflow'):
                 yield DataTable(id='stages', cursor_type='row')
             with Vertical(id='inspection'):
@@ -259,9 +258,7 @@ class WorkflowDashboard(App):
             elif stages['Predict reflections'].status == 'running':
                 detail = 'Waiting for first-pass reflection predictions'
         if summary:
-            # Keep the grain and completeness results visible above the longer timing details.
-            entries = sorted(diagnostics.items(), key=lambda entry: entry[0] in ('Score workload', 'Scoring rate'))
-            detail = '\n'.join(f'{key}: {value}' for key, value in entries)
+            detail = '\n'.join(f'{key}: {value}' for key, value in diagnostics.items())
             detail = detail or self.dashboard.message or 'Workflow complete'
         heading = 'FIT SUMMARY' if self.dashboard.fitting else 'INDEXING SUMMARY'
         self.query_one('#stage-name', Static).update(heading if summary else name)

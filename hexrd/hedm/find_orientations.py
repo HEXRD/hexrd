@@ -5,10 +5,8 @@ from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack
 from contextvars import copy_context
-from functools import partial
 from pathlib import Path
 from typing import Optional
-from zipfile import ZIP_DEFLATED, ZipFile
 
 import numpy as np
 from pydantic.dataclasses import dataclass
@@ -18,7 +16,7 @@ from hexrd.core.experiment import Detector
 from hexrd.core.extensions import transforms_c_api, transforms as native
 from hexrd.core.material.material_data import Material, PlaneData, load_plane_data_cached
 from hexrd.core.transforms import xfcapi
-from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache, write_compressed_array
+from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache, savez_compressed
 from hexrd.hedm._progress import (
     activity, cancel_sibling_on_error, check_cancelled, diagnostic, progress_bar, report_hkls, report_peaks, stage,
 )
@@ -59,54 +57,37 @@ class FindOrientationsResult:
 
 def find_orientations(experiment: HedmExperiment, material: Optional[Material] = None,
                       clean: bool = False, *, maps: Optional[EtaOmegaMaps] = None,
-                      on_scored: Callable[[np.ndarray, np.ndarray], None] | None = None,
-                      on_trials: Callable[[np.ndarray], None] | None = None) -> FindOrientationsResult:
+                      on_scored: Callable[[np.ndarray, np.ndarray], None] | None = None) -> FindOrientationsResult:
     """Find grain orientations, trials, and scores for planar detectors.
 
     The material defaults to the experiment's active material. ``clean``
-    rebuilds eta-omega maps even when a saved map exists. Observers must
-    treat the trial and score arrays as read-only. For independent grids,
-    on_trials can run on a worker while the detector maps are building.
-    The map archive can still be writing when on_scored receives the scores.
+    rebuilds eta-omega maps even when a saved map exists. An optional observer
+    receives the trial orientations and scores before clustering and must treat them as read-only.
     """
     _validate_planar_detectors(experiment)
     plane_data = load_plane_data(experiment, material)
     independent_grid = (experiment.find_orientations.direct_search is not None
                         or experiment.quaternion_grid_file is not None)
     map_archive: Future[None] | None = None
-    parallel = experiment.max_workers > 1
-    with ThreadPoolExecutor(2 if parallel and not independent_grid else 1) as pool, cancel_sibling_on_error():
+    with ThreadPoolExecutor(1) as pool, cancel_sibling_on_error():
         def save_maps(write: Callable[[], None]) -> None:
             nonlocal map_archive
             map_archive = pool.submit(copy_context().run, write)
 
-        def trials(source: EtaOmegaMaps | None) -> np.ndarray:
-            orientations = generate_trial_orientations(experiment, plane_data, source)
-            if on_trials is not None:
-                on_trials(orientations)
-            return orientations
-
-        grid = (pool.submit(copy_context().run, trials, None)
-                if independent_grid and parallel else None)
+        grid = (pool.submit(copy_context().run, generate_trial_orientations, experiment, plane_data, None)
+                if independent_grid and experiment.max_workers > 1 else None)
         if maps is None:
             maps = load_or_build_eta_omega_maps(experiment, plane_data, clean=clean,
-                                                _defer_save=save_maps if parallel else None)
-        orientations = grid.result() if grid else trials(maps)
-        sampling = None
-        if not independent_grid and parallel and orientations.shape[1]:
-            # Seed support uses ring and instrument geometry; only clustering needs the result.
-            sampling = pool.submit(copy_context().run, select_min_samples, experiment, plane_data, maps, orientations)
-        else:
-            min_samples = select_min_samples(experiment, plane_data, maps, orientations)
+                                                _defer_save=save_maps if experiment.max_workers > 1 else None)
+        orientations = grid.result() if grid else generate_trial_orientations(experiment, plane_data, maps)
+        min_samples = select_min_samples(experiment, plane_data, maps, orientations)
         completeness = score_orientations(experiment, plane_data, maps, orientations)
-        if on_scored is not None:
-            on_scored(orientations, completeness)
-        if sampling is not None:
-            min_samples = sampling.result()
-        grains = cluster_grains(experiment, plane_data, orientations, completeness,
-                                min_samples=min_samples)
         if map_archive is not None:
             map_archive.result()
+    if on_scored is not None:
+        on_scored(orientations, completeness)
+    grains = cluster_grains(experiment, plane_data, orientations, completeness,
+                            min_samples=min_samples)
     return FindOrientationsResult(grains, orientations, completeness)
 
 
@@ -638,60 +619,45 @@ def write_results(results: FindOrientationsResult,
     return experiment.analysis_dir
 
 
-@stage('Write trial grid')
-def _write_trials(archive: ZipFile, trials: np.ndarray) -> None:
-    activity(f'Compressing {trials.shape[1]:,} trial orientations')
-    write_compressed_array(archive, 'test_quaternions', trials)
+def _save_scores(path: Path, trials: np.ndarray, scores: np.ndarray) -> None:
+    with ResultStream(path) as stream:
+        savez_compressed(stream, test_quaternions=trials, score=scores)
 
 
 def _index_and_write(experiment: HedmExperiment, *, clean: bool = False,
                      result: FindOrientationsResult | None = None,
                      write_stage: str = 'Write results') -> tuple[FindOrientationsResult, np.ndarray]:
-    """Archive trials as they become available and publish completed results together."""
+    """Compress completed trial scores alongside clustering and writing the grain files."""
     from hexrd.hedm.grain_data import grains_from_orientations
 
     directory = Path(experiment.analysis_dir)
     directory.mkdir(parents=True, exist_ok=True)
     parallel = getattr(experiment, 'max_workers', 1) > 1
-    # Finish the dashboard stage after the ZIP directory and all results are published.
-    with ExitStack() as reporting, ExitStack() as run:
-        path, seeds, accepted = run.enter_context(staged_results(
-            experiment.scored_orientations_file, directory / 'grains.out', experiment.accepted_orientations_file))
-        stream = run.enter_context(ResultStream(path))
-        archive = run.enter_context(ZipFile(stream, 'w', compression=ZIP_DEFLATED))
-        writer = run.enter_context(ThreadPoolExecutor(1)) if parallel else None
-        run.enter_context(cancel_sibling_on_error())
-        output_context = copy_context()
-        writes: list[Future[None]] = []
-        scores_queued = False
-
-        def submit(write: Callable[[], None]) -> None:
-            if writer:
-                writes.append(writer.submit(output_context.run, write))
+    files: tuple[Path, ...] = ()
+    archive: Future[None] | None = None
+    with ExitStack() as run:
+        def start(trials: np.ndarray, scores: np.ndarray) -> None:
+            nonlocal files, archive
+            run.enter_context(stage(write_stage))
+            files = run.enter_context(staged_results(
+                experiment.scored_orientations_file, directory / 'grains.out', experiment.accepted_orientations_file,
+            ))
+            activity(f'Compressing {scores.size:,} trial orientations and scores')
+            if parallel:
+                writer = run.enter_context(ThreadPoolExecutor(1))
+                run.enter_context(cancel_sibling_on_error())
+                archive = writer.submit(copy_context().run, _save_scores, files[0], trials, scores)
             else:
-                write()
-
-        def trials_ready(trials: np.ndarray) -> None:
-            submit(partial(_write_trials, archive, trials))
-
-        def scores_ready(_trials: np.ndarray, scores: np.ndarray) -> None:
-            nonlocal scores_queued
-            scores_queued = True
-            if writes and writes[0].done():
-                writes[0].result()
-            reporting.enter_context(stage(write_stage))
-            activity(f'Archiving {scores.size:,} completeness scores')
-            submit(partial(write_compressed_array, archive, 'score', scores))
+                _save_scores(files[0], trials, scores)
 
         if result is None:
-            result = find_orientations(experiment, clean=clean, on_trials=trials_ready if parallel else None,
-                                       on_scored=scores_ready if parallel else None)
-        if not scores_queued:
-            trials_ready(result.test_orientations)
-            scores_ready(result.test_orientations, result.completeness)
+            result = find_orientations(experiment, clean=clean, on_scored=start if parallel else None)
+        if not files:
+            start(result.test_orientations, result.completeness)
+        _, seeds, accepted = files
         qbar = np.atleast_2d(result.grain_orientations)
         np.savetxt(accepted, qbar.T, fmt='%.18e', delimiter='\t')
         table = grains_from_orientations(qbar, seeds)
-        for write in writes:
-            write.result()
+        if archive is not None:
+            archive.result()
     return result, table
