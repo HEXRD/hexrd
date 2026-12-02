@@ -902,41 +902,6 @@ static py::array_t<double> quaternionRotations(CArray<double> quats) {
 
 // Fast path for ordinary numeric NPZ directories; zipfile handles extensions
 // such as ZIP64, encryption, non-ASCII names and self-extracting prefixes.
-static py::object npzIndex(py::buffer buffer, bool metadataOnly) {
-  auto view = buffer.request();
-  if (view.ndim != 1 || view.itemsize != 1 || view.strides[0] != 1)
-    throw py::value_error("expected a contiguous byte buffer");
-  const auto *data = static_cast<const unsigned char *>(view.ptr);
-  Index size = view.size*view.itemsize;
-  auto word = [&](Index offset, int bytes = 4) -> uint32_t {
-    if (offset < 0 || offset > size-bytes) throw py::value_error("truncated ZIP directory");
-    uint32_t value = 0;
-    for (int i = 0; i < bytes; ++i) value |= uint32_t(data[offset+i]) << (8*i);
-    return value;
-  };
-  Index end = size-22;
-  while (end >= std::max(Index(0), size-65557) &&
-         !(word(end) == 0x06054b50 && end+22+word(end+20, 2) == size)) --end;
-  if (end < std::max(Index(0), size-65557)) return py::none();
-  Index count = word(end+10, 2), pos = word(end+16), stop = end;
-  if (word(end+4) || word(end+8, 2) != count || count == 65535 ||
-      pos+word(end+12) != end) return py::none();
-  py::dict members;
-  for (Index i = 0; i < count; ++i) {
-    if (word(pos) != 0x02014b50 || pos > stop-46) return py::none();
-    Index length = word(pos+28, 2), next = pos+46+length+word(pos+30, 2)+word(pos+32, 2);
-    if (next > stop || word(pos+20) == UINT32_MAX || word(pos+24) == UINT32_MAX ||
-        word(pos+42) == UINT32_MAX || (word(pos+8, 2)&1)) return py::none();
-    std::string name(reinterpret_cast<const char *>(data+pos+46), length);
-    if (std::any_of(name.begin(), name.end(), [](unsigned char c) { return c >= 128; })) return py::none();
-    if (!metadataOnly || name == "shape.npy" || name == "dtype.npy" ||
-        name == "nframes.npy" || name == "omega.npy")
-      members[py::str(name)] = py::make_tuple(word(pos+42), word(pos+20), word(pos+10, 2), word(pos+16));
-    pos = next;
-  }
-  return pos == stop ? py::object(members) : py::none();
-}
-
 static void csrPixelIds(CArray<Index> offsets, CArray<Index> columns, Index width,
                         py::array_t<int64_t, py::array::c_style> output) {
   checkShape(offsets, {-1}); checkShape(columns, {-1});
@@ -1631,7 +1596,6 @@ void bindSpots(py::module_&);
 
 PYBIND11_MODULE(transforms, m) {
   bindSpots(m);
-  m.attr("_angle_batch_size") = xsimd::simd_traits<double>::size;
   if (_import_array() < 0) throw py::error_already_set();
   m.def("_reduceFiber", &reduceFiber);
   m.doc() = "HEXRD transforms plugin";
@@ -1669,7 +1633,6 @@ PYBIND11_MODULE(transforms, m) {
     return result;
   });
   m.def("quaternionRotations", &quaternionRotations);
-  m.def("_npzIndex", &npzIndex);
   m.def("_csrPixelIds", &csrPixelIds, py::arg("offsets"), py::arg("columns"),
         py::arg("width"), py::arg("output").noconvert());
   m.def("_ringMasks", &ringMasks);

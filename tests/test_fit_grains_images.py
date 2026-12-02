@@ -494,6 +494,17 @@ def test_sparse_slicing_and_broadcasting() -> None:
         np.testing.assert_array_equal(sample_pixels(frame, key), expected)
 
 
+def indexed_pixels(view: backend.SpotImageSeries, frames: list[int], rows: np.ndarray, cols: np.ndarray) -> np.ndarray:
+    """Read back the foreground index independently of the native peak finder."""
+    values, columns, pointers, offsets = view.arrays
+    result = []
+    for frame in frames:
+        section = slice(offsets[frame], offsets[frame + 1])
+        image = csr_array((values[section], columns[section], pointers[frame]), shape=view.shape)
+        result.append(image.toarray()[rows, cols])
+    return np.stack(result)
+
+
 def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
     frames = np.full((4, 300, 400), 999.5, dtype=np.float64)
     frames[:, ::20, ::20] = 1000.5
@@ -503,14 +514,12 @@ def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
     with backend.foreground_cache({'det': raw}, 1000, True) as series:
         compact = series['det']._adapter
         assert isinstance(compact, backend.SpotImageSeries)
-        from hexrd.hedm._fit_kernels import sample_patch
-
-        actual = sample_patch(*compact.arrays, np.array([0, 3]), rows, cols)
+        actual = indexed_pixels(compact, [0, 3], rows, cols)
         expected = np.where(
             frames[[0, 3], :50, :50] > 1000, frames[[0, 3], :50, :50], 0
         )
         assert actual.tobytes() == expected.tobytes()
-        from hexrd.core.instrument.hedm_instrument import _spot_statistics
+        from hexrd.hedm.spots import _spot_statistics
 
         patches = [(None, None, None, None, None, (rows, cols))] * 3
         selected = np.array([[0, 3], [3, 0], [-1, 3]])
@@ -526,7 +535,7 @@ def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
         assert peaks[0, 1:].tobytes() == np.r_[center, mass, maximum].tobytes()
         restored = pickle.loads(pickle.dumps(compact))
         assert (
-            sample_patch(*restored.arrays, np.array([3, 0]), rows, cols).tobytes()
+            indexed_pixels(restored, [3, 0], rows, cols).tobytes()
             == expected[::-1].tobytes()
         )
         directory = Path(compact.path)
@@ -550,16 +559,40 @@ def test_foreground_cache_and_fallback(cache_file, monkeypatch) -> None:
 
 
 def test_spot_kernel_rejects_invalid_buffers() -> None:
-    from hexrd.hedm._fit_kernels import batch_spots
+    from hexrd.core.extensions.transforms import _measureSpots as batch_spots
 
     columns = np.array([0], np.int32)
     pointers = np.array([[0, 1]], np.int32)
-    maximum = np.iinfo(np.intp).max
-    for offsets, shape in (([maximum, maximum], [1, 1]), ([0, 1], [maximum, 3])):
+    pixel = np.zeros((1, 1), dtype=np.intp)
+    for offsets, cols in (([0, np.iinfo(np.intp).max], pixel), ([0, 1], np.zeros((2, 1)))):
         with pytest.raises(ValueError):
             batch_spots(np.ones(1), columns, pointers, np.array(offsets), np.array([[0]]),
-                        columns, columns, np.array([shape]), np.array([0, 1]),
-                        np.ones((1, 1), bool), 0., 0, 1)
+                        [(pixel, cols)], np.ones((1, 1), bool), 1, 0.)
+
+
+def test_sparse_peak_measurement_matches_dense_components() -> None:
+    from scipy.sparse import csr_array
+    from hexrd.core.extensions.transforms import _measureSpots
+    from hexrd.hedm.spots import _spot_statistics
+
+    rng = np.random.default_rng(571)
+    images = rng.integers(0, 24, size=(4, 16, 17)) * .5
+    images[rng.random(images.shape) < .75] = 0
+    frames = [csr_array(image) for image in images]
+    values = np.concatenate([frame.data for frame in frames])
+    columns = np.concatenate([frame.indices for frame in frames])
+    pointers = np.stack([frame.indptr for frame in frames])
+    offsets = np.r_[0, np.cumsum([frame.nnz for frame in frames])]
+    panel = rng.random(images.shape[1:]) > .1
+    grids = [(rng.integers(0, 16, (8, 13)), rng.integers(0, 17, (8, 13))) for _ in range(12)]
+    windows = rng.integers(0, len(images), (len(grids), 3))
+    for threshold in (2., 20.):
+        measured = _measureSpots(values, columns, pointers, offsets, windows, grids, panel, 17, threshold)
+        for result, window, (rows, cols) in zip(measured, windows, grids, strict=True):
+            patch = images[window[:, None, None], rows, cols]
+            peak = _spot_statistics(patch, patch, panel[rows, cols], threshold)
+            expected = np.zeros(6) if peak is None else np.r_[1., peak[0], peak[1], peak[2]]
+            np.testing.assert_array_equal(result, expected)
 
 
 def test_empty_foreground_stays_sparse(cache_file) -> None:
@@ -639,7 +672,6 @@ def test_consecutive_studies_share_only_matching_file_pixels(tmp_path: Path) -> 
 def test_eager_integer_foreground(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                   source_kind: str, dtype: type, many_grains: bool) -> None:
     from hexrd.core.experiment import ImageSeries, RoiImageSeries
-    from hexrd.hedm._fit_kernels import sample_patch
 
     path = tmp_path / 'integer.npz'
     frames = np.zeros((2, 24, 24), dtype=dtype)
@@ -673,7 +705,7 @@ def test_eager_integer_foreground(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
         else:
             assert not fallback._framelist_was_loaded
         rows, cols = np.indices((4, 4))
-        actual = sample_patch(*worker.arrays, np.arange(2), rows, cols)
+        actual = indexed_pixels(worker, [0, 1], rows, cols)
         np.testing.assert_array_equal(actual, frames[:, :4, :4].astype(np.float64))
         np.testing.assert_array_equal(worker[0, rows, cols], frames[0, :4, :4])
         worker.close()
@@ -905,7 +937,7 @@ def test_streamed_foreground_chunk_boundaries(tmp_path: Path) -> None:
 
 
 def test_patch_frame_lookup_respects_wedges_and_overrides(monkeypatch) -> None:
-    from hexrd.core.instrument.hedm_instrument import _spot_frames
+    from hexrd.hedm.spots import _spot_frames
 
     omega = np.array([[-2., -1.], [-1., 0.], [2., 4.], [4., 6.]])
     series = backend.OmegaImageSeries(imageseries.open(

@@ -8,8 +8,8 @@ from hexrd.core.instrument import HEDMInstrument, PlanarDetector
 from hexrd.core.instrument.hedm_instrument import (
     _generate_ring_params,
     _run_histograms,
-    _spot_statistics,
 )
+from hexrd.hedm.spots import _spot_statistics
 
 
 def test_run_histograms_does_not_overflow_uint16_weights():
@@ -90,7 +90,6 @@ def test_spot_statistics_match_regionprops(shape: tuple, dtype: str) -> None:
 @pytest.mark.parametrize('distorted', [False, True])
 def test_reduced_patches_preserve_sampling(npdiv: int, distorted: bool) -> None:
     from hexrd.core import distortion
-    from hexrd.hedm._fit_images import SpotImageSeries
     from hexrd.hedm.xrdutil import make_reflection_patches
 
     panel = PlanarDetector(
@@ -109,9 +108,8 @@ def test_reduced_patches_preserve_sampling(npdiv: int, distorted: bool) -> None:
     angles = np.radians([[5.0, 30.0], [7.0, -40.0]])
     pixels = np.radians([[0.08, 0.25], [0.04, 0.5]])
     full = list(make_reflection_patches(cfg, angles, pixels, npdiv=npdiv))
-    view = SpotImageSeries(None, '', np.zeros(1, dtype=int))
-    packed = view._make_pixel_patches(cfg, angles, pixels, npdiv=npdiv, full_output=False, pixels_only=True)
-    for original, patch in zip(full, packed, strict=True):
+    nearest = make_reflection_patches(cfg, angles, pixels, npdiv=npdiv, full_output=False, pixels_only=True)
+    for original, patch in zip(full, nearest, strict=True):
         np.testing.assert_array_equal(patch[-1], original[-1])
         np.testing.assert_array_equal(patch[0][0][0], original[0][0][0])
         np.testing.assert_array_equal(patch[0][1][:, 0], original[0][1][:, 0])
@@ -152,7 +150,10 @@ def test_reduced_patches_preserve_sampling(npdiv: int, distorted: bool) -> None:
                 np.testing.assert_array_equal(first, second)
 
 
-def test_packed_patch_pixels_match_clipped_sampling(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_spot_measurement_matches_clipped_detector_pixels() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from types import SimpleNamespace
+    from scipy.sparse import csr_array
     from hexrd.hedm._fit_images import SpotImageSeries
     from hexrd.hedm.xrdutil import make_reflection_patches
 
@@ -164,22 +165,22 @@ def test_packed_patch_pixels_match_clipped_sampling(monkeypatch: pytest.MonkeyPa
         np.radians([[1.0, 40.0], [40.0, 20.0]]),  # the second grid extends past the panel
         np.radians([[0.08, 0.2], [0.08, 0.2]]),
     )
-    options = dict(pixels_only=True, full_output=False)
-    view = SpotImageSeries(None, '', np.zeros(1, dtype=int))
-    packed = view._make_pixel_patches(*args, **options)
-    rows, cols, shapes, starts = packed.buffers
-    for i, expected in enumerate(make_reflection_patches(*args, **options)):
-        tth, eta = expected[0]
-        np.testing.assert_array_equal(packed.edges[i], [tth[0, 0], tth[0, 1], eta[0, 0], eta[1, 0]])
-        assert tuple(shapes[i]) == expected[-1][0].shape
-        for stored, size, raw in zip((rows, cols), panel.shape, expected[-1]):
-            values = stored[starts[i] : starts[i + 1]]
-            np.testing.assert_array_equal(values, raw.ravel().clip(0, size - 1))
-        for actual, raw in zip(packed[i][-1], expected[-1]):
-            np.testing.assert_array_equal(actual, raw)
-
-    monkeypatch.setattr(view, 'get_peaks', lambda *args: None)
-    assert type(view._make_pixel_patches(*args, **options)) is list
+    reference = list(make_reflection_patches(*args))
+    with ThreadPoolExecutor(2) as pool:
+        patches = list(make_reflection_patches(*args, pixels_only=True, full_output=False, executor=pool))
+    image = np.arange(1, 1 + np.prod(panel.shape), dtype=float).reshape(panel.shape)
+    frame = csr_array(image)
+    view = SpotImageSeries(SimpleNamespace(shape=panel.shape), '', np.array([0, frame.nnz]))
+    view.arrays = frame.data, frame.indices, frame.indptr[None, :], view.offsets
+    peaks = view.get_peaks(patches, np.zeros((len(patches), 1), dtype=int), np.empty(0, bool), 0.)
+    for peak, patch, expected in zip(peaks, patches, reference, strict=True):
+        np.testing.assert_array_equal(patch[0][0][0], expected[0][0][0])
+        np.testing.assert_array_equal(patch[0][1][:, 0], expected[0][1][:, 0])
+        np.testing.assert_array_equal(patch[-1], expected[-1])
+        row, col = expected[-1]
+        values = image[row.clip(0, panel.rows - 1), col.clip(0, panel.cols - 1)][None, ...]
+        center, mass, maximum = _spot_statistics(values, values, np.ones(row.shape, bool), 0.)
+        np.testing.assert_array_equal(peak, np.r_[1., center, mass, maximum])
 
 
 @pytest.mark.parametrize('use_attr', [False, True])

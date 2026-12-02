@@ -1,122 +1,128 @@
 """Lazy numeric NPZ reads and invalidated, atomic intermediate caches."""
 import hashlib
+import io
+from collections.abc import Callable, Iterator
 from functools import lru_cache
 from importlib.metadata import version, PackageNotFoundError
-import io
 import json
 import logging
 import os
 from pathlib import Path
 import tempfile
 import mmap
-import math
-import re
 import struct
 import zipfile
+import zlib
+from typing import IO, cast
 
 import numpy as np
 
 version = lru_cache(maxsize=None)(version)
 
+compressobj: Callable
 try:
-    from isal import isal_zlib as zlib
+    from isal import isal_zlib
 except ImportError:
-    import zlib
+    compressobj = zlib.compressobj
+else:
+    compressobj = isal_zlib.compressobj
 
 
-_NUMERIC_HEADER = re.compile(
-    rb"\{'descr': '([^']+)', 'fortran_order': (False|True), "
-    rb"'shape': \(((?:[0-9]+(?:, [0-9]+)*,?)?)\),? \}")
+def _zip_directory(stream: IO[bytes], mapping: mmap.mmap) -> dict[str, zipfile.ZipInfo]:
+    try:
+        with zipfile.ZipFile(stream) as archive:
+            return archive.NameToInfo
+    except zipfile.BadZipFile:
+        # zipfile assumes the ZIP end signature never occurs in the comment.
+        # Locate the real end record by its declared comment length and retry.
+        end = len(mapping)
+        first = max(0, end - 22 - zipfile.ZIP_MAX_COMMENT)
+        pos = mapping.rfind(b'PK\x05\x06', first)
+        while pos >= first:
+            length = int.from_bytes(mapping[pos + 20:pos + 22], 'little')
+            if 0 < length == end - pos - 22:
+                with mmap.mmap(stream.fileno(), pos + 22, access=mmap.ACCESS_READ) as prefix:
+                    # ZipFile probes 20 bytes before the end record for ZIP64.
+                    source = io.BytesIO(prefix) if pos < 20 else cast(IO[bytes], prefix)
+                    with zipfile.ZipFile(source) as archive:
+                        return archive.NameToInfo
+            pos = mapping.rfind(b'PK\x05\x06', first, pos)
+        raise
 
 
-def _read_array(raw, *, copy=True):
-    """Read standard numeric NPY members without literal-evaluating every header.
-
-    Frame caches contain thousands of small, ordinary np.save members. The
-    strict common-header fast path still validates lengths and object dtypes;
-    unusual or structured headers use NumPy's complete format reader.
-    """
-    if raw[:6] == b'\x93NUMPY' and raw[6:8] in (b'\x01\x00', b'\x02\x00', b'\x03\x00'):
-        start = 10 if raw[6] == 1 else 12
-        length = int.from_bytes(raw[8:start], 'little')
-        header = bytes(raw[start:start + length])
-        match = _NUMERIC_HEADER.fullmatch(header.strip()) if length <= 10000 else None
-        if match is not None:
-            descr, fortran, dimensions = match.groups()
-            dtype = np.dtype(descr.decode('ascii'))
-            if dtype.hasobject:
-                raise ValueError('Object arrays cannot be loaded when allow_pickle=False')
-            if dtype.itemsize:
-                shape = tuple(int(n) for n in dimensions.split(b',') if n.strip())
-                count = math.prod(shape)
-                array = np.frombuffer(raw, dtype=dtype, count=count, offset=start + length)
-                return (array.copy() if copy else array).reshape(
-                    shape, order='F' if fortran == b'True' else 'C')
-    return np.lib.format.read_array(io.BytesIO(raw), allow_pickle=False)
+def _stored_array(raw: memoryview, member: zipfile.ZipInfo) -> np.ndarray | None:
+    """Map the array in place after NumPy reads its header and the ZIP checksum matches."""
+    # NumPy allows a 10,000-byte header following a prefix of at most 12 bytes.
+    header = io.BytesIO(raw[:10_012])
+    version = np.lib.format.read_magic(header)
+    if version == (1, 0):
+        shape, fortran, dtype = np.lib.format.read_array_header_1_0(header)
+    elif version == (2, 0):
+        shape, fortran, dtype = np.lib.format.read_array_header_2_0(header)
+    else:
+        return None
+    if dtype.hasobject:
+        raise ValueError('Object arrays cannot be loaded when allow_pickle=False')
+    if zlib.crc32(raw) != member.CRC:
+        raise zipfile.BadZipFile(f'Bad CRC-32 for {member.filename}')
+    return np.ndarray(shape, dtype=dtype, buffer=raw, offset=header.tell(), order='F' if fortran else 'C')
 
 
 class _NpzReader:
-    """Index the ZIP directory, then decompress only requested numeric members.
+    """Read numeric NPY members on demand. Stored arrays can share a read-only mapping."""
 
-    Independent member reads release the GIL during decompression. Mapping
-    the compressed archive avoids reading every detector frame for metadata.
-    """
-
-    def __init__(self, filename, *, metadata_only=False, copy=True):
-        self._filename, self._metadata_only = filename, metadata_only
-        self._copy = copy
+    def __init__(self, filename: str | os.PathLike, *, copy: bool = True) -> None:
         with open(filename, 'rb') as stream:
-            self.file_stat: os.stat_result = os.fstat(stream.fileno())
-            self._buf = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
-        self._index()
+            self.file_stat = os.fstat(stream.fileno())
+            if not self.file_stat.st_size:
+                raise zipfile.BadZipFile('File is not a zip file')
+            self._mapping: mmap.mmap | None = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+            self._members = _zip_directory(stream, self._mapping)
+        self._copy = copy
 
-    def _index(self):
-        from hexrd.core.extensions import transforms
-
-        self._members = transforms._npzIndex(self._buf, self._metadata_only)
-        if self._members is None:
-            with zipfile.ZipFile(self._filename) as archive:
-                self._members = {i.filename: (i.header_offset, i.compress_size, i.compress_type, i.CRC)
-                                 for i in archive.infolist()}
-            self._metadata_only = False
-
-    def _complete(self, name=None):
-        if self._metadata_only and (name is None or name + '.npy' not in self._members):
-            self._metadata_only = False
-            self._index()
-
-    def __getitem__(self, name):
-        self._complete(name)
-        offset, size, method, crc = self._members[name + '.npy']
-        name_len, extra_len = struct.unpack_from('<HH', self._buf, offset + 26)
+    def __getitem__(self, name: str) -> np.ndarray:
+        mapping = self._mapping
+        if mapping is None:
+            raise ValueError('read from a closed NPZ archive')
+        member = self._members[name + '.npy']
+        if member.flag_bits & 1:
+            raise RuntimeError(f'{member.filename} is encrypted and requires a password')
+        # Each decoder gets an independent byte range. Threads reading detector
+        # frames can seek and decompress concurrently, including after a fork.
+        offset = member.header_offset
+        if offset < 0 or offset + 30 > len(mapping) or mapping[offset:offset + 4] != b'PK\x03\x04':
+            raise zipfile.BadZipFile(f'Invalid local header for {member.filename}')
+        name_len, extra_len = struct.unpack_from('<HH', mapping, offset + 26)
         start = offset + 30 + name_len + extra_len
-        raw = self._buf[start:start + size] if self._copy else memoryview(self._buf)[start:start + size]
-        if method == zipfile.ZIP_DEFLATED:
-            raw = zlib.decompress(raw, wbits=-15)
-        elif method != zipfile.ZIP_STORED:
-            # Preserve np.load compatibility for less common ZIP codecs.
-            with zipfile.ZipFile(io.BytesIO(self._buf)) as archive:
-                raw = archive.read(name + '.npy')
-        if zlib.crc32(raw) & 0xffffffff != crc:
-            raise zipfile.BadZipFile(f'Bad CRC-32 for {name}.npy')
-        return _read_array(raw, copy=self._copy)
+        raw = memoryview(mapping)[start:start + member.compress_size]
+        if len(raw) != member.compress_size:
+            raise zipfile.BadZipFile(f'Truncated ZIP member {member.filename}')
+        if not self._copy and member.compress_type == zipfile.ZIP_STORED:
+            array = _stored_array(raw, member)
+            if array is not None:
+                return array
+        with zipfile.ZipExtFile(io.BytesIO(raw), 'r', member) as stream:
+            array = np.lib.format.read_array(stream, allow_pickle=False)
+            # ZipExtFile verifies the CRC at EOF, including trailing member data.
+            while stream.read(1024 * 1024):
+                pass
+        if not self._copy:
+            array.flags.writeable = False
+        return array
 
-    def __contains__(self, name):
-        self._complete(name)
+    def __contains__(self, name: str) -> bool:
         return name + '.npy' in self._members
 
-    def __iter__(self):
-        self._complete()
+    def __iter__(self) -> Iterator[str]:
         return (name[:-4] for name in self._members if name.endswith('.npy'))
 
-    def __enter__(self):
+    def __enter__(self) -> '_NpzReader':
         return self
 
-    def __exit__(self, *exc):
-        try:
-            self._buf.close()
-        except BufferError:
-            pass  # Array views own the mapping until their final reference is released.
+    def __exit__(self, *exc) -> None:
+        # Arrays returned from stored members keep their mapping alive.
+        self._mapping = None
+
 
 
 logger = logging.getLogger(__name__)
@@ -127,7 +133,7 @@ def savez_compressed(path, **arrays):
     with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for name, array in arrays.items():
             with archive.open(name + '.npy', 'w', force_zip64=True) as member:
-                member._compressor = zlib.compressobj(wbits=-15)
+                member._compressor = compressobj(wbits=-15)
                 np.lib.format.write_array(member, np.asanyarray(array), allow_pickle=False)
 
 

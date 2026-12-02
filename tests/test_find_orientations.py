@@ -16,7 +16,7 @@ import yaml
 from hexrd.core.experiment import Detector, ImageSeries
 from hexrd.core.extensions import transforms as native
 from hexrd.core.material.material_data import PlaneData, load_plane_data_cached
-from hexrd.core.utils.npz import _NpzReader, _read_array
+from hexrd.core.utils.npz import _NpzReader
 from hexrd.hedm.experiment import HedmExperiment, Omega, SeedSearch
 from hexrd.hedm.find_orientations import (
     _cached_panel_bin_data, _hit_status_maps, _load_or_generate_fibers, _pack_hit_status,
@@ -1417,35 +1417,46 @@ def test_npz_reader_preserves_codecs_and_checksums(tmp_path, codec):
             reader['data']
 
 
+def read_archived_npy(path: Path, raw: bytes, *, copy: bool) -> np.ndarray:
+    with zipfile.ZipFile(path, 'w') as archive:
+        archive.writestr('data.npy', raw)
+    with _NpzReader(path, copy=copy) as reader:
+        return reader['data']
+
+
 @pytest.mark.parametrize('array', [
-    np.array(3), np.array('text'), np.array(True), np.empty((0, 3)),
+    np.array(3), np.array('text'), np.array(True), np.empty((0, 3)), np.ndarray((3,), dtype='S0'),
     np.arange(6, dtype='>i4').reshape(2, 3),
     np.asfortranarray(np.arange(6).reshape(2, 3)),
     np.zeros(2, dtype=[('x', 'f8'), ('y', 'i4')]),
 ])
 @pytest.mark.parametrize('version', [(1, 0), (2, 0), (3, 0)])
-def test_numeric_header_fast_path_preserves_numpy_format(array, version):
+@pytest.mark.parametrize('copy', [True, False])
+def test_npz_member_preserves_numpy_format(tmp_path, array, version, copy):
     stream = io.BytesIO()
     np.lib.format.write_array(stream, array, version=version)
-    restored = _read_array(stream.getvalue())
+    restored = read_archived_npy(tmp_path/'archive.npz', stream.getvalue(), copy=copy)
     np.testing.assert_array_equal(restored, array)
     assert restored.dtype == array.dtype
-    assert restored.flags.writeable
+    assert restored.flags.writeable == copy
 
 
-def test_npz_numeric_reader_never_unpickles():
+@pytest.mark.parametrize('copy', [True, False])
+def test_npz_numeric_reader_never_unpickles(tmp_path, copy):
     stream = io.BytesIO()
     np.save(stream, np.array([{'unsafe': 'object'}], dtype=object))
     with pytest.raises(ValueError, match='allow_pickle=False'):
-        _read_array(stream.getvalue())
+        read_archived_npy(tmp_path/'archive.npz', stream.getvalue(), copy=copy)
 
 
-def test_numeric_header_fast_path_rejects_malformed_shapes():
+@pytest.mark.parametrize('copy', [True, False])
+@pytest.mark.parametrize('shape', [b'(2,,3)', b'(-1,3)'])
+def test_npz_member_rejects_malformed_shapes(tmp_path, copy, shape):
     stream = io.BytesIO()
     np.save(stream, np.arange(6).reshape(2, 3))
-    malformed = stream.getvalue().replace(b'(2, 3)', b'(2,,3)')
+    malformed = stream.getvalue().replace(b'(2, 3)', shape)
     with pytest.raises(ValueError):
-        _read_array(malformed)
+        read_archived_npy(tmp_path/'archive.npz', malformed, copy=copy)
 
 
 @pytest.mark.parametrize('workers', [1, 2])
@@ -1716,7 +1727,7 @@ def test_cpp_ring_masks_preserve_multiple_blocks():
 
 
 @pytest.mark.parametrize('extension', ['unicode', 'prefix', 'zip64', 'comment'])
-def test_npz_index_falls_back_for_extended_archives(tmp_path, monkeypatch, extension):
+def test_npz_index_reads_extended_archives(tmp_path, monkeypatch, extension):
     name = 'dátá' if extension == 'unicode' else 'data'
     expected = np.arange(8)
     stream = io.BytesIO()
@@ -1734,19 +1745,46 @@ def test_npz_index_falls_back_for_extended_archives(tmp_path, monkeypatch, exten
         np.testing.assert_array_equal(reader[name], expected)
 
 
-def test_npz_metadata_index_expands_on_demand(tmp_path):
+def test_npz_reader_opens_empty_archive(tmp_path):
+    path = tmp_path / 'empty.npz'
+    np.savez(path)
+    with _NpzReader(path) as reader:
+        assert list(reader) == []
+
+
+def test_npz_concurrent_frame_reads_keep_member_offsets(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    path = tmp_path / 'frames.npz'
+    frames = {str(i): np.arange(1000) + i for i in range(16)}
+    np.savez_compressed(path, **frames)
+    names = list(frames) * 16
+    with _NpzReader(path) as reader, ThreadPoolExecutor(4) as pool:
+        for name, frame in zip(names, pool.map(reader.__getitem__, names)):
+            np.testing.assert_array_equal(frame, frames[name])
+
+
+def test_npz_reader_opens_frame_members_on_demand(tmp_path, monkeypatch):
     from hexrd.core.utils.npz import savez_compressed
 
     path = tmp_path/'frames.npz'
     savez_compressed(path, shape=np.array([2, 3]), dtype=np.array(b'uint16'),
                       nframes=np.array(1), omega=np.array([[0., 1.]]),
                       **{'0_data': np.array([40000], dtype=np.uint16)})
-    with _NpzReader(path, metadata_only=True) as reader:
-        assert reader._metadata_only
-        assert len(reader._members) == 4
+    opened = []
+    original = zipfile.ZipExtFile.__init__
+
+    def track(reader, stream, mode, member, *args, **kwargs):
+        opened.append(member.filename)
+        original(reader, stream, mode, member, *args, **kwargs)
+
+    monkeypatch.setattr(zipfile.ZipExtFile, '__init__', track)
+    with _NpzReader(path) as reader:
+        assert '0_data' in reader and 'omega' in reader and opened == []
         np.testing.assert_array_equal(reader['omega'], [[0., 1.]])
+        assert opened == ['omega.npy']
         np.testing.assert_array_equal(reader['0_data'], [40000])
-        assert not reader._metadata_only
+        assert opened == ['omega.npy', '0_data.npy']
     with np.load(path) as reader:
         np.testing.assert_array_equal(reader['0_data'], [40000])
 

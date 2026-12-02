@@ -28,8 +28,8 @@
 
 
 from concurrent.futures import Executor
-from functools import cached_property, lru_cache, partial
-from itertools import pairwise
+from functools import lru_cache
+from itertools import chain
 from typing import Callable, Iterator, Literal, Optional, Union, Any, Sequence, cast, overload
 from hexrd.core.distortion.distortionabc import DistortionABC
 
@@ -453,7 +453,7 @@ def _patch_axes(
 
 @numba.njit(cache=True, nogil=True)
 def _planar_pixels(
-    angles: np.ndarray, origin: np.ndarray, rows: np.ndarray, cols: np.ndarray,
+    angles: np.ndarray, origin: np.ndarray, ntth: int, neta: int,
     rotation: np.ndarray, step: np.ndarray, edge: np.ndarray,
     shape: tuple[int, int], error: float, tth_tol: float, eta_tol: float,
 ) -> _PixelGrid:
@@ -462,7 +462,9 @@ def _planar_pixels(
     Use the full projection near grazing incidence, detector edges and pixel
     boundaries where rounding could change the discrete sample.
     """
-    tth, eta, centers, azimuth = _patch_axes(angles, rows.shape[1], rows.shape[0], tth_tol, eta_tol)
+    rows = np.empty((neta, ntth), np.intp)
+    cols = np.empty_like(rows)
+    tth, eta, centers, azimuth = _patch_axes(angles, ntth, neta, tth_tol, eta_tol)
     radius = np.tan(centers)
     if tth.min() < 1e-5 or tth.max() > 1.4:
         return tth, eta, rows, cols, False
@@ -491,71 +493,13 @@ def _planar_pixels(
 
 
 @numba.njit(cache=True, nogil=True)
-def _project_pixel_batch(
-    angles: np.ndarray, origins: np.ndarray, buffers: tuple, projection: tuple,
-    edges: np.ndarray, safe: np.ndarray, bounds: tuple[int, int],
-) -> None:
-    rows, cols, shapes, offsets = buffers
-    for i in range(*bounds):
-        section = slice(offsets[i], offsets[i + 1])
-        shape = (shapes[i, 0], shapes[i, 1])
-        if not shape[0] or not shape[1]:
-            raise ValueError("invalid spot patch dimensions")
-        tth, eta, _, _, safe[i] = _planar_pixels(
-            angles[i], origins[i], rows[section].reshape(shape), cols[section].reshape(shape), *projection
-        )
-        edges[i, 0], edges[i, 1], edges[i, 2], edges[i, 3] = tth[0], tth[1], eta[0], eta[1]
-
-
-def _pixel_ranges(offsets: np.ndarray) -> list[tuple[int, int]]:
-    """Split consecutive reflections among four workers by sampled pixel count."""
-    cuts = np.searchsorted(offsets, (offsets[-1] // 4) * np.arange(1, 4)).tolist()
-    return [(a, b) for a, b in pairwise([0, *cuts, len(offsets) - 1]) if a < b]
-
-
-class _PixelPatches(Sequence[Patch]):
-    """Contiguous sampling grids and angular edges; materialize individual patches on demand."""
-
-    buffers: tuple[np.ndarray, ...] | None = None
-    edges: np.ndarray | None = None
-
-    def __init__(self, build: Callable[..., Iterator[Patch]]) -> None:
-        self._build = build
-        remaining = list(build(_batch=self))
-        if self.buffers is None:
-            self.records = remaining
-
-    @cached_property
-    def records(self) -> list[Patch]:
-        return list(self._build())
-
-    @overload
-    def __getitem__(self, index: int) -> Patch: ...
-
-    @overload
-    def __getitem__(self, index: slice) -> list[Patch]: ...
-
-    def __getitem__(self, index: int | slice) -> Patch | list[Patch]:
-        return self.records[index]
-
-    def __len__(self) -> int:
-        return len(self.edges) if self.edges is not None else len(self.records)
-
-    def project(
-        self, shapes: np.ndarray, angles: np.ndarray, origins: np.ndarray,
-        projection: tuple, executor: Executor | None,
-    ) -> np.ndarray:
-        offsets = np.r_[0, np.cumsum(shapes.prod(axis=1))]
-        rows = np.empty(offsets[-1], dtype=np.int32)
-        self.buffers = rows, np.empty_like(rows), shapes, offsets
-        self.edges = np.empty((len(angles), 4))
-        safe = np.empty(len(angles), dtype=bool)
-        run = partial(_project_pixel_batch, angles, origins, self.buffers, projection, self.edges, safe)
-        if executor is None or offsets[-1] < 65536:
-            run((0, len(angles)))
-        else:
-            list(executor.map(run, _pixel_ranges(offsets)))
-        return np.flatnonzero(~safe)
+def _planar_grids(
+    angles: np.ndarray, origins: np.ndarray, shapes: np.ndarray, projection: tuple,
+) -> list[_PixelGrid]:
+    return [
+        _planar_pixels(angles[i], origins[i], shapes[i, 0], shapes[i, 1], *projection)
+        for i in range(len(angles))
+    ]
 
 
 def make_reflection_patches(
@@ -576,7 +520,6 @@ def make_reflection_patches(
     eta_vector: np.ndarray = constants.eta_vec,
     detector_edges: tuple[np.ndarray, np.ndarray] | None = None,
     executor: Executor | None = None,
-    _batch: _PixelPatches | None = None,
 ) -> Iterator[Patch]:
     """Yield angular vertices, vertex XY, connectivity, areas, sample XY and pixels.
 
@@ -626,35 +569,8 @@ def make_reflection_patches(
     shapes = (npdiv * np.ceil([tth_tol, eta_tol] /
               np.minimum(np.degrees(ang_pixel_size), [tth_tol, eta_tol]))).astype(int)
 
-    compact = _batch is not None and pixels_only and not full_output
-    empty = np.empty(0)
-
-    def grids() -> Iterator[tuple]:
-        for angles, (ntth, neta) in zip(full_angs, shapes):
-            if compact:
-                tth, eta, tth_centers, eta_centers = _patch_axes(angles, ntth, neta, tth_tol, eta_tol)
-                centers = np.empty((neta, ntth, 3))
-                centers[:, :, 0] = tth_centers
-                centers[:, :, 1] = eta_centers[:, None]
-                centers[:, :, 2] = angles[2]
-                yield (tth[None, :], eta[:, None]), empty, empty, neta, ntth, centers.reshape(-1, 3)
-                continue
-            offsets, connectivity = _reflection_grid(ntth, neta, tth_tol, eta_tol)
-            vertices = angles + offsets
-            centers = gutil.cellCentroids(vertices[:, :2], connectivity)
-            shape = (neta + 1, ntth + 1)
-            edges = (vertices[:, 0].reshape(shape), vertices[:, 1].reshape(shape))
-            yield edges, vertices, connectivity, neta, ntth, np.column_stack(
-                (centers, np.full(len(centers), angles[2]))
-            )
-
-    def samples(xy: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        return (
-            xy,
-            gutil.cellIndices(row_edges, xy[:, 1]),
-            gutil.cellIndices(col_edges, xy[:, 0]),
-        )
-
+    projection = None
+    grids = None
     if (pixels_only and not full_output and distortion is None
             and np.array_equal(eta_vector, constants.eta_vec)
             and np.max(np.abs(beam.ravel() - [0., 0., -1.])) < 1e-15
@@ -668,72 +584,40 @@ def make_reflection_patches(
         scale = 1 + np.sum(np.abs(tvec_c)) + np.sum(np.abs(tvec_s)) + np.sum(np.abs(tvec_d))
         error = 1e-10 * scale / min(abs(pixel_step))
         projection = (rmat_d, pixel_step, edge, (nrows, ncols), error, tth_tol, eta_tol)
-        def fallback(i: int) -> Patch:
-            return next(make_reflection_patches(
-                instr_cfg, tth_eta[i:i+1], ang_pixel_size[i:i+1], omega[i:i+1], tth_tol,
-                eta_tol, rmat_c, tvec_c, npdiv, full_output=False, detector_edges=detector_edges,
-            ))
+        if executor is not None:
+            def project_chunk(indices: np.ndarray) -> list[_PixelGrid]:
+                return _planar_grids(full_angs[indices], origins[indices], shapes[indices], projection)
 
-        if _batch is not None:
-            for i in _batch.project(shapes[:, ::-1], full_angs, origins, projection, executor):
-                patch = fallback(i)
-                assert _batch.buffers is not None and _batch.edges is not None
-                rows, cols, _, offsets = _batch.buffers
-                section = slice(offsets[i], offsets[i + 1])
-                np.clip(patch[-1][0].ravel(), 0, nrows - 1, out=rows[section])
-                np.clip(patch[-1][1].ravel(), 0, ncols - 1, out=cols[section])
-                tth, eta = patch[0]
-                _batch.edges[i] = tth[0, 0], tth[0, 1], eta[0, 0], eta[1, 0]
-            return
-        for i, ((ntth, neta), angles, origin) in enumerate(zip(shapes, full_angs, origins)):
-            tth, eta, rows, cols, safe = _planar_pixels(
-                angles, origin, np.empty((neta, ntth), np.int32), np.empty((neta, ntth), np.int32), *projection
-            )
+            grids = chain.from_iterable(executor.map(project_chunk, np.array_split(np.arange(len(omega)), 4)))
+
+    empty = np.empty(0)
+    for i, (angles, (ntth, neta)) in enumerate(zip(full_angs, shapes, strict=True)):
+        shape = (neta, ntth)
+        if projection is not None:
+            grid = (next(grids) if grids is not None
+                    else _planar_pixels(angles, origins[i], ntth, neta, *projection))
+            tth, eta, rows, cols, safe = grid
             if safe:
-                empty = np.empty(0)
-                yield ((tth[None, :], eta[:, None]), (empty, empty), empty, empty, (empty, empty), (rows, cols))
-            else:
-                yield fallback(i)
-        return
+                yield (tth[None, :], eta[:, None]), (empty, empty), empty, empty, (empty, empty), (rows, cols)
+                continue
 
-    patches = grids() if full_output else list(grids())
-    projected = None
-    if isinstance(patches, list) and patches:
-        lengths = [len(patch[-1]) for patch in patches]
-        # A SIMD tail uses scalar arithmetic. Keep those projections independent
-        # so neighboring patches cannot change the rounding of their final ray.
-        width = getattr(xfcapi.cpp_transforms, '_angle_batch_size', None)
-        if width and all(length % width == 0 for length in lengths):
-            centers = np.concatenate([patch[-1] for patch in patches])
-            if executor is not None and len(centers) >= 16384:
-                step = (len(centers) // 4 // 64 + 1) * 64
-                chunks = (centers[i : i + step] for i in range(0, len(centers), step))
-                xy = np.vstack(list(executor.map(project, chunks)))
-            else:
-                xy = project(centers)
-            cuts = np.cumsum(lengths)[:-1]
-            projected = zip(*(np.split(arr, cuts) for arr in samples(xy)))
-    for edges, vertices, cached_connectivity, neta, ntth, centers in patches:
-        shape = (neta + 1, ntth + 1)
-        vertex_xy = (np.empty(0), np.empty(0))
-        areas = np.empty(0)
-        connectivity = cached_connectivity
+        offsets, connectivity = _reflection_grid(ntth, neta, tth_tol, eta_tol)
+        vertices = angles + offsets
+        vertex_shape = (neta + 1, ntth + 1)
+        edges = vertices[:, 0].reshape(vertex_shape), vertices[:, 1].reshape(vertex_shape)
+        centers = gutil.cellCentroids(vertices[:, :2], connectivity)
+        xy = project(np.column_stack((centers, np.full(len(centers), angles[2]))))
+        sample_xy = xy[:, 0].reshape(shape), xy[:, 1].reshape(shape)
+        pixels = (gutil.cellIndices(row_edges, xy[:, 1]).reshape(shape),
+                  gutil.cellIndices(col_edges, xy[:, 0]).reshape(shape))
+        vertex_xy = (empty, empty)
+        areas = empty
         if full_output:
-            connectivity = cached_connectivity.copy()
+            connectivity = connectivity.copy()
             xy = project(vertices)
-            areas = compute_areas_func(xy, connectivity).reshape(neta, ntth)
-            vertex_xy = xy[:, 0].reshape(shape), xy[:, 1].reshape(shape)
-        xy, rows, cols = (
-            samples(project(centers)) if projected is None else next(projected)
-        )
-        yield (
-            edges,
-            vertex_xy,
-            connectivity,
-            areas,
-            (empty, empty) if compact else (xy[:, 0].reshape(neta, ntth), xy[:, 1].reshape(neta, ntth)),
-            (rows.reshape(neta, ntth), cols.reshape(neta, ntth)),
-        )
+            areas = compute_areas_func(xy, connectivity).reshape(shape)
+            vertex_xy = xy[:, 0].reshape(vertex_shape), xy[:, 1].reshape(vertex_shape)
+        yield edges, vertex_xy, connectivity, areas, sample_xy, pixels
 
 
 def extract_detector_transformation(

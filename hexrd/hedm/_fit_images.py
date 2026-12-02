@@ -4,7 +4,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, closing, contextmanager
 from copy import copy
-from functools import cached_property, partial
+from functools import cached_property
 import logging
 import multiprocessing as mp
 from multiprocessing.connection import Connection
@@ -330,12 +330,11 @@ class SpotImageSeries(ImageSeries):
         self.path, self.offsets = path, offsets
 
     def __getstate__(self) -> dict[str, Any]:
-        # Workers reopen the pixel maps and start their own thread pool on demand.
+        # Workers reopen the detector pixel maps on demand.
         return {k: v for k, v in vars(self).items() if k not in ('arrays', 'executor')}
 
     def close(self) -> None:
-        pool = self.__dict__.pop('executor', None)
-        if pool is not None:
+        if (pool := self.__dict__.pop('executor', None)) is not None:
             pool.shutdown()
         arrays = self.__dict__.pop('arrays', None)
         if arrays is not None:
@@ -344,7 +343,7 @@ class SpotImageSeries(ImageSeries):
                     mapping.close()
 
     @cached_property
-    def arrays(self) -> tuple[np.ndarray, ...]:
+    def arrays(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         directory = Path(self.path)
 
         def column(name: str, dtype: type) -> np.ndarray:
@@ -363,39 +362,26 @@ class SpotImageSeries(ImageSeries):
     def executor(self) -> ThreadPoolExecutor:
         return ThreadPoolExecutor(max_workers=4)
 
-    def _make_pixel_patches(self, *args: Any, **kwargs: Any) -> 'Sequence[Patch]':
-        from hexrd.hedm.xrdutil.utils import _PixelPatches, make_reflection_patches
-
-        if getattr(self.get_peaks, '__func__', None) is not _native_get_peaks:
-            return list(make_reflection_patches(*args, **kwargs))
-        return _PixelPatches(partial(make_reflection_patches, *args, **kwargs))
-
     def get_peaks(
-        self, patches: Sequence, frames: np.ndarray, valid: np.ndarray, threshold: float
+        self, patches: 'Sequence[Patch]', frames: np.ndarray, valid: np.ndarray, threshold: float
     ) -> np.ndarray:
-        from hexrd.hedm._fit_kernels import batch_spots
-        from hexrd.hedm.xrdutil.utils import _PixelPatches, _pixel_ranges
+        """Measure the nearest connected peak in each reflection's sampled volume."""
+        from hexrd.core.extensions.transforms import _measureSpots
 
-        buffers = patches.buffers if isinstance(patches, _PixelPatches) else None
-        if buffers is None:
-            row_grids, col_grids = zip(*(p[-1] for p in patches))
-            buffers = (
-                np.concatenate([r.ravel() for r in row_grids]).clip(0, self.shape[0] - 1),
-                np.concatenate([c.ravel() for c in col_grids]).clip(0, self.shape[1] - 1),
-                np.asarray([r.shape for r in row_grids]),
-                np.r_[0, np.cumsum([r.size for r in row_grids])],
-            )
-        values, columns, pointers, offsets = self.arrays
-        rows, cols, shapes, starts = buffers
+        if not patches:
+            return np.empty((0, 6))
+        grids = [patch[-1] for patch in patches]
+        buffers = self.arrays
 
-        def measure(bounds: tuple[int, int]) -> np.ndarray:
-            return batch_spots(values, columns, pointers, offsets, frames, rows, cols,
-                               shapes, starts, valid, threshold, *bounds)
+        def measure(first: int, last: int) -> np.ndarray:
+            return _measureSpots(*buffers, frames[first:last], grids[first:last], valid, self.shape[1], threshold)
 
-        ranges = _pixel_ranges(starts)
-        if len(ranges) == 1:
-            return measure(ranges[0])
-        return np.vstack(list(self.executor.map(measure, ranges)))
+        if len(patches) < 4:
+            return measure(0, len(patches))
+        # Split by sampled area so that large reflections share the work fairly.
+        starts = np.r_[0, np.cumsum([rows.size for rows, _ in grids])]
+        cuts = np.searchsorted(starts, np.linspace(0, starts[-1], 5))
+        return np.vstack(list(self.executor.map(measure, cuts[:-1], cuts[1:])))
 
 
 _native_get_peaks = SpotImageSeries.get_peaks

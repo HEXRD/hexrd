@@ -267,7 +267,7 @@ class ImageSeries:
     def __init__(self, panel: str, filename: str, max_workers: int = 8):
         self.panel = panel
         self._filename = filename
-        self._arrs = _NpzReader(filename, metadata_only=True)
+        self._arrs = _NpzReader(filename)
         self._shape = tuple(self._arrs['shape'])
         self._dtype = self._arrs['dtype'].tobytes().decode()
         self._n_frames = int(self._arrs['nframes'])
@@ -277,7 +277,7 @@ class ImageSeries:
         self._lock = threading.Lock()
 
     def __getstate__(self) -> dict:
-        # The npz reader (an mmap) and lock can't be pickled, so the
+        # The open NPZ reader and lock cannot be pickled, so the
         # unpickled copy reopens the file instead
         state = self.__dict__.copy()
         del state['_arrs'], state['_lock']
@@ -286,7 +286,7 @@ class ImageSeries:
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__ = state
-        self._arrs = _NpzReader(self._filename, metadata_only=True)
+        self._arrs = _NpzReader(self._filename)
         self._lock = threading.Lock()
 
     @property

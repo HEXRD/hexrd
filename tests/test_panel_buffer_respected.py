@@ -169,20 +169,20 @@ def test_pull_spots_respects_panel_buffer() -> None:
 
 
 def test_clipped_scan_windows_preserve_spot_ids(monkeypatch: pytest.MonkeyPatch) -> None:
-    from hexrd.core.instrument import hedm_instrument
+    from hexrd.hedm import spots as spot_extraction
 
     instrument, panel, detector, material = make_instrument()
     grain = np.r_[np.zeros(6), np.ones(3), np.zeros(3)]
     images = np.broadcast_to(np.uint16(10), (4, *detector.shape))
     series = {panel: make_omega_imageseries(images, delta_omega=90)}
-    lookup = hedm_instrument._spot_frames
+    lookup = spot_extraction._spot_frames
 
     def incomplete(scan: OmegaImageSeries, angles: np.ndarray) -> np.ndarray:
         frames = lookup(scan, angles)
         frames[::3, 0] = -1
         return frames
 
-    monkeypatch.setattr(hedm_instrument, '_spot_frames', incomplete)
+    monkeypatch.setattr(spot_extraction, '_spot_frames', incomplete)
     _, spots = instrument.pull_spots(material, grain, series, threshold=0, return_spot_list=True)
     ids = [record[1] for record in spots[panel]]
     assert len(ids) > 3

@@ -1497,18 +1497,6 @@ def _bilinear_sampler(
     return partial(interpolate, xy, pad_with_nans=pad_with_nans)
 
 
-def _spot_frames(series: OmegaImageSeries, angles: np.ndarray) -> np.ndarray:
-    from hexrd.hedm.spots import _spot_frames as frames
-    return frames(series, angles)
-
-
-def _spot_statistics(
-    data: np.ndarray, raw: np.ndarray, valid: np.ndarray, threshold: float,
-) -> tuple[np.ndarray, np.generic, np.generic] | None:
-    from hexrd.hedm.spots import _spot_statistics as statistics
-    return statistics(data, raw, valid, threshold)
-
-
 class _TextDataWriter:
     _HEADER: str
     _ROW_FORMAT: str
@@ -1539,8 +1527,6 @@ class PatchDataWriter(_TextDataWriter):
         'pred tth', 'pred eta', 'pred ome', 'meas tth', 'meas eta', 'meas ome',
         'pred X', 'pred Y', 'meas X', 'meas Y')
     _ROW_FORMAT = '  '.join(['{:<6d}']*5 + ['{:<12e}']*2 + ['{:<23.16e}']*10)
-    _REAL_ROW = '  '.join(['%-6d']*5 + ['%-12e']*2 + ['%-23.16e']*10)
-    _REAL_TYPES = {float, int, *(np.dtype(t).type for t in np.typecodes['AllInteger'] + np.typecodes['Float'])}
     # fmt: on
 
     def dump_patch(
@@ -1553,19 +1539,10 @@ class PatchDataWriter(_TextDataWriter):
             spot_int = max_int = np.nan
             mangs, mxy = np.full(3, np.nan), np.full(2, np.nan)
         assert mxy is not None
-        # Convert numeric NumPy scalars in bulk before text formatting.
-        indices = (hkl.tolist() if type(hkl) is np.ndarray and hkl.ndim == 1
-                   and hkl.dtype.kind in 'fiu' else hkl)
-        fields = (int(peak_id), int(hkl_id), *map(int, indices), spot_int, max_int,
-                  *pangs.tolist(), *mangs.tolist(), *pxy.tolist(), *mxy.tolist())
-        if (len(fields) == 17 and type(pangs) is type(mangs) is type(pxy) is type(mxy) is np.ndarray
-                and pangs.dtype.kind == mangs.dtype.kind == pxy.dtype.kind == mxy.dtype.kind == 'f'
-                and type(spot_int) in self._REAL_TYPES and type(max_int) in self._REAL_TYPES):
-            return self._write_line(transforms._formatSpotRow(fields) or self._REAL_ROW % fields)
-        return self._write_line(self._ROW_FORMAT.format(*fields))
-
-
-_standard_spot_writer = PatchDataWriter, PatchDataWriter.dump_patch
+        return self._write_line(self._ROW_FORMAT.format(
+            int(peak_id), int(hkl_id), *map(int, hkl), spot_int, max_int,
+            *pangs.tolist(), *mangs.tolist(), *pxy.tolist(), *mxy.tolist(),
+        ))
 
 
 class GrainDataWriter(_TextDataWriter):

@@ -20,7 +20,6 @@ from hexrd.core.instrument.detector import Detector
 from hexrd.core.material.crystallography import PlaneData
 from hexrd.hedm import xrdutil
 from hexrd.hedm._fit_images import _native_get_peaks
-from hexrd.hedm.xrdutil.utils import _PixelPatches
 
 
 def _spot_frames(series: OmegaImageSeries, angles: np.ndarray) -> np.ndarray:
@@ -43,24 +42,6 @@ def _spot_statistics(
     threshold: float,
 ) -> tuple[np.ndarray, np.generic, np.generic] | None:
     """Return centroid, integrated signal and raw maximum of the nearest component."""
-    from hexrd.hedm._fit_kernels import integer_spot
-
-    if (
-        data is raw
-        and data.ndim == 3
-        and (data.dtype == np.float64 or data.dtype.kind in 'iu')
-        and data.dtype.isnative
-    ):
-        peak = integer_spot(data, threshold)
-        if peak[1] == 0:
-            return None
-        if peak[1] > 0:
-            scalar = (
-                np.uint64
-                if data.dtype.kind == 'u'
-                else np.int64 if data.dtype.kind == 'i' else np.float64
-            )
-            return peak[0], scalar(peak[1]), raw.dtype.type(peak[2])
     structure = ndimage.generate_binary_structure(data.ndim, data.ndim)
     labels, count = ndimage.label((data > threshold) & valid, structure)
     if not count:
@@ -125,24 +106,11 @@ class SpotMeasurements:
 def _write_summaries(path: Path, spots: SpotTable | list[list[Any]]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with closing(instrument_api.PatchDataWriter(path)) as writer:
-        if isinstance(spots, SpotTable):
-            blocks = (spots.predicted_angles, spots.measured_angles, spots.predicted_xy, spots.measured_xy)
-            indices = (spots.peak_ids, spots.hkl_ids, *spots.hkls.T)
-            if ((type(writer), getattr(writer.dump_patch, '__func__', None)) == instrument_api._standard_spot_writer
-                    and all(type(a) is np.ndarray and a.dtype.kind in 'iuf' for a in indices)
-                    and all(type(a) is np.ndarray and a.dtype == np.float64 for a in blocks)):
-                # Preserve the writer's int() truncation even when a simulator
-                # returns floating-point plane IDs or Miller indices.
-                ids = (map(int, a.tolist()) for a in indices)
-                values = (spots.integrated, spots.maximum, *(v for block in blocks for v in block.T))
-                for row in zip(*ids, *(a.tolist() for a in values)):
-                    writer._write_line(instrument_api.transforms._formatSpotRow(row) or writer._REAL_ROW % row)
-                return
-            records = spots.records()
-        else:
-            records = spots
+        records = spots.records() if isinstance(spots, SpotTable) else spots
         for record in records:
-            writer.dump_patch(*(record[:7] + [record[8], record[7]]))
+            peak_id, hkl_id, hkl, mass, maximum, predicted, measured, measured_xy, predicted_xy = record
+            writer.dump_patch(peak_id, hkl_id, hkl, mass, maximum, predicted, measured,
+                              predicted_xy, measured_xy)
 
 
 class PanelPredictions(NamedTuple):
@@ -190,7 +158,7 @@ def _complete_windows(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Clip predictions to complete omega windows, preserving the original panel IDs."""
     evaluated = np.degrees(predictions.angles[mask, 2, None]) + ome_grid
-    frames = instrument_api._spot_frames(series, evaluated)
+    frames = _spot_frames(series, evaluated)
     complete = np.all(frames != -1, axis=1)
     patch_ids = np.flatnonzero(complete)
     if len(patch_ids) != len(frames):
@@ -201,10 +169,10 @@ def _complete_windows(
     return patch_ids, frames, evaluated
 
 
-def _sampling_mask(panel: Detector, sampler: Callable | None) -> np.ndarray:
+def _sampling_mask(panel: Detector, sampler: Callable | None, native: bool) -> np.ndarray:
     if panel.panel_buffer is not None:
         return instrument_api.panel_buffer_as_2d_array(panel)
-    if getattr(sampler, '__func__', None) is _native_get_peaks:
+    if native:
         return np.empty(0, dtype=bool)
     return np.ones(panel.shape, dtype=bool) if sampler else np.broadcast_to(True, panel.shape)
 
@@ -314,14 +282,12 @@ def measure_spots(
                          or interp != 'nearest' or check_only or full_record
                          or np.any(frames >= len(omega_image_series))):
                 bulk = None
-            panel_buffer = _sampling_mask(panel, bulk)
-            make_patches = xrdutil.make_reflection_patches
-            if bulk:
-                make_patches = getattr(adapter, '_make_pixel_patches', make_patches)
+            native_bulk = getattr(bulk, '__func__', None) is _native_get_peaks
+            panel_buffer = _sampling_mask(panel, bulk, native_bulk)
             patches: Iterable[Any] = (
                 det_xy.reshape(-1, 4, 2)[mask]
                 if check_only
-                else make_patches(
+                else xrdutil.make_reflection_patches(
                     panel.config_dict(
                         instrument.chi,
                         instrument.tvec,
@@ -342,17 +308,15 @@ def measure_spots(
                     detector_edges=((panel.row_edge_vec, panel.col_edge_vec)
                                     if panel.pixel_size_row != panel.pixel_size_col else None),
                     full_output=False,
-                    executor=getattr(omega_image_series._adapter, 'executor', None),
                     pixels_only=interp == 'nearest' and not full_record,
+                    executor=getattr(adapter, 'executor', None) if native_bulk else None,
                 )
             )
 
             peaks = None
             integer_dtype = getattr(adapter, 'integer_dtype', None)
-            native_bulk = getattr(bulk, '__func__', None) is _native_get_peaks
             if bulk:
-                if not isinstance(patches, (list, _PixelPatches)):
-                    patches = list(patches)
+                patches = list(patches)
                 peaks = bulk(patches, frames, panel_buffer, threshold)
             elif not check_only and not full_record and interp == 'nearest':
                 prefetch = getattr(adapter, '_prefetch_spot_rows', None)
@@ -363,8 +327,7 @@ def measure_spots(
             # Records hold views into these arrays. Project all detected centroids
             # together, except when streaming a full patch directly to HDF5.
             pending: list[int] = []
-            native_edges = patches.edges if isinstance(patches, _PixelPatches) else None
-            edges = np.empty((len(frames), 4)) if native_edges is None else native_edges
+            edges = np.empty((len(frames), 4))
             text_rows: list[list[Any]] = []
 
             def project_centroids(indices: np.ndarray) -> None:
@@ -381,10 +344,9 @@ def measure_spots(
             if native_bulk and peaks is not None and not np.any(peaks[:, 0] == 2):
                 detected = peaks[:, 0].astype(bool)
                 selected = np.flatnonzero(detected)
-                if native_edges is None:
-                    for i in selected:
-                        tth, eta = cast(Sequence, patches)[i][0]
-                        edges[i] = tth[0, 0], tth[0, 1], eta[0, 0], eta[1, 0]
+                for i in selected:
+                    tth, eta = cast(Sequence, patches)[i][0]
+                    edges[i] = tth[0, 0], tth[0, 1], eta[0, 0], eta[1, 0]
                 measured[selected] = peaks[selected, 3:0:-1]
                 project_centroids(selected)
                 missing = len(detected) - len(selected)
@@ -438,7 +400,7 @@ def measure_spots(
                                 sample(omega_image_series[i]).reshape(ijs[0].shape)
                                 for i in frame_indices
                             ])
-                        peak = instrument_api._spot_statistics(patch_data, raw, valid, threshold)
+                        peak = _spot_statistics(patch_data, raw, valid, threshold)
                 patch_has_signal.append(contains_signal)
                 if check_only:
                     records.append((*ijs, frame_indices))
