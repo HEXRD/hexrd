@@ -83,11 +83,9 @@ def bragg_area(R):
 
 
 def scaled_tds(R):
-    # Warren TDS (no Compton) in Rietveld units, as used in the fit
+    # Warren TDS in Rietveld units, as used in the fit
     p = list(R.phases)[0]
-    R.tds_model = TDS(
-        model_type='warren', phases=R.phases, tth=TTH, include_compton=False
-    )
+    R.tds_model = TDS(model_type='warren', phases=R.phases, tth=TTH)
     return R.calculate_scaled_tds_signal(p, 'k')
 
 
@@ -124,3 +122,56 @@ def test_bragg_loss_equals_tds_lif(U_li, U_f):
     print(f'ratio TDS / lost = {ratio:.4f}')
 
     assert ratio == pytest.approx(1.0, rel=0.03)
+
+
+def make_fcc_rietveld(atom_types, atom_info, U, a=4.0263, dmin=0.1):
+    # Fm-3m with arbitrary sites. atom_info rows are x, y, z, occupancy
+    m = Material(name='X', kev=_kev(KEV), dmin=_angstrom(dmin))
+    m._atomtype = np.array(atom_types, dtype=np.int32)
+    m._atominfo = np.array(atom_info, dtype=float)
+    m._U = np.array(U, dtype=float)
+    m._charge = ['0'] * len(atom_types)
+    m._atom_ntype = len(atom_types)
+    m.sgnum = 225
+    m.latticeParameters = [a]
+    m.planeData.exclusions = np.zeros_like(m.planeData.exclusions).astype(bool)
+    return rietveld_from_material(m)
+
+
+def test_tds_occupancy_and_repeated_element():
+    # TDS per site scales with numat * occupancy (the atoms actually
+    # present), and two sites of the same element both contribute
+    U = 0.02
+    lif = scaled_tds(make_fcc_rietveld([3, 9], [[0, 0, 0, 1], [0.5] * 3 + [1]], [U, U]))
+    lif_half_f = scaled_tds(
+        make_fcc_rietveld([3, 9], [[0, 0, 0, 1], [0.5] * 3 + [0.5]], [U, U])
+    )
+    li = scaled_tds(make_fcc_rietveld([3], [[0, 0, 0, 1]], [U]))
+    li_li = scaled_tds(
+        make_fcc_rietveld([3, 3], [[0, 0, 0, 1], [0.5] * 3 + [1]], [U, U])
+    )
+
+    # LiF with half the F sites filled = Li part + half the F part
+    np.testing.assert_allclose(lif_half_f, 0.5 * (lif + li), rtol=1e-10)
+    # Li on 4a and 4b = twice Li on 4a (keyed by element this gave 1x)
+    np.testing.assert_allclose(li_li, 2 * li, rtol=1e-10)
+
+
+@pytest.mark.parametrize('occ', [1.0, 0.5])
+def test_bragg_loss_partial_occupancy(occ):
+    # With random vacancies the Bragg intensity per shell is n occ^2 f^2,
+    # so Debye-Waller removes n occ^2 f^2 (1 - exp(-2M)), while the TDS
+    # from the atoms present is n occ f^2 (1 - exp(-2M)). The difference,
+    # n occ (1 - occ) f^2 (1 - exp(-2M)), is the thermal part of the Laue
+    # (site disorder) diffuse scattering, which is not modeled. Hence
+    # TDS / lost = 1 / occ.
+    R0 = make_fcc_rietveld([28], [[0, 0, 0, occ]], [0.0], a=3.61, dmin=0.2)
+    R1 = make_fcc_rietveld([28], [[0, 0, 0, occ]], [U_HOT], a=3.61, dmin=0.2)
+
+    lost = bragg_area(R0) - bragg_area(R1)
+    tds = np.trapezoid(scaled_tds(R1), x=TTH)
+
+    ratio = tds / lost
+    print(f'Ni occ = {occ}: TDS / lost = {ratio:.4f}')
+
+    assert ratio * occ == pytest.approx(1.0, rel=0.03)
