@@ -227,9 +227,10 @@ def test_cancelled_map_write_preserves_existing_archive(tmp_path, monkeypatch):
     assert list(tmp_path.iterdir()) == [path]
 
 
-@pytest.mark.parametrize('failure', [None, 'map', 'clustering', 'archive'])
+@pytest.mark.parametrize('failure', [None, 'map', 'scoring', 'clustering', 'trials', 'archive'])
+@pytest.mark.parametrize('independent', [True, False])
 def test_publish_index_after_concurrent_writers(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-                                                failure: str | None) -> None:
+                                                failure: str | None, independent: bool) -> None:
     from threading import Event
     from hexrd.hedm import eta_omega, find_orientations as fo, workflow
 
@@ -242,21 +243,36 @@ def test_publish_index_after_concurrent_writers(tmp_path: Path, monkeypatch: pyt
         accepted_orientations_file=accepted, max_workers=2, active_material=SimpleNamespace(dmin=1.),
         find_orientations=SimpleNamespace(direct_search=None, orientation_maps=SimpleNamespace(
             eta_step=1., filter_maps=False, file=None, filter_fwhm=None)),
-        eta_ome_maps_file=str(tmp_path / 'map.npz'), quaternion_grid_file=None, image_series_list=[])
+        eta_ome_maps_file=str(tmp_path / 'map.npz'), quaternion_grid_file='grid.npy' if independent else None,
+        image_series_list=[])
     q = np.array([[1., 0., 0., 0.]]).T
     scores = np.array([.95])
     for name in ('_validate_planar_detectors', 'load_plane_data'):
         monkeypatch.setattr(fo, name, lambda *a, **k: None)
-    monkeypatch.setattr(eta_omega, 'build_eta_omega_maps', lambda *a: SimpleNamespace(
-        ring_maps=scores, eta_edges=np.linspace(-np.pi, np.pi, 361)))
+    trials_started, map_finished = Event(), Event()
+
+    def build_maps(*args) -> SimpleNamespace:
+        if independent:
+            assert trials_started.wait(5)  # The input grid can be written while maps are built.
+        map_finished.set()
+        return SimpleNamespace(ring_maps=scores, eta_edges=np.linspace(-np.pi, np.pi, 361))
+
+    monkeypatch.setattr(eta_omega, 'build_eta_omega_maps', build_maps)
     monkeypatch.setattr(fo, 'generate_trial_orientations', lambda *a: q)
-    monkeypatch.setattr(fo, 'select_min_samples', lambda *a: 1)
-    saving_map, scoring, writing, clustering = (Event() for _ in range(4))
-    save = fo._save_scores
+    saving_map, scoring, writing, clustering, sampled = (Event() for _ in range(5))
+    save = fo.write_compressed_array
+
+    def sample(*args) -> int:
+        if not independent:
+            assert scoring.wait(5)
+        sampled.set()
+        return 1
 
     def write_map(maps, path, *args) -> None:
         saving_map.set()
         assert scoring.wait(5)
+        if failure is None:
+            assert clustering.wait(5)  # Slow map storage can finish after clustering has started.
         if failure == 'map':
             raise OSError('map')
         Path(path).write_bytes(b'map')
@@ -264,16 +280,27 @@ def test_publish_index_after_concurrent_writers(tmp_path: Path, monkeypatch: pyt
     def score(*args) -> np.ndarray:
         scoring.set()
         assert saving_map.wait(5)
+        assert trials_started.wait(5)
+        if failure == 'scoring':
+            raise ValueError('scoring')
         return scores
 
-    def write(path: Path, trials: np.ndarray, values: np.ndarray) -> None:
-        writing.set()
-        assert clustering.wait(5)
-        if failure == 'archive':
-            raise OSError('archive')
-        save(path, trials, values)
+    def write(target: zipfile.ZipFile, name: str, values: np.ndarray) -> None:
+        if name == 'test_quaternions':
+            if not independent:
+                assert map_finished.is_set()  # Seeded trials require the map peaks.
+            trials_started.set()
+            if failure == 'trials':
+                raise OSError('trials')
+        else:
+            writing.set()
+            assert clustering.wait(5)
+            if failure == 'archive':
+                raise OSError('archive')
+        save(target, name, values)
 
     def cluster(*args, **kwargs) -> np.ndarray:
+        assert sampled.is_set()
         clustering.set()
         assert writing.wait(5)
         assert archive.read_bytes() == b'previous run'
@@ -281,7 +308,8 @@ def test_publish_index_after_concurrent_writers(tmp_path: Path, monkeypatch: pyt
             raise ValueError('clustering')
         return q
 
-    monkeypatch.setattr(fo, '_save_scores', write)
+    monkeypatch.setattr(fo, 'write_compressed_array', write)
+    monkeypatch.setattr(fo, 'select_min_samples', sample)
     monkeypatch.setattr(fo, 'cluster_grains', cluster)
     monkeypatch.setattr(eta_omega, '_save_eta_omega_maps', write_map)
     monkeypatch.setattr(fo, 'score_orientations', score)
@@ -862,6 +890,8 @@ def test_native_scoring_matches_reference(count, beam, grid, drift, wavelength, 
     np.testing.assert_array_equal(native.scoreOrientations(*args, status), expected)
     packed = _pack_hit_status(status)
     np.testing.assert_array_equal(native.scoreOrientations(*args, packed), expected)
+    coverage = status.max(axis=1) >= 0
+    np.testing.assert_array_equal(native.scoreOrientations(*args, packed, covered_eta=coverage), expected)
     bins = np.empty((count, 2, len(hkls)), dtype=np.int32)
     np.testing.assert_array_equal(native.scoreOrientations(*args, status, bins), expected)
     np.testing.assert_array_equal(bins, expected_bins)
@@ -977,6 +1007,42 @@ def test_four_orientation_scoring_matches_matrix_path(count, positive_maps, pair
     expected = native.scoreOrientations(*args, status)
     args[0] = q
     np.testing.assert_array_equal(native.scoreOrientations(*args, _pack_hit_status(status)), expected)
+
+
+@pytest.mark.parametrize('offset,tangent', [(-np.pi, .11), (0., .2-1e-12), (0., .2+1e-12), (.37, -.18)])
+def test_paired_scores_at_angular_and_interpolation_boundaries(offset: float, tangent: float) -> None:
+    from hexrd.hedm.orientation_scoring import _paired_hit_counts
+
+    args = _scoring_inputs(1, [0., 0., -1.])
+    args[1] = np.array([[1., 0., 0.], [-1., 0., 0.]])
+    args[2] = np.eye(3)
+    theta = np.arctan(tangent)
+    args[3] = 2*np.sin(theta)
+    args[5], args[6] = np.linspace(-np.pi, np.pi, 73), np.linspace(offset, offset+2*np.pi, 65)
+    args[7], args[8] = np.array([-np.pi, -.37, -.36, np.pi]), np.array([offset, offset+4.5])
+    args[9] = offset
+    args[10] = np.random.default_rng(792).random((1, 64, 72))
+    args[10][:, :, ::7] = args[10][:, :48, 1::11] = np.nan
+    args[11], args[12], args[13] = np.zeros(2, dtype=np.intp), 0, 0
+    # Worst-case Taylor distances, the last anchor, and points straddling eta and omega bin edges.
+    u = np.r_[(np.arange(0, 960, 13) + .5)/1024, 15/16 + np.array([-1e-12, 1e-12]),
+              np.sin(args[5][::3] + 1e-8), np.sin(args[5][::3] - 1e-8)]
+    u = np.repeat(np.r_[u, -u], 4)
+    omega = args[6][np.arange(len(u)) % 64] + np.resize([-2e-7, -1e-9, 1e-9, 2e-7], len(u))
+    phase = omega + np.arctan2(tangent, np.sqrt(np.maximum(0., 1.-u*u)))
+    tilt = np.arcsin(u*np.cos(theta))
+    a, b = np.cos(phase/2), np.sin(phase/2)
+    c, d = np.cos(tilt/2), np.sin(tilt/2)
+    quats = np.stack((a*c, -b*d, -b*c, a*d))
+    angles = np.array([native.oscillAnglesOfHKLs(
+        args[1], 0., rotation, args[2], args[3], np.array([1., 1., 1., 0., 0., 0.]), args[4],
+        np.array([1., 0., 0.])) for rotation in native.quaternionRotations(quats.T)])
+    expected = _reference_scores(angles, args)
+    status = _hit_status_maps(args[10], *args[12:15])
+    args[0] = quats
+    actual = native.scoreOrientations(*args, _pack_hit_status(status), None,
+                                      _paired_hit_counts(status, *args[5:9]), covered_eta=status.max(axis=1) >= 0)
+    np.testing.assert_array_equal(actual, expected)
 
 
 @pytest.mark.parametrize('boundary', ['eta', 'omega', 'accepted_eta', 'accepted_omega'])
@@ -1448,6 +1514,9 @@ def test_dashboard_progress_preserves_scores(tmp_path, monkeypatch, workers):
     np.testing.assert_array_equal(actual, expected)
     assert dashboard.stages['Scoring'].count == quats.shape[1]
     assert dashboard.stages['Scoring'].status == 'done'
+    assert f'{workers} worker' in dashboard.diagnostics['Score workload']
+    rate = dashboard.diagnostics['Scoring rate']
+    assert 'trials/s' in rate and rate in dashboard.stages['Scoring'].detail
     assert terminal.getvalue() == ''
 
 
@@ -1554,6 +1623,7 @@ def test_dashboard_retains_completion_and_failure(fails):
                 report_peaks([-1, 2, 3], 0)
                 if fails:
                     raise ValueError('Invalid material')
+                diagnostic('Scoring rate', '10 trials/s')
                 diagnostic('Candidates', '2/3 (score > 50.0%)')
                 diagnostic('Best trial', '100.0%')
                 diagnostic('Grains', '1')
@@ -1580,7 +1650,9 @@ def test_dashboard_retains_completion_and_failure(fails):
                 log = ''.join(line.text for line in app.query_one(RichLog).lines)
                 assert 'ValueError' in log and 'Invalid material' in log
             else:
-                assert 'Candidates: 2/3 (score > 50.0%)' in str(app.query_one('#detail', Static).render())
+                detail = str(app.query_one('#detail', Static).render())
+                assert 'Candidates: 2/3 (score > 50.0%)' in detail
+                assert detail.index('Grains: 1') < detail.index('Scoring rate: 10 trials/s')
                 assert '100.0%' in str(app.query_one('#throughput', Static).render())
             app.query_one('#stages', DataTable).focus()
             app.query_one('#stages', DataTable).move_cursor(row=1)

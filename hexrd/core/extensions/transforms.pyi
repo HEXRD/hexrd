@@ -257,7 +257,7 @@ def orientationHitStatus(
     ring_maps: NDArray[np.float64], dpix_eta: int, dpix_omega: int, threshold: float, /,
 ) -> NDArray[np.int8]: ...
 def scoreOrientations(
-    rotation_matrices: NDArray[np.float64],
+    rmats: NDArray[np.float64],
     hkls: NDArray[np.float64],
     bmat: NDArray[np.float64],
     wavelength: float,
@@ -276,7 +276,7 @@ def scoreOrientations(
     bin_indices: NDArray[np.int32] | None = ...,
     paired_counts: NDArray[np.uint8] | None = ...,  # Flat byte counts or tiled 4-bit counts per ring.
     chi: float = ..., eta_reference: FloatArray | None = ...,
-    /,
+    covered_eta: NDArray[np.bool_] | None = ...,
 ) -> NDArray[np.float64]: ...
 def oscillAnglesOfHKLs(
     hkls: FloatArray, chi: float, rmat_c: Mat3, bmat: Mat3, wavelength: float,

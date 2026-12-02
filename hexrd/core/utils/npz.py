@@ -12,16 +12,18 @@ import mmap
 import math
 import re
 import struct
+from typing import BinaryIO
 import zipfile
 
 import numpy as np
+from numpy.typing import ArrayLike
 
 version = lru_cache(maxsize=None)(version)
 
 try:
     from isal import isal_zlib as zlib
 except ImportError:
-    import zlib
+    import zlib  # type: ignore[no-redef]
 
 
 _NUMERIC_HEADER = re.compile(
@@ -122,13 +124,19 @@ class _NpzReader:
 logger = logging.getLogger(__name__)
 
 
-def savez_compressed(path, **arrays):
+def write_compressed_array(archive: zipfile.ZipFile, name: str, array: ArrayLike) -> None:
+    """Append a standard NPY member with the available deflate backend."""
+    with archive.open(name + '.npy', 'w', force_zip64=True) as member:
+        # ZipFile.open returns a _ZipWriteFile in write mode.
+        member._compressor = zlib.compressobj(wbits=-15)  # type: ignore[attr-defined]
+        np.lib.format.write_array(member, np.asanyarray(array), allow_pickle=False)
+
+
+def savez_compressed(path: str | os.PathLike[str] | BinaryIO, **arrays: ArrayLike) -> None:
     """Write standard deflated NPZ members using the available zlib backend."""
     with zipfile.ZipFile(path, 'w', compression=zipfile.ZIP_DEFLATED) as archive:
         for name, array in arrays.items():
-            with archive.open(name + '.npy', 'w', force_zip64=True) as member:
-                member._compressor = zlib.compressobj(wbits=-15)
-                np.lib.format.write_array(member, np.asanyarray(array), allow_pickle=False)
+            write_compressed_array(archive, name, array)
 
 
 def fingerprint(settings, *, arrays=(), files=(), packages=()):

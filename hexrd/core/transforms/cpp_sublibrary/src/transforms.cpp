@@ -1027,7 +1027,7 @@ static py::array_t<double> histogramPrefix(CArray<double> weights, CArray<Index>
   return output;
 }
 
-// First hit or NaN in row-major window order, in two linear scans per ring.
+// First hit or NaN in row-major window order, with one row of scratch per ring.
 static py::array_t<int8_t> orientationHitStatus(CArray<double> maps,
                                                Index de, Index dome, double threshold) {
   checkShape(maps, {-1, -1, -1});
@@ -1036,31 +1036,33 @@ static py::array_t<int8_t> orientationHitStatus(CArray<double> maps,
     throw py::value_error("unsupported ring shape or negative tolerance");
   Index size = height*width;
   py::array_t<int8_t> output(maps.request().shape);
-  std::vector<int32_t> scratch(size);
+  std::vector<int32_t> first(width);
   const double *input = maps.data(); auto status = output.mutable_data();
   py::gil_scoped_release release;
   for (Index ring = 0; ring < maps.shape(0); ++ring) {
     const double *data = input+ring*size; auto out = status+ring*size;
-    for (Index row = 0; row < height; ++row) {
+    std::fill(first.begin(), first.end(), INT32_MAX);
+    auto emit = [&](Index row) {
+      Index end = (dome < height-1-row ? row+dome+1 : height)*width;
+      for (Index col = 0; col < width; ++col) {
+        int32_t cell = first[col];
+        out[row*width+col] = cell < end ? (data[cell] > threshold ? 1 : -1) : 0;
+      }
+    };
+    // Sweeping backwards makes each new matching row the first in the
+    // window. Emit a score row as soon as its lower omega bound is reached.
+    for (Index row = height; row-- > 0;) {
       Index next = 0;
       for (Index col = 0; col < width; ++col) {
         Index right = de < width-1-col ? col+de+1 : width;
         next = std::max(next, col > de ? col-de : Index(0));
         while (next < width && !(data[row*width+next] > threshold ||
                                  std::isnan(data[row*width+next]))) ++next;
-        scratch[row*width+col] = next < right ? int32_t(row*width+next) : INT32_MAX;
+        if (next < right) first[col] = int32_t(row*width+next);
       }
+      if (dome < height-row) emit(row+dome);
     }
-    for (Index col = 0; col < width; ++col) {
-      Index next = 0;
-      for (Index row = 0; row < height; ++row) {
-        Index bottom = dome < height-1-row ? row+dome+1 : height;
-        next = std::max(next, row > dome ? row-dome : Index(0));
-        while (next < height && scratch[next*width+col] == INT32_MAX) ++next;
-        int32_t first = next < bottom ? scratch[next*width+col] : INT32_MAX;
-        out[row*width+col] = first == INT32_MAX ? 0 : (data[first] > threshold ? 1 : -1);
-      }
-    }
+    for (Index row = 0; row < std::min(dome, height); ++row) emit(row);
   }
   return output;
 }
@@ -1123,10 +1125,47 @@ static int packedHitStatus(const int8_t *lookup, Index ring, Index o, Index e,
 }
 
 #ifdef HEXRD_AVX2
+struct BraggAngle { double inverseTransverse, tangent; };
+
+namespace scoring_simd {
+// Both omega solutions share an azimuth and a Bragg shift for opposite reflections.
+HEXRD_AVX2 static void pairedAngles(Batch x, Batch y, Batch z, Batch u, double tangent,
+                                    Batch &eta, Batch &omega0, Batch &omega1) {
+  // At anchors of |sin(eta)| <= 15/16, store asin(u), its derivative s =
+  // (1-u*u)^(-1/2), and the first two Taylor coefficients of s.
+  static const std::array<double, 4*961> table = [] {
+    std::array<double, 4*961> values;
+    for (int i = 0; i <= 960; ++i) {
+      double u = i/1024., s = 1./std::sqrt(1.-u*u), s3 = s*s*s;
+      values[4*i] = std::asin(u); values[4*i+1] = s;
+      values[4*i+2] = u*s3; values[4*i+3] = .5*(1.+2.*u*u)*s3*s*s;
+    }
+    return values;
+  }();
+  auto index = _mm256_cvttpd_epi32((u*Batch(1024.)+Batch(.5)).value);
+  auto d = u-Batch(_mm256_cvtepi32_pd(index))*Batch(1./1024.);
+  index = _mm_slli_epi32(index, 2);
+  auto term = [&](int k) HEXRD_AVX2 { return Batch(_mm256_i32gather_pd(table.data()+k, index, 8)); };
+  auto s = term(1), slope = term(2);
+  eta = copysign(term(0)+d*(s+Batch(.5)*d*slope), y);
+  // |d| <= 1/2048. On this interval |s''| < 550 and |s'''| < 23000.
+  // The eta error is <1.1e-8 and |tan(theta)| <= .2 scales the secant error.
+  auto t = Batch(tangent)*(s+d*(slope+d*term(3))), t2 = t*t, t4 = t2*t2;
+  // atan(tan(theta)/cos(eta)), with degree-5 error <2.6e-8 rad for |t| <= 5/8.
+  auto p0 = Batch(.999999945669122) - t2*Batch(.3333232727434266);
+  auto p1 = Batch(.19969232868751352) - t2*Batch(.13932777144989497);
+  auto p2 = Batch(.09196788015879315) - t2*Batch(.037825561335416674);
+  auto shift = t*(p0+t4*(p1+t4*p2)), phase = atan2(z, x);
+  omega0 = phase-shift;
+  omega1 = phase+shift-copysign(Batch(pi), t);
+}
+}
+
 struct VectorScorer {
   const double *etaEdges, *omeEdges, *validEta, *validOme;
   const int *etaValid, *omeValid;
   const double *reciprocal, *lengths, *visibility;
+  const BraggAngle *bragg;
   const Index *rings, *opposites, *mates;
   const int8_t *lookup;
   const uint8_t *paired;
@@ -1234,24 +1273,33 @@ struct VectorScorer {
       auto z = r[6]*gx+r[7]*gy+r[8]*gz;
       auto present = active & (B(visibility[2*h]) <= abs(y)) & (abs(y) <= B(visibility[2*h+1]));
       if (!any(present)) continue;
-      double squared = lengths[h]*lengths[h], st = 0.5*wavelength*squared;
-      auto root2 = x*x+z*z-B(st*st);
-      active = active & ~(present & (~isfinite(root2) | (abs(root2) <= B(1e-8*squared))));
-      present = present & active & (root2 > B(1e-8*squared));
-      if (!any(present)) continue;
-      x = select(present, x, B(1.)); y = select(present, y, B(0.)); z = select(present, z, B(0.));
-      auto sine = select(present, B(st), B(0.));
-      auto root = sqrt(select(present, root2, B(1.)));
-      auto p = -sine*x+root*z, u = root*x+sine*z;
-      auto v = -sine*x-root*z, w = -root*x+sine*z;
-      auto finite = isfinite(p) & isfinite(u) & isfinite(v) & isfinite(w);
-      if (any(present & ~finite)) {
-        active = active & ~(present & ~finite); present = present & active;
-        p = select(present, p, B(0.)); u = select(present, u, B(1.));
-        v = select(present, v, B(0.)); w = select(present, w, B(1.));
+      B eta0(0.), omega0(0.), omega1(0.);
+      auto u = select(present, abs(y)*B(bragg[h].inverseTransverse), B(0.));
+      bool tabulated = paired && mates[h] >= 0 && bragg[h].inverseTransverse > 0. && !any(u > B(15./16.));
+      if (tabulated) {
+        pairedAngles(select(present, x, B(1.)), y, select(present, z, B(0.)), u, bragg[h].tangent,
+                     eta0, omega0, omega1);
+      } else {
+        double squared = lengths[h]*lengths[h], st = 0.5*wavelength*squared;
+        auto root2 = x*x+z*z-B(st*st);
+        active = active & ~(present & (~isfinite(root2) | (abs(root2) <= B(1e-8*squared))));
+        present = present & active & (root2 > B(1e-8*squared));
+        if (!any(present)) continue;
+        x = select(present, x, B(1.)); y = select(present, y, B(0.)); z = select(present, z, B(0.));
+        auto sine = select(present, B(st), B(0.));
+        auto root = sqrt(select(present, root2, B(1.)));
+        eta0 = atan2(y, root);
+        auto p = -sine*x+root*z, u = root*x+sine*z;
+        auto v = -sine*x-root*z, w = -root*x+sine*z;
+        auto finite = isfinite(p) & isfinite(u) & isfinite(v) & isfinite(w);
+        if (any(present & ~finite)) {
+          active = active & ~(present & ~finite); present = present & active;
+          p = select(present, p, B(0.)); u = select(present, u, B(1.));
+          v = select(present, v, B(0.)); w = select(present, w, B(1.));
+        }
+        omega0 = atan2(p, u); omega1 = atan2(v, w);
       }
-      auto eta0 = atan2(y, root), eta1 = copysign(B(pi), y)-eta0;
-      auto omega0 = atan2(p, u), omega1 = atan2(v, w);
+      auto eta1 = copysign(B(pi), y)-eta0;
       for (int solution = 0; solution < 2; ++solution) {
         B e = solution ? eta1 : eta0, o = solution ? omega1 : omega0;
         if (paired && mates[h] >= 0) {
@@ -1261,7 +1309,8 @@ struct VectorScorer {
           os = offset == 0. ? select(os < B(0.), os+B(double(nome)), os) :
                os-floor(os/B(double(nome)))*B(double(nome));
           auto ed = abs(es-floor(es+B(.5))), od = abs(os-floor(os+B(.5)));
-          auto inside = present & (ed > B(2e-7*etaScale)) & (od > B(2e-7*omeScale));
+          double guard = tabulated ? 4e-7 : 2e-7;
+          auto inside = present & (ed > B(guard*etaScale)) & (od > B(guard*omeScale));
           auto ei = _mm256_cvttpd_epi32(select(inside, es, B(0.)).value);
           auto oi = _mm256_cvttpd_epi32(select(inside, os, B(0.)).value);
           auto set = [](Index x) HEXRD_AVX2 { return _mm_set1_epi32(int32_t(x)); };
@@ -1317,7 +1366,7 @@ static py::array_t<double> scoreOrientations(
     CArray<double> etaEdges, CArray<double> omeEdges, CArray<double> validEta,
     CArray<double> validOme, double offset, StridedArray<double> maps, CArray<Index> rings,
     Index de, Index dome, double threshold, py::object statusObject, py::object binsObject, py::object pairObject,
-    double chi, py::object etaReference) {
+    double chi, py::object etaReference, py::object coveredEtaObject) {
   bool quaternions = rmats.ndim() == 2;
   if (quaternions) checkShape(rmats, {4, -1});
   else { checkShape(rmats, {-1, 3, 3}); rmats = CArray<double>::ensure(rmats); }
@@ -1434,6 +1483,14 @@ static py::array_t<double> scoreOrientations(
     if (pairs.ndim() == 2) checkShape(pairs, {maps.shape(0), ((nome+7)/8)*((neta+7)/8)*32});
     else checkShape(pairs, {maps.size()+3});
   }
+  CArray<bool> coveredEta;
+  const bool *coverage = nullptr;
+  if (!coveredEtaObject.is_none()) {
+    coveredEta = CArray<bool>::ensure(coveredEtaObject);
+    if (!coveredEta) throw py::value_error("invalid eta coverage");
+    checkShape(coveredEta, {maps.shape(0), neta});
+    coverage = coveredEta.data();
+  }
   py::gil_scoped_release release;
   auto statusAt = [&](Index ring, Index o, Index e) {
     if (!packed) return int(lookup[(ring*nome+o)*neta+e]);
@@ -1444,11 +1501,13 @@ static py::array_t<double> scoreOrientations(
   std::vector<double> visibility(2*nhkl);
   if (lookup && !cells && nominal) {
     std::vector<double> limits(2*maps.shape(0));
+    bool allOmega = std::find(omeValid.begin(), omeValid.end(), 0) == omeValid.end();
     for (Index ring = 0; ring < maps.shape(0); ++ring) {
       double lower = 1., upper = 0.;
       for (Index e = 0; e < neta; ++e) {
-        if (etaValid[e] == 0) continue;
-        bool visible = false;
+        if (etaValid[e] == 0 || (coverage && !coverage[ring*neta+e])) continue;
+        // Restricted omega ranges still require a visible cell inside the range.
+        bool visible = coverage && allOmega;
         for (Index o = 0; o < nome && !visible; ++o)
           visible = omeValid[o] != 0 && statusAt(ring, o, e) >= 0;
         if (!visible) continue;
@@ -1469,8 +1528,15 @@ static py::array_t<double> scoreOrientations(
     }
   }
 #ifdef HEXRD_AVX2
+  std::vector<BraggAngle> bragg(nhkl);
+  if (vectorScores && !pairObject.is_none()) for (Index h = 0; h < nhkl; ++h) {
+    double sine = .5*wavelength*lengths[h], cosine = std::sqrt(1.-sine*sine);
+    if (std::abs(sine) <= .2*cosine && lengths[h] < 1e90) {
+      bragg[h] = {1./(lengths[h]*cosine), sine/cosine};
+    }
+  }
   VectorScorer vectorScorer{etaEdges.data(), omeEdges.data(), validEta.data(), validOme.data(),
-      etaValid.data(), omeValid.data(), reciprocal.data(), lengths.data(), visibility.data(),
+      etaValid.data(), omeValid.data(), reciprocal.data(), lengths.data(), visibility.data(), bragg.data(),
       rings.data(), opposites.data(), mates.data(), lookup, pairObject.is_none() ? nullptr : pairs.data(),
       pairs.ndim() == 2 ? pairs.shape(1) : 0, neta, nome, nhkl, nvalidEta, nvalidOme,
       etaScale, omeScale, offset, wavelength, &geometry};
@@ -1686,7 +1752,7 @@ PYBIND11_MODULE(transforms, m) {
         py::arg("ring_maps"), py::arg("ring_for_hkl"), py::arg("dpix_eta"),
         py::arg("dpix_omega"), py::arg("threshold"), py::arg("hit_status") = py::none(),
         py::arg("bin_indices") = py::none(), py::arg("paired_counts") = py::none(),
-        py::arg("chi") = 0., py::arg("eta_reference") = py::none());
+        py::arg("chi") = 0., py::arg("eta_reference") = py::none(), py::arg("covered_eta") = py::none());
 
   m.def("make_binary_rot_mat", &makeBinaryRotMat,
         "Function that computes a rotation matrix from a binary vector");
