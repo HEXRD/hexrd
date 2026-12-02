@@ -46,6 +46,7 @@ from hexrd.powder.wppf.phase import (
     Phases_LeBail,
     Phases_Rietveld,
 )
+from hexrd.powder.wppf.incoherent import Incoherent
 from hexrd.powder.wppf.spectrum import Spectrum
 from hexrd.powder.wppf.tds import TDS
 
@@ -1700,6 +1701,7 @@ class Rietveld(AbstractWPPF):
         reset_background_params=True,
         texture_model=None,
         tds_model=None,
+        incoherent_model=None,
         eta_min=-180,
         eta_max=180,
         eta_step=5.0,
@@ -1714,6 +1716,7 @@ class Rietveld(AbstractWPPF):
         self.spectrum_expt = expt_spectrum
         self.amorphous_model = amorphous_model
         self.tds_model = tds_model
+        self.incoherent_model: Incoherent | None = incoherent_model
 
         # extent of 2D data in the azimuth
         # important for texture analysis
@@ -2217,6 +2220,9 @@ class Rietveld(AbstractWPPF):
                 if self._has_tds_model(p, k):
                     y += self.calculate_scaled_tds_signal(p, k)
 
+                if self._has_incoherent_model(p, k):
+                    y += self.calculate_scaled_incoherent_signal(p, k)
+
         if self.amorphous_model is not None:
             y += self.amorphous_model.amorphous_lineout
 
@@ -2307,6 +2313,9 @@ class Rietveld(AbstractWPPF):
                     if self._has_tds_model(p, k):
                         y += self.calculate_scaled_tds_signal(p, k)
 
+                    if self._has_incoherent_model(p, k):
+                        y += self.calculate_scaled_incoherent_signal(p, k)
+
             y += self.background.y
             if self.amorphous_model is not None:
                 y += self.amorphous_model.amorphous_lineout
@@ -2369,6 +2378,9 @@ class Rietveld(AbstractWPPF):
 
                         if self._has_tds_model(p, k):
                             y += self.calculate_scaled_tds_signal(p, k)
+
+                        if self._has_incoherent_model(p, k):
+                            y += self.calculate_scaled_incoherent_signal(p, k)
 
                 y += self.background.y
                 if self.amorphous_model is not None:
@@ -2574,6 +2586,31 @@ class Rietveld(AbstractWPPF):
         pf = self.phases[p][k].pf / self.phases[p][k].vol ** 2
 
         return self.scale * weight * pf * lp * tds_signal
+
+    def _has_incoherent_model(self, phase: str, wlen_name: str) -> bool:
+        # Check if an incoherent model exists for this phase and wavelength
+        if self.incoherent_model is None:
+            return False
+
+        return wlen_name in self.incoherent_model.incoherent_models.get(phase, {})
+
+    def calculate_scaled_incoherent_signal(
+        self, phase_name: str, wavelength_name: str
+    ) -> np.ndarray:
+        # incoherent_lineout is on the same footing as the TDS lineout, so it
+        # gets the same Rietveld scale, phase fraction, 1/V^2, wavelength
+        # weight and polarization factor to put it on the Bragg scale. The
+        # incoherent model should be built from self.phases, so refined
+        # lattice parameters and occupancies are picked up.
+        p = phase_name
+        k = wavelength_name
+
+        inc_mat = self.incoherent_model.incoherent_models[p][k]
+        weight = self.phases.wavelength[k][1]
+        lp = 1 + self.Ph * np.cos(np.radians(inc_mat.tth)) ** 2
+        pf = self.phases[p][k].pf / self.phases[p][k].vol ** 2
+
+        return self.scale * weight * pf * lp * inc_mat.incoherent_lineout
 
     @property
     def phases(self):
