@@ -25,12 +25,10 @@ format. Possible formats currently are:
   ``file`` is the name of the HDF5 file.
 
 ``frame-cache``
-  The images are stored sparse matrices in a numpy .npz
-  file; all of the sparse arrays are loaded on open, and a full (not sparse)
-  array is delivered on request for a frame. There are two ways this can be
-  done. In one, ``file`` is the name of the npz, and metadata is stored in the
-  npz file. In the other, ``file`` is a YAML file that includes the name of
-  the npz file as well as the metadata.
+  Sparse frames are stored in NPZ or FCH5 files. A legacy YAML descriptor can
+  also supply the NPZ filename and metadata. Opening the series reads metadata.
+  HEDM can read pixels on demand during analysis. See
+  :doc:`detector image loading in fit-grains </users/fit-grains-images>`.
 
 ``image-files``
   The images are stored as one or more regular image files on

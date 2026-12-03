@@ -262,9 +262,8 @@ def _pixel_chunks(frames, row_of_frame, max_pixels):
 class ImageSeries:
     """A frame-cache (.npz) of sparse detector frames for one panel, with omegas.
 
-    Construction only indexes the file; the frames themselves are decompressed
-    on first access to ``images``, so runs that never look at the frames (e.g.
-    with cached eta-omega maps) never pay for them.
+    Construction reads metadata. ``iter_frames()`` decodes frames individually,
+    and ``images`` materializes the complete series.
     """
 
     def __init__(self, panel: str, filename: str, max_workers: int = 8):
@@ -302,6 +301,7 @@ class ImageSeries:
         return np.dtype(self._dtype)
 
     def iter_frames(self) -> Iterator[csr_array | np.ndarray]:
+        """Yield detector frames in acquisition order, decoding each as needed."""
         if self._images is not None:
             return iter(self._images)
         return (_npz_frame(self._arrs, i, self.shape, self.dtype) for i in range(len(self)))
@@ -403,6 +403,7 @@ class RoiImageSeries:
         yield from _pixel_chunks(map(_frame_pixels, self.iter_frames()), row_of_frame, max_pixels)
 
     def iter_frames(self) -> Iterator[csr_array | np.ndarray]:
+        """Yield each parent frame cropped to this panel's region of interest."""
         if self._images is not None:
             return iter(self._images)
         r0, c0 = self._roi

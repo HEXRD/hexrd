@@ -45,13 +45,14 @@ Frame Cache
 ++++++++++++++++++++
 The format name is ``frame-cache``.
 
-A better name might be sparse matrix format because the images are stored as
-sparse matrices in numpy npz file. There are actually two forms of the
-frame-cache. The original is a YAML-based format, which is now deprecated.
-The current format is a single .npz file that includes array data and metadata.
+NPZ and FCH5 files store sparse detector frames and metadata together.
+Legacy YAML descriptors store the metadata alongside a reference to an NPZ file.
 
 **On Open.**
-No options are available on open.
+
+``style``
+    Use ``npz`` (default) for NumPy archives, ``fch5`` for HDF5 frame caches,
+    or ``yaml`` for legacy YAML descriptors.
 
 **On Write.**
 
@@ -134,6 +135,11 @@ YAML keywords are:
 
 ``skip``
   number of bytes to skip at the beginning of the file (in the header)
+
+``meta``
+  Optional image-series metadata. For a HEDM scan, ``omega`` gives the start and
+  stop angles in degrees for each frame. To load an array relative to the
+  descriptor, use ``omega: "! load-numpy-array omega.npy"`` under ``meta``.
 
 Here is an example that describes the GE format:
 
