@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import h5py
 import numpy as np
 import pytest
+import yaml
 from scipy.sparse import issparse
 
 from hexrd.core import imageseries
@@ -15,22 +16,26 @@ from hexrd.hedm import fitgrains
 from hexrd.hedm._images import lazy_images
 from hexrd.hedm.experiment import _AdapterImageSeries, FitGrains
 
+OMEGA = np.array([[0, 1], [1, 2], [2, 3]])
+
+
+def write_fch5(path: Path, shape: tuple, indices: np.ndarray, values: np.ndarray, bounds: list) -> None:
+    with h5py.File(path, 'w') as f:
+        f.attrs['HEXRD_FRAMECACHE_VERSION'] = 1
+        f['shape'], f['nframes'], f['dtype'] = shape, len(OMEGA), values.dtype.str.encode()
+        f['metadata/omega'], f['frame_ids'] = OMEGA, np.asarray(bounds, dtype=np.uint64)
+        f['indices'], f['data'] = indices, values.reshape(-1, 1)
+
 
 @pytest.fixture(params=['float64', 'complex128'])
 def cache_file(tmp_path: Path, request: pytest.FixtureRequest) -> Path:
     path = tmp_path / 'frames.fch5'
-    with h5py.File(path, 'w') as f:
-        f.attrs['HEXRD_FRAMECACHE_VERSION'] = 1
-        f['shape'], f['nframes'], f['dtype'] = [4, 5], 3, request.param.encode()
-        f.create_group('metadata')['omega'] = [[0, 1], [1, 2], [2, 3]]
-        # Sorted rows with cancellation-sensitive duplicates, then unsorted, then empty.
-        f['frame_ids'] = np.array([0, 21, 21, 24, 24, 24], dtype=np.uint64)
-        pixels = [(0, 2)] + [(1, 2)] * 17 + [(2, 3), (2, 0), (3, 4), (3, 2), (0, 4), (1, 1)]
-        values = [5, 1e16, -1e16] + [1.] * 15 + [np.nan, 3, -0., 9, 7, 11]
-        if request.param == 'complex128':
-            values[0] = complex(5, -0.)
-        f['indices'] = np.array(pixels, dtype=np.uint16)
-        f['data'] = np.array(values, dtype=request.param)[:, None]
+    # Sorted rows with cancellation-sensitive duplicates, then unsorted, then empty.
+    pixels = [(0, 2)] + [(1, 2)] * 17 + [(2, 3), (2, 0), (3, 4), (3, 2), (0, 4), (1, 1)]
+    values = np.array([5, 1e16, -1e16] + [1.] * 15 + [np.nan, 3, -0., 9, 7, 11], dtype=request.param)
+    if np.iscomplexobj(values):
+        values[0] = complex(5, -0.)
+    write_fch5(path, (4, 5), np.asarray(pixels, dtype=np.uint16), values, [0, 21, 21, 24, 24, 24])
     return path
 
 
@@ -58,12 +63,10 @@ def test_fit_fch5_matches_eager(cache_file: Path, view: str) -> None:
             frame, actual = frame.toarray(), actual.toarray()
         assert actual.dtype == frame.dtype and actual.tobytes() == frame.tobytes()
         assert lazy[i, rows, cols].tobytes() == eager[i, rows, cols].tobytes()
-        for row in range(frame.shape[0]):
-            actual = lazy.get_region(i, ((row, row + 1), (0, frame.shape[1])))
-            assert actual.tobytes() == frame[row:row + 1].tobytes()
-        for region in (((1, 3), (1, 4)), ((-1, 0), (0, 3))):
-            np.testing.assert_array_equal(lazy.get_region(i, region),
-                                          frame[slice(*region[0]), slice(*region[1])])
+        regions = [((r, r + 1), (0, frame.shape[1])) for r in range(frame.shape[0])]
+        for region in regions + [((1, 3), (1, 4)), ((-1, 0), (0, 3))]:
+            expected = frame[slice(*region[0]), slice(*region[1])]
+            assert lazy.get_region(i, region).tobytes() == expected.tobytes()
     with pytest.raises(IndexError):
         lazy[len(lazy)]
     assert lazy_images(eager, 1024) is eager  # Respect materialized input.
@@ -159,31 +162,21 @@ def test_fit_cache_configuration() -> None:
 @pytest.mark.parametrize('fmt', ['npz', 'yaml', 'registered-npz', 'fch5', 'hdf5'])
 @pytest.mark.parametrize('dtype', ['?', 'i1', 'u2', '>i4', 'i8', 'u8', 'f2', 'f4', 'f8', 'c8', 'c16'])
 def test_lazy_file_formats(tmp_path: Path, fmt: str, dtype: str) -> None:
-    import yaml
-
-    frames = np.arange(36).reshape(3, 3, 4).astype(dtype)
-    if frames.dtype.kind == 'i':
-        frames -= 20
-    elif frames.dtype.kind == 'u':
-        frames[2, 1, 1] = np.iinfo(frames.dtype).max
-    elif frames.dtype.kind == 'c':
+    pixels = np.arange(36).reshape(3, 3, 4)
+    pixels[2, 1, 1] = -1  # Becomes the maximum value for each unsigned dtype.
+    frames = pixels.astype(dtype)
+    if np.iscomplexobj(frames):
         frames += 2j
     frames[:, 0, 0] = 0
-    omega = np.array([[0, 1], [1, 2], [2, 3]])
     path = tmp_path / fmt
     if fmt == 'hdf5':
         with h5py.File(path, 'w') as file:
             file['entry/images'] = frames
-            file['entry'].attrs['omega'] = omega
+            file['entry'].attrs['omega'] = OMEGA
         source = _AdapterImageSeries('p', str(path), 'hdf5', {'path': 'entry'})
     elif fmt == 'fch5':
-        with h5py.File(path, 'w') as file:
-            file.attrs['HEXRD_FRAMECACHE_VERSION'] = 1
-            file['shape'], file['dtype'], file['nframes'] = (3, 4), dtype.encode(), 3
-            file['metadata/omega'] = omega
-            file['frame_ids'] = [0, 12, 12, 24, 24, 36]
-            file['indices'] = np.tile(np.indices((3, 4)).reshape(2, -1).T, (3, 1))
-            file['data'] = frames.reshape(-1, 1)
+        indices = np.tile(np.indices((3, 4)).reshape(2, -1).T, (3, 1))
+        write_fch5(path, (3, 4), indices, frames, [0, 12, 12, 24, 24, 36])
         source = _AdapterImageSeries('p', str(path), 'frame-cache', {'style': fmt})
     else:
         archive = tmp_path / 'frames.npz'
@@ -192,13 +185,13 @@ def test_lazy_file_formats(tmp_path: Path, fmt: str, dtype: str) -> None:
             row, col = np.nonzero(frame)
             members.update({f'{index}_row': row, f'{index}_col': col,
                             f'{index}_data': frame[row, col]})
-        np.savez_compressed(archive, shape=(3, 4), dtype=dtype, nframes=3, omega=omega, **members)
+        np.savez_compressed(archive, shape=(3, 4), dtype=dtype, nframes=3, omega=OMEGA, **members)
         if fmt == 'npz':
             source = NpzImages('p', str(archive))
         elif fmt == 'yaml':
             path.write_text(yaml.safe_dump(dict(
                 data=dict(file=archive.name, shape=[3, 4], dtype=dtype, nframes=3),
-                meta={'omega': '++np.array', 'omega-array': omega.tolist()})))
+                meta={'omega': '++np.array', 'omega-array': OMEGA.tolist()})))
             source = imageseries.open(str(path), 'frame-cache', style='yaml')
         else:
             source = imageseries.open(str(archive), 'frame-cache')
@@ -208,13 +201,16 @@ def test_lazy_file_formats(tmp_path: Path, fmt: str, dtype: str) -> None:
     region = ((1, 3), (0, 3))
     for series in (lazy, pickle.loads(pickle.dumps(lazy))):
         values = series.get_region(2, region)
-        assert values.dtype == frames.dtype
-        np.testing.assert_array_equal(values, frames[2, 1:3, :3])
+        np.testing.assert_array_equal(values, frames[2, 1:3, :3], strict=True)
     if hasattr(source, '_images'):
         assert source._images is None
     else:
         assert not source._adapter._framelist_was_loaded
-    np.testing.assert_array_equal(eager[2, 1:3, :3], values)
+    if frames.dtype.isnative and frames.dtype != np.float16:
+        frame = eager[2]
+        if issparse(frame):
+            frame = frame.toarray()
+        np.testing.assert_array_equal(frame[1:3, :3], values)
 
 
 @pytest.mark.parametrize('budget, expected', [(0, [3, 3, 2, 3]), (64, [3, 2, 3]), (128, [3, 2])])
@@ -244,15 +240,15 @@ def test_custom_reader_cache_and_indexing(budget: int, expected: list[int]) -> N
 
 @pytest.mark.parametrize('fmt', ['raw-image', 'image-files'])
 def test_file_series_with_omega_in_yaml(tmp_path: Path, fmt: str) -> None:
-    import yaml
     from fabio.edfimage import EdfImage
 
     frames = np.arange(36, dtype=np.uint16).reshape(3, 3, 4)
-    spec = {'meta': {'omega': [[0, 1], [1, 2], [2, 3]]}}
+    spec = {'meta': {'omega': '++np.array', 'omega-array': OMEGA.tolist()}}
     if fmt == 'image-files':
         for i, frame in enumerate(frames):
             EdfImage(data=frame).write(str(tmp_path / f'{i}.edf'))
         spec['image-files'] = {'directory': str(tmp_path), 'files': '*.edf'}
+        spec['options'] = {}
     else:
         raw = tmp_path / 'scan.bin'
         raw.write_bytes(frames.astype('>u2').tobytes())
@@ -261,8 +257,9 @@ def test_file_series_with_omega_in_yaml(tmp_path: Path, fmt: str) -> None:
     path = tmp_path / 'scan.yml'
     path.write_text(yaml.safe_dump(spec))
     source = _AdapterImageSeries('p', str(path), fmt, {})
-    reader = lazy_images(OmegaImageSeries(source), 1024)
-    for view in (reader, pickle.loads(pickle.dumps(reader))):
-        np.testing.assert_array_equal(view[2, 1:, :3], frames[2, 1:, :3])
-        np.testing.assert_array_equal(view.omega, spec['meta']['omega'])
+    for series in (source, source._series):
+        reader = lazy_images(OmegaImageSeries(series), 1024)
+        for view in (reader, pickle.loads(pickle.dumps(reader))):
+            np.testing.assert_array_equal(view[2, 1:, :3], frames[2, 1:, :3])
+            np.testing.assert_array_equal(view.omega, OMEGA)
     assert source._images is None

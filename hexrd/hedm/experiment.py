@@ -14,7 +14,9 @@ import numpy as np
 from pydantic import Field, NonNegativeFloat, TypeAdapter, field_validator
 from pydantic.dataclasses import dataclass
 
-from hexrd.core.experiment import Beam, Experiment, ImageSeries, _frame_pixels, _pixel_chunks
+from hexrd.core.experiment import (
+    Beam, Experiment, ImageSeries, _cache_frame, _frame_pixels, _pixel_chunks,
+)
 
 _FCH5_PARALLEL_MIN_PIXELS = 128 * 1024**2
 
@@ -28,8 +30,6 @@ def _fch5_file(filename):
 
 
 def _fch5_pixels(group, start, stop, shape, dtype, threshold):
-    from hexrd.core.imageseries.load.framecache import pixel_frame
-
     indices = group['indices'][int(start):int(stop)]
     data = group['data'][int(start):int(stop), 0].astype(dtype, copy=False)
     canonical = indices.dtype.kind in 'iu'
@@ -40,7 +40,7 @@ def _fch5_pixels(group, start, stop, shape, dtype, threshold):
         ids += indices[:, 1]
         canonical = np.all(ids[1:] > ids[:-1])
     if not canonical:
-        ids, data = _frame_pixels(pixel_frame(data, *indices.T, shape, dtype))
+        ids, data = _frame_pixels(_cache_frame(data, *indices.T, shape, dtype))
     if threshold is not None:
         data = data.astype(np.float64, copy=False)
         keep = ~(data < threshold)
@@ -136,9 +136,10 @@ class _AdapterImageSeries(ImageSeries):
             return
 
         def pixels():
-            for frame in self.iter_frames():
+            frames = self.iter_frames()
+            for _ in range(len(self)):
                 check_cancelled()
-                yield _frame_pixels(frame)
+                yield _frame_pixels(next(frames))
 
         yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
 
@@ -151,9 +152,9 @@ class _AdapterImageSeries(ImageSeries):
     def images(self):
         with self._lock:
             if self._images is None:
-                from hexrd.core.imageseries.load.framecache import as_sparse
+                from scipy.sparse import csr_array
 
-                self._images = [as_sparse(self._series[i]) for i in range(len(self))]
+                self._images = [csr_array(self._series[i]) for i in range(len(self))]
         return self._images
 
     @property

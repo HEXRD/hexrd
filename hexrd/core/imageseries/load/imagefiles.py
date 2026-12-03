@@ -51,8 +51,6 @@ class ImageFilesImageSeriesAdapter(ImageSeriesAdapter):
 
         data = self._load_data(filename, frame)
 
-        if data.dtype == self._dtype:
-            return data.copy()
         if self._dtype is not None:
             # !!! handled in self._process_files
             try:
@@ -117,7 +115,7 @@ number of files: %s
         # !!! must sort due to the non-determinate nature of glob on various
         #     filesystems.  See https://github.com/HEXRD/hexrd/issues/263
         self._files.sort()
-        self.optsd = d.get('options', {})
+        self.optsd = d['options'] if 'options' else None
         self._empty = self.optsd[EMPTY] if EMPTY in self.optsd else 0
         self._maxframes_tot = self.optsd[MAXTOTF] if MAXTOTF in self.optsd else 0
         self._maxframes_file = self.optsd[MAXFILF] if MAXFILF in self.optsd else 0

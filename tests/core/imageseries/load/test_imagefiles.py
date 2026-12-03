@@ -35,13 +35,7 @@ class FakeFabioImage:
             self.classname = "IMGCLASS"
             self.nframes = 1
 
-    @property
-    def shape(self):
-        return self.data.shape
-
-    @property
-    def dtype(self):
-        return self.data.dtype
+        self.shape, self.dtype = self.data.shape, self.data.dtype
 
     def getframe(self, idx):
         arr = self.data[idx]
