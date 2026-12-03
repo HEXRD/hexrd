@@ -8,10 +8,10 @@ import enum
 import os
 import threading
 from functools import lru_cache
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import numpy as np
-from pydantic import Field, TypeAdapter, field_validator
+from pydantic import Field, NonNegativeFloat, TypeAdapter, field_validator
 from pydantic.dataclasses import dataclass
 
 from hexrd.core.experiment import Beam, Experiment, ImageSeries, _pixel_chunks
@@ -388,6 +388,13 @@ class FitGrainsTolerance:
                    _pair(d.get('tth')))
 
 
+@dataclass(frozen=True, config={'allow_inf_nan': False})
+class ImageCache:
+    """FCH5 read mode and total cache budget in MiB across fit workers and panels."""
+    mode: Literal['lazy', 'eager'] = 'lazy'
+    max_size_mb: NonNegativeFloat = 1024.
+
+
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
 class FitGrains:
     do_fit: bool
@@ -399,6 +406,7 @@ class FitGrains:
     tth_max: bool | float
     reset_exclusions: bool
     exclusion_parameters: dict
+    image_cache: ImageCache = Field(default_factory=ImageCache)
 
     @classmethod
     def from_dict(cls, d: dict, path) -> 'FitGrains':
@@ -413,7 +421,8 @@ class FitGrains:
                    d.get('threshold'),
                    FitGrainsTolerance.from_dict(d.get('tolerance', {})),
                    _pair(d.get('refit')), d.get('tth_max', True),
-                   d.get('reset_exclusions', True), exclusions)
+                   d.get('reset_exclusions', True), exclusions,
+                   ImageCache(**(d.get('image_cache') or {})))
 
 
 class HedmExperiment(Experiment):

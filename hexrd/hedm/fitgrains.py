@@ -17,6 +17,7 @@ from collections import defaultdict
 from hexrd.core import constants
 from hexrd.core import instrument
 from hexrd.core import rotations
+from ._lazy_fch5 import FitFrameCache, lazy_fit_images
 from .fitting import fitGrain, objFuncFitGrain, gFlag_ref
 
 logger = logging.getLogger(__name__)
@@ -385,6 +386,10 @@ def fit_grains(
 
     operates on a single HEDM config block
 
+    File-backed FCH5 images are read on demand. Set ``fit_grains.image_cache.mode``
+    to ``eager`` to preload them. The ``max_size_mb`` setting budgets cache memory
+    across fit workers and detector panels.
+
     The `check_if_canceled_func` has the following signature:
 
         check_if_canceled_func() -> bool
@@ -408,6 +413,12 @@ def fit_grains(
 
     # grab imageseries dict
     imsd = experiment.image_series
+    ncpus = experiment.max_workers
+    nproc = min(ncpus, len(grains_table))
+    cache = getattr(experiment.fit_grains, 'image_cache', None)
+    if cache and cache.mode == 'lazy' and nproc and imsd:
+        budget = int(cache.max_size_mb * 1024**2) // (nproc * len(imsd))
+        imsd = {name: lazy_fit_images(series, budget) for name, series in imsd.items()}
 
     # grab instrument
     instr = experiment.instrument
@@ -419,9 +430,6 @@ def fit_grains(
     # !!! we assume all detector ims have the same ome ranges, so any will do!
     oims = next(iter(imsd.values()))
     ome_period = np.radians(oims.omega[0, 0] + np.r_[0.0, 360.0])
-
-    # number of processes
-    ncpus = experiment.max_workers
 
     # threshold for fitting
     threshold = experiment.fit_grains.threshold
@@ -456,21 +464,19 @@ def fit_grains(
         logger.info("\tstarting serial fit")
         start = timeit.default_timer()
         fit_grain_FF_init(params)
-        fit_results = list(map(fit_grain_FF_reduced, grains_table))
-        fit_grain_FF_cleanup()
+        try:
+            fit_results = list(map(fit_grain_FF_reduced, grains_table))
+        finally:
+            fit_grain_FF_cleanup()
         elapsed = timeit.default_timer() - start
     else:
-        nproc = min(ncpus, len(grains_table))
         chunksize = max(1, len(grains_table) // ncpus)
 
         if constants.mp_context.get_start_method() == 'fork':
-            # For frame cache, we need to load in all of the data up-front
-            # so it can use fork multiprocessing to share with the other
-            # processes. Otherwise, every process will load in the data on
-            # its own. Accessing one frame in the imageseries is currently
-            # all we need to do to trigger frame caches to load in all the data.
+            # Share eager frames through fork. Lazy FCH5 workers open their own files.
             for ims in imsd.values():
-                ims[0]
+                if not isinstance(getattr(ims, '_adapter', None), FitFrameCache):
+                    ims[0]
 
         logger.info(
             "\tstarting fit on %d processes with chunksize %d", nproc, chunksize
