@@ -2,12 +2,14 @@ import copy
 from typing import Optional
 
 import numpy as np
+from numpy.typing import NDArray
 
 from hexrd.core import matrixutil as mutil
 from hexrd.core.instrument import calc_angles_from_beam_vec, switch_xray_source
 from hexrd.core.utils.hkl import hkl_to_str, str_to_hkl
 
 from .calibrator import Calibrator
+from .fit_report import make_ring_report, RingReport
 from .lmfit_param_handling import (
     create_material_params,
     update_material_from_params,
@@ -390,3 +392,58 @@ class PowderCalibrator(Calibrator):
         # This does nothing for single x-ray sources.
         with switch_xray_source(self.instr, self.xray_source):
             return self._evaluate(output='model')
+
+    def fit_report(self) -> list[RingReport]:
+        """Get the measured angles of each picked hkl for a fit report
+
+        This uses the current instrument and material, so call it after
+        calibration to describe the result of the fit. As in the residual,
+        the 2-theta of each hkl is computed from the current lattice
+        parameters and the wavelength of this calibrator's x-ray source.
+
+        The rings are sorted by 2-theta.
+        """
+        with switch_xray_source(self.instr, self.xray_source):
+            return self._fit_report()
+
+    def _fit_report(self) -> list[RingReport]:
+        if not self.data_dict:
+            return []
+
+        # Gather the angles of each hkl on every detector
+        hkl_angles: dict[tuple[int, ...], dict[str, NDArray[np.float64]]] = {}
+        for det_key, data in self.data_dict.items():
+            if len(data) == 0:
+                continue
+
+            panel = self.instr.detectors[det_key]
+            pdata = np.vstack(data)
+            meas_xy = pdata[:, :2]
+            angles, _ = panel.cart_to_angles(
+                meas_xy, tvec_s=self.instr.tvec, apply_distortion=True
+            )
+            if self.tth_distortion is not None:
+                sd = self.tth_distortion[det_key]
+                angles[:, 0] -= sd.apply(meas_xy, return_nominal=False)[:, 0]
+
+            # One set of picks may contain several hkls
+            hkls = pdata[:, 3:6].astype(int)
+            for hkl in np.unique(hkls, axis=0):
+                mask = np.all(hkls == hkl, axis=1)
+                hkl_angles.setdefault(tuple(hkl), {})[det_key] = angles[mask]
+
+        bmat = self.plane_data.latVecOps['B']
+        wlen = self.instr.beam_wavelength
+        rings = []
+        for hkl, ring_angles in hkl_angles.items():
+            dsp0 = 1.0 / np.linalg.norm(np.dot(hkl, bmat.T))
+            ring = make_ring_report(
+                self.instr.active_beam_name,
+                ring_angles,
+                hkl=np.array(hkl),
+                material_tth=float(np.degrees(2.0 * np.arcsin(0.5 * wlen / dsp0))),
+            )
+            if ring is not None:
+                rings.append(ring)
+
+        return sorted(rings, key=lambda x: x.material_tth)
