@@ -422,7 +422,7 @@ def matchOmegas(
         errorString = "Infeasible parameters for hkls:\n"
         for i in range(len(nanIdx)):
             errorString += "%d  %d  %d\n" % tuple(hkls_idx[:, nanIdx[i]])
-        errorString += "you may need to deselect this hkl family."
+        errorString += "No real omega solution at the current parameters."
         raise RuntimeError(errorString)
     else:
         # CAPI version gives vstacked angles... must be (2, nhkls)

@@ -1,6 +1,7 @@
 import logging
 
 import numpy as np
+from numpy.typing import NDArray
 
 from hexrd.core import matrixutil as mutil
 from hexrd.core.rotations import angularDifference
@@ -51,7 +52,9 @@ class GrainCalibrator(AbstractGrainCalibrator):
         # We could call `pull_spots()` here to perform auto-picking.
         raise NotImplementedError
 
-    def _evaluate(self):
+    def _evaluate(
+        self, masks: dict[str, NDArray[np.bool_]] | None = None
+    ) -> tuple[dict[str, list[NDArray[np.int_]]], dict[str, list[NDArray[np.float64]]]]:
         data_dict = self.data_dict
 
         # grab reflection data from picks input
@@ -62,7 +65,7 @@ class GrainCalibrator(AbstractGrainCalibrator):
             xys = np.asarray(data_dict['pick_xys'][det_key], dtype=float)
             hkls = np.asarray(data_dict['hkls'][det_key], dtype=int)
 
-            valid_idx = ~np.isnan(xys[:, 0])
+            valid_idx = ~np.isnan(xys[:, 0]) if masks is None else masks[det_key]
 
             # fill local dicts
             pick_hkls_dict[det_key] = [np.atleast_2d(hkls[valid_idx, :])]
@@ -82,10 +85,38 @@ class GrainCalibrator(AbstractGrainCalibrator):
             self.ome_period,
         )
 
-    def model(self):
-        pick_hkls_dict, pick_xys_dict = self._evaluate()
+    def feasible_mask(self) -> dict[str, NDArray[np.bool_]]:
+        """Mark picks that have an omega solution at the current parameters."""
+        instr = self.instr
+        wavelength = xrdutil.apply_correction_to_wavelength(
+            instr.beam_wavelength,
+            instr.energy_correction,
+            instr.tvec,
+            self.grain_params[3:6],
+        )
+        masks = {}
+        for key in instr.detectors:
+            xys = np.asarray(self.data_dict['pick_xys'][key], dtype=float)
+            # Same check that makes matchOmegas() raise
+            oangs0, _ = xfcapi.oscill_angles_of_hkls(
+                np.asarray(self.data_dict['hkls'][key], dtype=float),
+                instr.chi,
+                xfcapi.make_rmat_of_expmap(self.grain_params[:3]),
+                self.bmatx,
+                wavelength,
+                v_inv=self.grain_params[6:],
+                beam_vec=instr.beam_vector,
+                eta_vec=instr.eta_vector,
+            )
+            masks[key] = ~np.isnan(xys[:, 0]) & ~np.isnan(oangs0).any(axis=1)
+        return masks
 
-        return sxcal_obj_func(
+    def model(self) -> dict[str, list[NDArray[np.float64]]]:
+        """Predict one row per input pick, using NaN for unavailable solutions."""
+        masks = self.feasible_mask()
+        pick_hkls_dict, pick_xys_dict = self._evaluate(masks)
+
+        results = sxcal_obj_func(
             [self.grain_params],
             self.instr,
             pick_xys_dict,
@@ -94,6 +125,11 @@ class GrainCalibrator(AbstractGrainCalibrator):
             self.ome_period,
             sim_only=True,
         )
+        for key, mask in masks.items():
+            predicted = np.full((len(mask), 3), np.nan)
+            predicted[mask] = results[key][0]
+            results[key] = [predicted]
+        return results
 
 
 # Objective function for multigrain fitting

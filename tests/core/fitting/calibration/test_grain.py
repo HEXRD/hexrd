@@ -100,7 +100,11 @@ def test_model(mock_obj, calibrator):
         'pick_xys': {'det1': [[10, 10, 0]]},
         'hkls': {'det1': [[1, 1, 1]]},
     }
-    calibrator.model()
+    mock_obj.return_value = {'det1': [np.array([[10.0, 10.0, 0.0]])]}
+    with patch.object(
+        calibrator, 'feasible_mask', return_value={'det1': np.array([True])}
+    ):
+        calibrator.model()
 
     mock_obj.assert_called_once()
     assert mock_obj.call_args[1].get('sim_only') is True
