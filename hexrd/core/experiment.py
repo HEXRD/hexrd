@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import field
 from typing import Optional, TYPE_CHECKING
@@ -21,7 +22,7 @@ import yaml
 _YamlLoader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 if TYPE_CHECKING:
-    from scipy.sparse import csr_array
+    from hexrd.core.imageseries.load.framecache import Frame
 
 from hexrd.core.material.material_data import Material
 from hexrd.core.extensions import transforms
@@ -179,23 +180,6 @@ def _parse_multiprocessing(spec) -> int:
                      f"got {spec!r}")
 
 
-def _frame_csr(data, row, col, shape, dtype) -> csr_array:
-    """CSR frame from COO triplets, skipping the COO sort when already canonical.
-
-    Frame caches are written row-major with unique pixels, so the flat indices
-    are strictly increasing and the CSR arrays can be assembled directly; the
-    result is identical to what the (data, (row, col)) constructor canonicalizes
-    to. Falls back to that constructor otherwise.
-    """
-    from scipy.sparse import csr_array
-
-    flat = row.astype(np.int64) * shape[1] + col
-    if flat.size == 0 or np.all(np.diff(flat) > 0):
-        indptr = np.searchsorted(row, np.arange(shape[0] + 1))
-        return csr_array((data, col, indptr), shape=shape, dtype=dtype)
-    return csr_array((data, (row, col)), shape=shape, dtype=dtype)
-
-
 def _pixel_chunks(frames, row_of_frame, max_pixels):
     """Pack streamed (pixel IDs, weights) into bounded float64 frame batches."""
     ids, values, counts = [], [], []
@@ -223,6 +207,16 @@ def _pixel_chunks(frames, row_of_frame, max_pixels):
         yield packed
 
 
+def _frame_pixels(frame: Frame) -> tuple[np.ndarray, np.ndarray]:
+    """Flatten a detector frame to pixel IDs and values for eta/omega binning."""
+    if isinstance(frame, np.ndarray):
+        ids = np.flatnonzero(frame)
+        return ids, frame.ravel()[ids]
+    ids = np.empty(frame.nnz, dtype=np.int64)
+    transforms._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
+    return ids, frame.data
+
+
 class ImageSeries:
     """A frame-cache (.npz) of sparse detector frames for one panel, with omegas.
 
@@ -236,11 +230,12 @@ class ImageSeries:
         self._filename = filename
         self._arrs = _NpzReader(filename, metadata_only=True)
         self._shape = tuple(self._arrs['shape'])
-        self._dtype = self._arrs['dtype'].tobytes().decode()
+        dtype = self._arrs['dtype']
+        self._dtype = str(dtype) if dtype.dtype.kind == 'U' else dtype.tobytes().decode()
         self._n_frames = int(self._arrs['nframes'])
         self._max_workers = max_workers
         self.omega = np.radians(self._arrs['omega'])   # (n_frames, 2): [start, stop]
-        self._images: list[csr_array] | None = None
+        self._images: list[Frame] | None = None
         self._lock = threading.Lock()
 
     def __getstate__(self) -> dict:
@@ -264,16 +259,24 @@ class ImageSeries:
     def dtype(self):
         return np.dtype(self._dtype)
 
+    def read_frame(self, index: int) -> Frame:
+        if self._images is not None:
+            return self._images[index]
+        from hexrd.core.imageseries.load.framecache import npz_frame
+
+        return npz_frame(self._arrs, index, self.shape, self.dtype)
+
+    def iter_frames(self) -> Iterator[Frame]:
+        if self._images is not None:
+            return iter(self._images)
+        return map(self.read_frame, range(len(self)))
+
     @property
-    def images(self) -> list[csr_array]:
+    def images(self) -> list[Frame]:
         with self._lock:
             if self._images is None:
-                arrs, shape, dtype = self._arrs, self._shape, self._dtype
-
-                def load_frames(lo: int, hi: int) -> list[csr_array]:
-                    return [_frame_csr(arrs[f'{i}_data'], arrs[f'{i}_row'],
-                                       arrs[f'{i}_col'], shape, dtype)
-                            for i in range(lo, hi)]
+                def load_frames(lo: int, hi: int) -> list[Frame]:
+                    return [self.read_frame(i) for i in range(lo, hi)]
 
                 n_workers = min(self._max_workers, 8, max(self._n_frames, 1))
                 bounds = np.linspace(0, self._n_frames, n_workers + 1).astype(int)
@@ -295,8 +298,8 @@ class ImageSeries:
             if np.any(np.diff(ids) <= 0):
                 # Coalesce before thresholding; promote integers to avoid overflow.
                 dtype = np.float64 if data.dtype.kind in 'iu' else data.dtype
-                frame = _frame_csr(data, row, col, self._shape, dtype).tocoo()
-                return frame.row.astype(np.int64)*self._shape[1]+frame.col, frame.data
+                from hexrd.core.imageseries.load.framecache import pixel_frame
+                return _frame_pixels(pixel_frame(data, row, col, self._shape, dtype))
             return ids, data
 
         workers = max(1, min(self._max_workers, 8))
@@ -313,8 +316,9 @@ class ImageSeries:
         return self._n_frames
 
     def __getitem__(self, key):
+        from hexrd.core.imageseries.load.framecache import dense
         if isinstance(key, tuple):
-            return self.images[key[0]][key[1:]].toarray()
+            return dense(self.images[key[0]][key[1:]])
         return self.images[key]
 
     @property
@@ -337,7 +341,7 @@ class RoiImageSeries:
         self._roi = roi
         self._shape = shape
         self.omega = parent.omega
-        self._images: list[csr_array] | None = None
+        self._images: list[Frame] | None = None
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -349,7 +353,7 @@ class RoiImageSeries:
         return frames[0].dtype if frames else self._parent.dtype
 
     @property
-    def images(self) -> list[csr_array]:
+    def images(self) -> list[Frame]:
         if self._images is None:
             r0, c0 = self._roi
             rows, cols = self._shape
@@ -358,28 +362,23 @@ class RoiImageSeries:
         return self._images
 
     def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
-        """Pack cropped pixels without retaining extra ROI frame copies."""
+        yield from _pixel_chunks(map(_frame_pixels, self.iter_frames()), row_of_frame, max_pixels)
+
+    def iter_frames(self) -> Iterator[Frame]:
+        """Read one cropped frame at a time, honoring already materialized images."""
+        if self._images is not None:
+            return iter(self._images)
         r0, c0 = self._roi
         rows, cols = self._shape
-
-        def pixels():
-            frames = self._images
-            if frames is None:
-                frames = (image[r0:r0 + rows, c0:c0 + cols]
-                          for image in self._parent.images)
-            for frame in frames:
-                ids = np.empty(frame.nnz, dtype=np.int64)
-                transforms._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
-                yield ids, frame.data
-
-        yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
+        return (image[r0:r0 + rows, c0:c0 + cols] for image in self._parent.iter_frames())
 
     def __len__(self):
         return len(self._parent)
 
     def __getitem__(self, key):
+        from hexrd.core.imageseries.load.framecache import dense
         if isinstance(key, tuple):
-            return self.images[key[0]][key[1:]].toarray()
+            return dense(self.images[key[0]][key[1:]])
         return self.images[key]
 
     @property

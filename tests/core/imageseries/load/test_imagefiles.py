@@ -35,6 +35,14 @@ class FakeFabioImage:
             self.classname = "IMGCLASS"
             self.nframes = 1
 
+    @property
+    def shape(self):
+        return self.data.shape
+
+    @property
+    def dtype(self):
+        return self.data.dtype
+
     def getframe(self, idx):
         arr = self.data[idx]
         return type("G", (), {"data": arr})
@@ -158,6 +166,7 @@ def test_FileInfo_properties_and_errors(tmp_path):
     assert info.filename == fname
     assert info.fabioclass == "IMGCLASS"
     assert info.nframes == 1
+    assert 'dat' not in vars(info)
     assert info.shape == info.dat.shape
     assert info.dtype == info.dat.dtype
 

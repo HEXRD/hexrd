@@ -9,6 +9,7 @@ example-data tests).
 """
 import os
 import pickle
+import zipfile
 from pathlib import Path
 
 import h5py
@@ -23,7 +24,6 @@ from hexrd.core.experiment import (
     Experiment,
     ImageSeries,
     Transform,
-    _frame_csr,
     _merge_config,
     _NpzReader,
     _parse_multiprocessing,
@@ -87,28 +87,31 @@ def test_beam_from_dict():
 
 
 def test_frame_csr_matches_scipy_constructor():
+    from hexrd.core.imageseries.load.framecache import pixel_frame
+
     shape = (4, 6)
     # canonical (row-major, unique) triplets: the fast path
     row = np.array([0, 0, 2, 3])
     col = np.array([1, 4, 0, 5])
     data = np.array([1.0, 2.0, 3.0, 4.0])
-    fast = _frame_csr(data, row, col, shape, np.float64)
+    fast = pixel_frame(data, row, col, shape, np.float64)
     ref = csr_array((data, (row, col)), shape=shape, dtype=np.float64)
     assert np.array_equal(fast.todense(), ref.todense())
 
     # unsorted triplets: must fall back and still be correct
     order = np.array([2, 0, 3, 1])
-    slow = _frame_csr(data[order], row[order], col[order], shape, np.float64)
+    slow = pixel_frame(data[order], row[order], col[order], shape, np.float64)
     assert np.array_equal(slow.todense(), ref.todense())
 
     # empty frame
-    empty = _frame_csr(np.array([]), np.array([], dtype=int),
+    empty = pixel_frame(np.array([]), np.array([], dtype=int),
                        np.array([], dtype=int), shape, np.float64)
     assert empty.nnz == 0 and empty.shape == shape
 
 
-@pytest.mark.parametrize('compressed', [True, False])
-def test_npz_reader_matches_np_load(tmp_path, compressed):
+@pytest.mark.parametrize('compression', [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED,
+                                         zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA])
+def test_npz_reader_matches_np_load(tmp_path, compression):
     arrays = {
         'ints': np.arange(12, dtype=np.uint16).reshape(3, 4),
         'floats': np.linspace(0, 1, 7),
@@ -116,7 +119,10 @@ def test_npz_reader_matches_np_load(tmp_path, compressed):
         'text': np.array(b'uint16'),
     }
     path = tmp_path / 'arrays.npz'
-    (np.savez_compressed if compressed else np.savez)(path, **arrays)
+    with zipfile.ZipFile(path, 'w', compression=compression) as archive:
+        for name, array in arrays.items():
+            with archive.open(name + '.npy', 'w') as member:
+                np.save(member, array)
 
     reader = _NpzReader(str(path))
     with np.load(path) as expected:

@@ -7,14 +7,14 @@ with the settings for find-orientations and fit-grains.
 import enum
 import os
 import threading
-from functools import lru_cache
+from functools import cached_property, lru_cache, partial
 from typing import Any, Literal, Optional
 
 import numpy as np
 from pydantic import Field, NonNegativeFloat, TypeAdapter, field_validator
 from pydantic.dataclasses import dataclass
 
-from hexrd.core.experiment import Beam, Experiment, ImageSeries, _pixel_chunks
+from hexrd.core.experiment import Beam, Experiment, ImageSeries, _frame_pixels, _pixel_chunks
 
 _FCH5_PARALLEL_MIN_PIXELS = 128 * 1024**2
 
@@ -28,7 +28,7 @@ def _fch5_file(filename):
 
 
 def _fch5_pixels(group, start, stop, shape, dtype, threshold):
-    from scipy.sparse import csr_array
+    from hexrd.core.imageseries.load.framecache import pixel_frame
 
     indices = group['indices'][int(start):int(stop)]
     data = group['data'][int(start):int(stop), 0].astype(dtype, copy=False)
@@ -40,8 +40,7 @@ def _fch5_pixels(group, start, stop, shape, dtype, threshold):
         ids += indices[:, 1]
         canonical = np.all(ids[1:] > ids[:-1])
     if not canonical:
-        frame = csr_array((data, (indices[:, 0], indices[:, 1])), shape=shape, dtype=dtype).tocoo()
-        ids, data = frame.row.astype(np.int64) * shape[1] + frame.col, frame.data
+        ids, data = _frame_pixels(pixel_frame(data, *indices.T, shape, dtype))
     if threshold is not None:
         data = data.astype(np.float64, copy=False)
         keep = ~(data < threshold)
@@ -60,16 +59,19 @@ class _AdapterImageSeries(ImageSeries):
     def __init__(self, panel, filename, fmt, args, max_workers=1):
         from hexrd.core import imageseries
 
-        self._initialize(panel, imageseries.open(filename, fmt, **args), max_workers)
+        self._open = partial(imageseries.open, filename, fmt, **args)
+        self._initialize(panel, self._open(), max_workers)
 
     def _initialize(self, panel, series, max_workers):
         from hexrd.core.imageseries.omega import OmegaImageSeries
+        from hexrd.core.imageseries.process import ProcessedImageSeries
 
-        while isinstance(series, OmegaImageSeries):
+        while type(series) is OmegaImageSeries:
             series = series._adapter
+        if type(series) is ProcessedImageSeries:
+            from ._images import lazy_images
+            series = lazy_images(series)
         self._series = series
-        self._shape = tuple(self._series.shape)
-        self._dtype = self._series.dtype
         self._max_workers = max_workers
         self.panel = panel if panel is not None else self._series.metadata.get('panel')
         self.omega = np.radians(self._series.metadata['omega'])
@@ -77,19 +79,24 @@ class _AdapterImageSeries(ImageSeries):
         self._images = None
         self._lock = threading.Lock()
 
+    @cached_property
+    def shape(self) -> tuple[int, int]:
+        return tuple(self._series.shape)
+
+    @cached_property
+    def dtype(self) -> np.dtype:
+        return np.dtype(self._series.dtype)
+
     def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
-        from scipy.sparse import csr_array
-        from hexrd.core.imageseries.imageseriesabc import ImageSeriesABC
+        from hexrd.core.imageseries import ImageSeries as RegisteredImages
         from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
-        from hexrd.core.imageseries.process import ProcessedImageSeries
-        from hexrd.core.extensions import transforms as native
         from hexrd.hedm._progress import activity, check_cancelled
 
         if isinstance(self._series, ImageSeries):
             yield from self._series.pixel_chunks(row_of_frame, max_pixels, threshold)
             return
-        adapter = getattr(self._series, '_adapter', None)
-        if isinstance(adapter, FrameCacheImageSeriesAdapter) and adapter._style == 'fch5':
+        adapter = self._series._adapter if type(self._series) is RegisteredImages else None
+        if type(adapter) is FrameCacheImageSeriesAdapter and adapter._style == 'fch5':
             import multiprocessing as mp
             import psutil
 
@@ -128,39 +135,25 @@ class _AdapterImageSeries(ImageSeries):
                 yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
             return
 
-        def sparse_frame(series: ImageSeriesABC, i: int) -> csr_array:
-            if isinstance(series, ProcessedImageSeries):
-                if any(k != series.RECT or series._opdict[k] != series._rectangle
-                       for k, _ in series.oplist):
-                    return csr_array(series[i])
-                frame = sparse_frame(series._imser, series._get_index(i))
-                for _, region in series.oplist:
-                    frame = series._rectangle(frame, region)
-                return frame
-            if hasattr(series, '_adapter'):
-                return sparse_frame(series._adapter, i)
-            if isinstance(series, FrameCacheImageSeriesAdapter):
-                series._load_framelist_if_needed()
-                return series._framelist[i]
-            return csr_array(series[i])
-
         def pixels():
-            for i in range(len(self)):
+            for frame in self.iter_frames():
                 check_cancelled()
-                frame = sparse_frame(self._series, i)
-                ids = np.empty(frame.nnz, dtype=np.int64)
-                native._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
-                yield ids, frame.data
+                yield _frame_pixels(frame)
 
         yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
+
+    def iter_frames(self):
+        from ._images import lazy_images
+
+        return iter(lazy_images(self)) if self._images is None else iter(self._images)
 
     @property
     def images(self):
         with self._lock:
             if self._images is None:
-                from scipy.sparse import csr_array
+                from hexrd.core.imageseries.load.framecache import as_sparse
 
-                self._images = [csr_array(self._series[i]) for i in range(len(self))]
+                self._images = [as_sparse(self._series[i]) for i in range(len(self))]
         return self._images
 
     @property
@@ -390,9 +383,9 @@ class FitGrainsTolerance:
 
 @dataclass(frozen=True, config={'allow_inf_nan': False})
 class ImageCache:
-    """FCH5 read mode and total cache budget in MiB across fit workers and panels."""
+    """Detector read mode and total cache budget in MiB across fit workers and panels."""
     mode: Literal['lazy', 'eager'] = 'lazy'
-    max_size_mb: NonNegativeFloat = 1024.
+    max_size_mb: NonNegativeFloat = 8192.0
 
 
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})

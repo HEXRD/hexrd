@@ -21,7 +21,7 @@ class OmegaImageSeries(ImageSeries):
         """This class is initialized with an existing imageseries"""
         # check for omega metadata
         if 'omega' in ims.metadata:
-            self._omega: NDArray[np.float64] = ims.metadata['omega']
+            self._omega: NDArray[np.float64] = np.asanyarray(ims.metadata['omega'])
             if len(ims) != self._omega.shape[0]:
                 msg = 'omega array mismatch: array has %s frames, expecting %s'
                 msg = msg % (self._omega.shape[0], len(ims))

@@ -2,7 +2,7 @@
 import os
 import logging
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from contextvars import copy_context
 from typing import Callable, Optional
 
@@ -272,18 +272,6 @@ def _resolve_active_rings(active_hkls: Optional[np.ndarray],
     return rings
 
 
-@contextmanager
-def _temporary_roi_cache(series):
-    """Release parent frames loaded for map building; preserve preloaded frames."""
-    parents = {id(ims._parent): ims._parent for ims in series if isinstance(ims, RoiImageSeries)}
-    unloaded = [parent for parent in parents.values() if parent._images is None]
-    try:
-        yield
-    finally:
-        for parent in unloaded:
-            parent._images = None
-
-
 def build_eta_omega_maps(experiment: HedmExperiment,
                          plane_data: PlaneData) -> EtaOmegaMaps:
     """Bin streamed detector frames into per-ring eta-omega intensity maps.
@@ -327,9 +315,8 @@ def build_eta_omega_maps(experiment: HedmExperiment,
     panel_order = {name: i for i, name in enumerate(experiment.detectors)}
     active.sort(key=lambda ims: panel_order[ims.panel])
 
-    with (_temporary_roi_cache(active),
-          progress_bar(total=sum(map(len, active)), desc='Building eta/omega maps',
-                       unit='frames', disable=None) as progress):
+    with progress_bar(total=sum(map(len, active)), desc='Building eta/omega maps',
+                      unit='frames', disable=None) as progress:
         for ims, (eta_bin, ring_masks, coverage, histograms) in _iter_panel_bins(
                 experiment, active, two_theta_ranges, eta_edges):
             activity(f'Binning frames from {ims.panel}')

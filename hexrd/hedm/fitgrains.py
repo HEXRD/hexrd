@@ -7,7 +7,6 @@ Created on Wed Mar 22 19:04:10 2017
 """
 import os
 import logging
-import multiprocessing
 import numpy as np
 import timeit
 import warnings
@@ -17,7 +16,7 @@ from collections import defaultdict
 from hexrd.core import constants
 from hexrd.core import instrument
 from hexrd.core import rotations
-from ._lazy_fch5 import FitFrameCache, lazy_fit_images
+from ._images import LazyImages, lazy_images
 from .fitting import fitGrain, objFuncFitGrain, gFlag_ref
 
 logger = logging.getLogger(__name__)
@@ -386,9 +385,9 @@ def fit_grains(
 
     operates on a single HEDM config block
 
-    File-backed FCH5 images are read on demand. Set ``fit_grains.image_cache.mode``
-    to ``eager`` to preload them. The ``max_size_mb`` setting budgets cache memory
-    across fit workers and detector panels.
+    Detector images are read on demand. Set ``fit_grains.image_cache.mode``
+    to ``eager`` to preload them. The default ``max_size_mb`` is 8192 MiB,
+    shared across fit workers and detector panels.
 
     The `check_if_canceled_func` has the following signature:
 
@@ -411,99 +410,63 @@ def fit_grains(
             raise ValueError(f'Requested grain IDs not found: {sorted(missing_ids)}')
         grains_table = grains_table[np.isin(grains_table[:, 0], ids_to_refine)]
 
-    # grab imageseries dict
+    nproc = min(experiment.max_workers, len(grains_table))
+    if not nproc:
+        return ([], {}) if return_pull_spots_data else []
+    settings = experiment.fit_grains
     imsd = experiment.image_series
-    ncpus = experiment.max_workers
-    nproc = min(ncpus, len(grains_table))
-    cache = getattr(experiment.fit_grains, 'image_cache', None)
-    if cache and cache.mode == 'lazy' and nproc and imsd:
+    cache = getattr(settings, 'image_cache', None)
+    if cache and cache.mode == 'lazy':
         budget = int(cache.max_size_mb * 1024**2) // (nproc * len(imsd))
-        imsd = {name: lazy_fit_images(series, budget) for name, series in imsd.items()}
-
-    # grab instrument
-    instr = experiment.instrument
-
-    # grab eta ranges and ome_period
-    eta_ranges = experiment.eta_ranges
-
-    # handle omega period
-    # !!! we assume all detector ims have the same ome ranges, so any will do!
-    oims = next(iter(imsd.values()))
-    ome_period = np.radians(oims.omega[0, 0] + np.r_[0.0, 360.0])
-
-    # threshold for fitting
-    threshold = experiment.fit_grains.threshold
+        imsd = {panel: lazy_images(series, budget) for panel, series in imsd.items()}
 
     if material is None:
         material = experiment.get_active_material()
-
-    spots_filename = SPOTS_OUT_FILE if write_spots_files else None
+    # All detectors share the oscillation period.
+    omega_start = next(iter(imsd.values())).omega[0, 0]
     params = dict(
         plane_data=material._material.planeData,
-        instrument=instr,
+        instrument=experiment.instrument,
         imgser_dict=imsd,
-        tth_tol=experiment.fit_grains.tolerance.tth,
-        eta_tol=experiment.fit_grains.tolerance.eta,
-        ome_tol=experiment.fit_grains.tolerance.omega,
-        npdiv=experiment.fit_grains.npdiv,
-        refit=experiment.fit_grains.refit,
-        threshold=threshold,
-        eta_ranges=eta_ranges,
-        ome_period=ome_period,
+        tth_tol=settings.tolerance.tth,
+        eta_tol=settings.tolerance.eta,
+        ome_tol=settings.tolerance.omega,
+        npdiv=settings.npdiv,
+        refit=settings.refit,
+        threshold=settings.threshold,
+        eta_ranges=experiment.eta_ranges,
+        ome_period=np.radians(omega_start + np.r_[0., 360.]),
         analysis_dirname=experiment.analysis_dir,
-        spots_filename=spots_filename,
+        spots_filename=SPOTS_OUT_FILE if write_spots_files else None,
         return_pull_spots_data=return_pull_spots_data,
     )
 
-    # =====================================================================
-    # EXECUTE MP FIT
-    # =====================================================================
-
-    # DO FIT!
-    if (len(grains_table) == 1 or ncpus == 1) and not check_if_canceled_func:
+    start = timeit.default_timer()
+    if nproc == 1 and not check_if_canceled_func:
         logger.info("\tstarting serial fit")
-        start = timeit.default_timer()
         fit_grain_FF_init(params)
         try:
             fit_results = list(map(fit_grain_FF_reduced, grains_table))
         finally:
             fit_grain_FF_cleanup()
-        elapsed = timeit.default_timer() - start
     else:
-        chunksize = max(1, len(grains_table) // ncpus)
-
         if constants.mp_context.get_start_method() == 'fork':
-            # Share eager frames through fork. Lazy FCH5 workers open their own files.
+            # Only eager series need to preload frames for sharing through fork.
             for ims in imsd.values():
-                if not isinstance(getattr(ims, '_adapter', None), FitFrameCache):
+                if not isinstance(getattr(ims, '_adapter', None), LazyImages):
                     ims[0]
 
-        logger.info(
-            "\tstarting fit on %d processes with chunksize %d", nproc, chunksize
-        )
-        start = timeit.default_timer()
-        pool = constants.mp_context.Pool(nproc, fit_grain_FF_init, (params,))
-        try:
-            async_result = pool.map_async(
-                fit_grain_FF_reduced,
-                grains_table,
-                chunksize=chunksize,
-            )
-            while not async_result.ready():
+        chunksize = max(1, len(grains_table) // nproc)
+        logger.info("\tstarting fit on %d processes with chunksize %d", nproc, chunksize)
+        with constants.mp_context.Pool(nproc, fit_grain_FF_init, (params,)) as pool:
+            pending = pool.map_async(fit_grain_FF_reduced, grains_table, chunksize)
+            while not pending.ready():
                 if check_if_canceled_func and check_if_canceled_func():
                     logger.info('Fit grains canceled.')
-                    # Perform an early return if we need to cancel.
                     return None
-
-                async_result.wait(0.25)
-
-            fit_results = async_result.get()
-            pool.close()
-        finally:
-            pool.terminate()
-            pool.join()
-        elapsed = timeit.default_timer() - start
-    logger.info("fitting took %f seconds", elapsed)
+                pending.wait(0.25)
+            fit_results = pending.get()
+    logger.info("fitting took %f seconds", timeit.default_timer() - start)
     if return_pull_spots_data:
         spots_data = {result[0]: result[4] for result in fit_results}
         fit_results = [result[:4] for result in fit_results]

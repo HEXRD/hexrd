@@ -1,12 +1,13 @@
 """Adapter class for raw image reader"""
 
 import os
-import threading
+from functools import cached_property
 
 import numpy as np
 import yaml
 
 from . import ImageSeriesAdapter
+from .metadata import yamlmeta
 from ..imageseriesiter import ImageSeriesIterator
 
 
@@ -22,7 +23,6 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
     format = 'raw-image'
 
     def __init__(self, fname, **kwargs):
-        self.fname = fname
         with open(fname, "r") as f:
             y = yaml.safe_load(f)
 
@@ -31,14 +31,10 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
         self._shape = tuple((int(si) for si in y['shape'].split()))
         self._frame_size = self._shape[0] * self._shape[1]
         self._frame_bytes = self._frame_size * self.dtype.itemsize
-        self._frame_read_lock = threading.Lock()
         self.skipbytes = y['skip']
         self._len = self._get_length()
-        self._meta = dict()
+        self._meta = yamlmeta(y.get('meta', {}), path=fname)
         self.kwargs = kwargs
-
-        # Open file for reading.
-        self.f = open(self.fname, "r")
 
     def _get_dtype(self, scalar):
         numtype = scalar['type']
@@ -56,9 +52,8 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
     def _get_length(self):
         """Read file and determine length"""
         nbytes = os.path.getsize(self.fname)
-        if nbytes % self._frame_bytes == self.skipbytes:
-            nframes = (nbytes - self.skipbytes) // self._frame_bytes
-        else:
+        nframes, remainder = divmod(nbytes - self.skipbytes, self._frame_bytes)
+        if self.skipbytes < 0 or nframes < 0 or remainder:
             msg = (
                 f"Total number of bytes ({nbytes}) does not work with "
                 f"skipbytes ({self.skipbytes}) and "
@@ -111,20 +106,18 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
     def __iter__(self):
         return ImageSeriesIterator(self)
 
-    def __getitem__(self, key):
-        if not isinstance(key, int):
-            # FIXME: we do not yet support fancy indexing here.
-            # Fully expand the array then apply the fancy indexing.
-            return self[key[0]][tuple(key[1:])]
+    @cached_property
+    def _data(self) -> np.memmap:
+        return np.memmap(self.fname, mode='r')
 
-        count = key * self._frame_bytes + self.skipbytes
+    def __getstate__(self) -> dict:
+        return {k: v for k, v in vars(self).items() if k != '_data'}
 
-        # Ensure reading a frame the file is thread-safe
-        with self._frame_read_lock:
-            self.f.seek(count, 0)
-            frame = np.fromfile(self.f, self.dtype, count=self._frame_size)
-
-        return frame.reshape(self.shape)
+    def __getitem__(self, key: int | tuple) -> np.ndarray | np.generic:
+        index, pixels = (key[0], tuple(key[1:])) if isinstance(key, (tuple, list)) else (key, ())
+        offset = self.skipbytes + range(len(self))[index] * self._frame_bytes
+        frame = np.ndarray(self.shape, self.dtype, buffer=self._data, offset=offset)
+        return frame[pixels].copy()
 
     @property
     def shape(self):
