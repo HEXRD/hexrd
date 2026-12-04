@@ -155,10 +155,15 @@ class Coating(AbstractLayer):
 
 class Phosphor(AbstractLayer):
 
-    def __init__(self, **abstractlayer_kwargs):
+    def __init__(
+        self,
+        readout_length: float | None = None,
+        pre_U0: float | None = None,
+        **abstractlayer_kwargs,
+    ):
         super().__init__(**abstractlayer_kwargs)
-        self._readout_length = abstractlayer_kwargs['readout_length']
-        self._pre_U0 = abstractlayer_kwargs['pre_U0']
+        self._readout_length = readout_length
+        self._pre_U0 = pre_U0
 
     @property
     def attributes_to_serialize(self):
