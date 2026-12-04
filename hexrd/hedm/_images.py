@@ -4,6 +4,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from copy import copy
 from functools import cached_property, lru_cache, partial
+from types import MethodType
 from typing import Any, TypeAlias, overload
 
 import h5py
@@ -244,11 +245,11 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
     if type(source) is ProcessedImageSeries:
         processed = copy(source)
         processed._imser = lazy_images(source._imser)
-        # Built-in operations are bound methods. Keep their reader process-local too.
+        # A method bound to the original series would also pickle its open file.
         processed._opdict = source._opdict.copy()
         for key, op in source._opdict.items():
-            if getattr(op, '__self__', None) is source:
-                processed._opdict[key] = op.__get__(processed)
+            if isinstance(op, MethodType) and op.__self__ is source:
+                processed._opdict[key] = MethodType(op.__func__, processed)
         source = processed
     if type(source) is FrameCacheImageSeriesAdapter:
         if source._framelist_was_loaded:

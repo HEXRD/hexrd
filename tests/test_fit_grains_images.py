@@ -112,14 +112,16 @@ def test_fit_fch5_preserves_borrowed_and_processed_inputs(
             patch.setattr(imageseries, 'open', lambda *a, **kw: pytest.fail('reopened borrowed file'))
             assert lazy[1, 0, 4] == 7
         assert pickle.loads(pickle.dumps(lazy))[1, 0, 4] == 7
-        processed = OmegaImageSeries(imageseries.process.ProcessedImageSeries(
-            source, [('rectangle', ((0, 3), (1, 5))), ('flip', 'v'), ('add', 3)],
-            frame_list=[1, 2]))
+        ops = [('rectangle', ((0, 3), (1, 5))), ('flip', 'v'), ('add', 3), ('scale', 2)]
+        frames = imageseries.process.ProcessedImageSeries(source, ops, frame_list=[1, 2])
+        frames.addop('scale', np.multiply)
+        processed = OmegaImageSeries(frames)
         lazy = lazy_images(processed, 1024)
-        actual = pickle.loads(pickle.dumps(lazy))[0]
+        worker_input = pickle.dumps(lazy)
         assert group.id.valid and not source._adapter._framelist_was_loaded
-        np.testing.assert_array_equal(actual, processed[0])
+        expected = processed[0]
         np.testing.assert_array_equal(lazy.omega, processed.omega)
+    np.testing.assert_array_equal(pickle.loads(worker_input)[0], expected)
 
 
 def _sample_fit_pixel(grain: np.ndarray) -> tuple[float, int | None]:
