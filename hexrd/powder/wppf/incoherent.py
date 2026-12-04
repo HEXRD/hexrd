@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 
 from hexrd.core.material import Material
@@ -21,6 +23,11 @@ Q_MAX_COMPTON_TABLE = 4.0 * np.pi * 7.0
 # the 180 is there because 2theta is in degrees. Same factor as in the TDS
 # module.
 SUM_RULE_FACTOR = 16.0 * np.pi**2 / 180.0
+
+# "computed" uses the tabulated S(Q) and the composition of the material.
+# "experimental" uses a measured incoherent intensity on a 2theta grid, read
+# from a file and added to the pattern as is.
+INCOHERENT_MODEL_TYPES = ['computed', 'experimental']
 
 MaterialType = Material | Material_LeBail | Material_Rietveld
 
@@ -91,6 +98,10 @@ class Incoherent_material:
         scale * pf/V^2 * (1 + Ph cos^2 2theta), as done for the TDS in
         WPPF, puts it on the scale of the Bragg intensities.
 
+        For the "experimental" model type it is instead the measured
+        intensity interpolated onto tth, with no scaling. WPPF adds it to
+        the pattern as is.
+
     Attributes
     ----------
     material : Material, Material_LeBail or Material_Rietveld
@@ -106,6 +117,15 @@ class Incoherent_material:
         element symbol --> atoms per unit cell. Overrides the composition
         from the material. Required for a Material_LeBail read directly
         from a material file, since that has no atom information.
+
+    model_type : str
+        "computed" (default) or "experimental".
+
+    model_data : numpy.ndarray, optional
+        required for the "experimental" model type. n x 2 array of
+        2theta (degrees) and incoherent intensity in observed intensity
+        units. It is linearly interpolated onto tth; the intensity is zero
+        outside the 2theta range of the data.
     '''
 
     def __init__(
@@ -114,14 +134,25 @@ class Incoherent_material:
         wavelength: float | None = None,
         tth: np.ndarray | None = None,
         composition: dict[str, float] | None = None,
+        model_type: str = 'computed',
+        model_data: np.ndarray | None = None,
     ):
         self.mat = material
         self._wavelength = wavelength
         self._composition = composition
+        self.model_type = model_type
+        self.model_data = model_data
         self.validate()
         self.tth = tth
 
     def validate(self):
+        if self.model_type not in INCOHERENT_MODEL_TYPES:
+            msg = (
+                f'unknown incoherent model type "{self.model_type}". '
+                f'Allowed types are {INCOHERENT_MODEL_TYPES}'
+            )
+            raise ValueError(msg)
+
         if self.mat is None:
             msg = 'material has to be specified for incoherent scattering'
             raise ValueError(msg)
@@ -129,6 +160,16 @@ class Incoherent_material:
         if self._wavelength is None:
             msg = 'wavelength has to be specified for incoherent scattering'
             raise ValueError(msg)
+
+        if self.model_type == 'experimental':
+            if self.model_data is None:
+                msg = (
+                    'model_data (n x 2 array of 2theta and intensity) has to be '
+                    'specified for the experimental incoherent model'
+                )
+                raise ValueError(msg)
+            # the measured data does not need the composition
+            return
 
         if self.composition is None:
             msg = (
@@ -158,9 +199,42 @@ class Incoherent_material:
         # S(Q) depends only on Q, so it is cached until tth changes
         self._sinc_cache = {}
 
+        if self.model_type == 'experimental':
+            tmin, tmax = self.model_data[0, 0], self.model_data[-1, 0]
+            if self._tth.min() < tmin or self._tth.max() > tmax:
+                msg = (
+                    f'2theta range of the pattern for {self.mat.name} '
+                    f'({self._tth.min():.3f}-{self._tth.max():.3f} deg) goes '
+                    'beyond the experimental incoherent data '
+                    f'({tmin:.3f}-{tmax:.3f} deg). The incoherent intensity '
+                    'is zero outside the range of the data.'
+                )
+                warnings.warn(msg)
+
     @property
     def q(self) -> np.ndarray:
         return self._q
+
+    @property
+    def model_data(self) -> np.ndarray | None:
+        return self._model_data
+
+    @model_data.setter
+    def model_data(self, data: np.ndarray | None):
+        if data is None:
+            self._model_data = None
+            return
+
+        data = np.asarray(data, dtype=np.float64)
+        if data.ndim != 2 or data.shape[1] != 2:
+            msg = (
+                'model_data for the experimental incoherent model has to be '
+                f'an n x 2 array of 2theta and intensity, got shape {data.shape}'
+            )
+            raise ValueError(msg)
+
+        # np.interp needs increasing 2theta
+        self._model_data = data[np.argsort(data[:, 0])]
 
     @property
     def composition(self) -> dict[str, float]:
@@ -201,9 +275,21 @@ class Incoherent_material:
         the volume is read from the material on every call, so refined
         lattice parameters are picked up. V and lambda are both converted
         to Angstrom units.
+
+        for the experimental model type this is the measured intensity
+        interpolated onto the current tth, with nothing else applied.
         """
+        if self.model_type == 'experimental':
+            return np.interp(
+                self.tth,
+                self.model_data[:, 0],
+                self.model_data[:, 1],
+                left=0.0,
+                right=0.0,
+            )
+
         vol = get_volume(self.mat) * 1e3  # nm^3 --> A^3
-        pre = vol / self.wavelength**3 * SUM_RULE_FACTOR
+        pre = (vol / self.wavelength**3) * SUM_RULE_FACTOR
         return pre * self.intensity_per_cell
 
 
@@ -224,6 +310,15 @@ class Incoherent:
     composition : dict, optional
         phase name --> {element symbol: atoms per unit cell}. Overrides the
         composition from the material for the phases listed.
+
+    model_type : dict, optional
+        phase name --> "computed" or "experimental". Phases not listed use
+        "computed".
+
+    model_data : dict, optional
+        phase name --> n x 2 array of 2theta (degrees) and intensity, for
+        the phases with the "experimental" model type. The same data is used
+        for every wavelength.
     '''
 
     def __init__(
@@ -231,9 +326,13 @@ class Incoherent:
         phases: Phases_Rietveld | Phases_LeBail | None = None,
         tth: np.ndarray | None = None,
         composition: dict[str, dict[str, float]] | None = None,
+        model_type: dict[str, str] | None = None,
+        model_data: dict[str, np.ndarray] | None = None,
     ):
         self.tth = tth
         self.composition = {} if composition is None else composition
+        self.model_type = {} if model_type is None else model_type
+        self.model_data = {} if model_data is None else model_data
         self.incoherent_models = {}
         self.phases = phases
 
@@ -258,4 +357,6 @@ class Incoherent:
                     wavelength=10 * lam[0].getVal("nm"),
                     tth=self.tth,
                     composition=self.composition.get(pname),
+                    model_type=self.model_type.get(pname, 'computed'),
+                    model_data=self.model_data.get(pname),
                 )

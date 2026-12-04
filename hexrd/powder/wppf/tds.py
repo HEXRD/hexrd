@@ -265,7 +265,7 @@ class TDS_material:
         # (16 * np.pi**2 / 180) factor from sum rule or Parseval's theorem
         # this prefactor is needed for intensity conservation. the 180
         # arises because everything is computed in 2theta in degree units
-        pre = self.mat.vol / self.mat.wavelength**3 * (16 * np.pi**2 / 180)
+        pre = (self.mat.vol / self.mat.wavelength**3) * (16 * np.pi**2 / 180)
 
         return pre * thermal_diffuse
 

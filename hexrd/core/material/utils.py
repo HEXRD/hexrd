@@ -260,7 +260,7 @@ def calculate_incoherent_scattering_factor(
     interp = interp1d(
         compton_table[:, 0],
         compton_table[:, 1],
-        kind='cubic',
+        kind='linear',
     )
     return interp(Q)
 
