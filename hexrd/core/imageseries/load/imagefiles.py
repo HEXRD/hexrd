@@ -2,6 +2,7 @@
 
 import glob
 import os
+from functools import cached_property
 
 import numpy as np
 import fabio
@@ -220,7 +221,8 @@ number of files: %s
         """indicates whether all files are single frames"""
         return self._singleframes
 
-    def _load_data(self, filename, frame=None):
+    @staticmethod
+    def _load_data(filename, frame=None):
         """Load data from a file, including processing if needed"""
         with fabio.open(filename) as img:
             if frame is None:
@@ -242,7 +244,9 @@ class FileInfo(object):
         with fabio.open(filename) as img:
             self._fabioclass = img.classname
             self._imgframes = img.nframes
-            self.dat = _process_data(filename, img.data)
+            self.shape = img.shape
+            # GEL conversion changes the dtype. A zero-sized array needs no pixels.
+            self.dtype = _process_data(filename, np.empty((0, 0), dtype=img.dtype)).dtype
 
         d = kwargs.copy()
         self._empty = d.pop('empty', 0)
@@ -274,13 +278,9 @@ fabio class: %s
     def empty(self):
         return self._empty
 
-    @property
-    def shape(self):
-        return self.dat.shape
-
-    @property
-    def dtype(self):
-        return self.dat.dtype
+    @cached_property
+    def dat(self) -> np.ndarray:
+        return ImageFilesImageSeriesAdapter._load_data(self.filename)
 
     @property
     def fabioclass(self):

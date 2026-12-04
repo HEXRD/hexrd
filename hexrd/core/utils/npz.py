@@ -94,7 +94,7 @@ class _NpzReader:
             raw = zlib.decompress(raw, wbits=-15)
         elif method != zipfile.ZIP_STORED:
             # Preserve np.load compatibility for less common ZIP codecs.
-            with zipfile.ZipFile(io.BytesIO(self._buf)) as archive:
+            with zipfile.ZipFile(self._filename) as archive:
                 raw = archive.read(name + '.npy')
         if zlib.crc32(raw) & 0xffffffff != crc:
             raise zipfile.BadZipFile(f'Bad CRC-32 for {name}.npy')

@@ -9,5 +9,6 @@ Contents:
 
    cake-data
    calibration-fit-report
+   fit-grains-images
    transforms
    GrainData

@@ -7,6 +7,7 @@ import numpy as np
 import yaml
 
 from . import ImageSeriesAdapter
+from .metadata import yamlmeta
 from ..imageseriesiter import ImageSeriesIterator
 
 
@@ -22,7 +23,7 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
     format = 'raw-image'
 
     def __init__(self, fname, **kwargs):
-        self.fname = fname
+        self._descriptor = fname
         with open(fname, "r") as f:
             y = yaml.safe_load(f)
 
@@ -34,7 +35,7 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
         self._frame_read_lock = threading.Lock()
         self.skipbytes = y['skip']
         self._len = self._get_length()
-        self._meta = dict()
+        self._meta = yamlmeta(y.get('meta', {}), path=fname)
         self.kwargs = kwargs
 
         # Open file for reading.

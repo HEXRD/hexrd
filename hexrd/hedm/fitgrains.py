@@ -385,6 +385,10 @@ def fit_grains(
 
     operates on a single HEDM config block
 
+    By default, detector frames are read on demand. The fit_grains.image_cache
+    budget (max_size_mb, default 8192 MiB) is shared across panels and workers.
+    Set mode to "eager" to preload the images.
+
     The `check_if_canceled_func` has the following signature:
 
         check_if_canceled_func() -> bool
@@ -408,6 +412,14 @@ def fit_grains(
 
     # grab imageseries dict
     imsd = experiment.image_series
+    cache = getattr(experiment.fit_grains, 'image_cache', None)
+    lazy = cache is not None and cache.mode == 'lazy'
+    if lazy:
+        from ._images import lazy_images
+
+        workers = max(1, min(experiment.max_workers, len(grains_table)))
+        budget = int(cache.max_size_mb * 1024**2) // (workers * len(imsd))
+        imsd = {panel: lazy_images(series, budget) for panel, series in imsd.items()}
 
     # grab instrument
     instr = experiment.instrument
@@ -456,14 +468,16 @@ def fit_grains(
         logger.info("\tstarting serial fit")
         start = timeit.default_timer()
         fit_grain_FF_init(params)
-        fit_results = list(map(fit_grain_FF_reduced, grains_table))
-        fit_grain_FF_cleanup()
+        try:
+            fit_results = list(map(fit_grain_FF_reduced, grains_table))
+        finally:
+            fit_grain_FF_cleanup()
         elapsed = timeit.default_timer() - start
     else:
         nproc = min(ncpus, len(grains_table))
         chunksize = max(1, len(grains_table) // ncpus)
 
-        if constants.mp_context.get_start_method() == 'fork':
+        if not lazy and constants.mp_context.get_start_method() == 'fork':
             # For frame cache, we need to load in all of the data up-front
             # so it can use fork multiprocessing to share with the other
             # processes. Otherwise, every process will load in the data on

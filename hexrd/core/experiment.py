@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import threading
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import field
 from typing import Optional, TYPE_CHECKING
@@ -196,6 +197,41 @@ def _frame_csr(data, row, col, shape, dtype) -> csr_array:
     return csr_array((data, (row, col)), shape=shape, dtype=dtype)
 
 
+def _supports_csr(dtype: np.dtype) -> bool:
+    return dtype.isnative and dtype.kind in 'biufc' and dtype != np.float16
+
+
+def _cache_frame(data: np.ndarray, row: np.ndarray, col: np.ndarray,
+                 shape: tuple[int, int], dtype: np.dtype) -> csr_array | np.ndarray:
+    """Decode only the selected pixels, retaining dtypes SciPy cannot represent."""
+    if row.size and (row.min() < 0 or row.max() >= shape[0]
+                     or col.min() < 0 or col.max() >= shape[1]):
+        raise ValueError('frame-cache pixel index is out of bounds')
+    # Older caches sometimes store their pixel coordinates as floats.
+    if row.dtype.kind not in 'iu' or col.dtype.kind not in 'iu':
+        row, col = row.astype(np.intp), col.astype(np.intp)
+    if _supports_csr(np.dtype(dtype)):
+        return _frame_csr(data, row, col, shape, dtype)
+    frame = np.zeros(shape, dtype=dtype)
+    np.add.at(frame, (row, col), data)
+    return frame
+
+
+def _npz_frame(archive: _NpzReader, index: int, shape: tuple[int, int],
+               dtype: np.dtype) -> csr_array | np.ndarray:
+    return _cache_frame(archive[f'{index}_data'], archive[f'{index}_row'],
+                        archive[f'{index}_col'], shape, dtype)
+
+
+def _frame_pixels(frame: csr_array | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(frame, np.ndarray):
+        ids = np.flatnonzero(frame)
+        return ids, frame.ravel()[ids]
+    ids = np.empty(frame.nnz, dtype=np.int64)
+    transforms._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
+    return ids, frame.data
+
+
 def _pixel_chunks(frames, row_of_frame, max_pixels):
     """Pack streamed (pixel IDs, weights) into bounded float64 frame batches."""
     ids, values, counts = [], [], []
@@ -226,9 +262,8 @@ def _pixel_chunks(frames, row_of_frame, max_pixels):
 class ImageSeries:
     """A frame-cache (.npz) of sparse detector frames for one panel, with omegas.
 
-    Construction only indexes the file; the frames themselves are decompressed
-    on first access to ``images``, so runs that never look at the frames (e.g.
-    with cached eta-omega maps) never pay for them.
+    Construction reads metadata. ``iter_frames()`` decodes frames individually,
+    and ``images`` materializes the complete series.
     """
 
     def __init__(self, panel: str, filename: str, max_workers: int = 8):
@@ -236,7 +271,8 @@ class ImageSeries:
         self._filename = filename
         self._arrs = _NpzReader(filename, metadata_only=True)
         self._shape = tuple(self._arrs['shape'])
-        self._dtype = self._arrs['dtype'].tobytes().decode()
+        dtype = self._arrs['dtype']
+        self._dtype = str(dtype) if dtype.dtype.kind == 'U' else dtype.tobytes().decode()
         self._n_frames = int(self._arrs['nframes'])
         self._max_workers = max_workers
         self.omega = np.radians(self._arrs['omega'])   # (n_frames, 2): [start, stop]
@@ -263,6 +299,12 @@ class ImageSeries:
     @property
     def dtype(self):
         return np.dtype(self._dtype)
+
+    def iter_frames(self) -> Iterator[csr_array | np.ndarray]:
+        """Yield detector frames in acquisition order, decoding each as needed."""
+        if self._images is not None:
+            return iter(self._images)
+        return (_npz_frame(self._arrs, i, self.shape, self.dtype) for i in range(len(self)))
 
     @property
     def images(self) -> list[csr_array]:
@@ -295,8 +337,7 @@ class ImageSeries:
             if np.any(np.diff(ids) <= 0):
                 # Coalesce before thresholding; promote integers to avoid overflow.
                 dtype = np.float64 if data.dtype.kind in 'iu' else data.dtype
-                frame = _frame_csr(data, row, col, self._shape, dtype).tocoo()
-                return frame.row.astype(np.int64)*self._shape[1]+frame.col, frame.data
+                return _frame_pixels(_cache_frame(data, row, col, self._shape, dtype))
             return ids, data
 
         workers = max(1, min(self._max_workers, 8))
@@ -359,20 +400,15 @@ class RoiImageSeries:
 
     def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
         """Pack cropped pixels without retaining extra ROI frame copies."""
+        yield from _pixel_chunks(map(_frame_pixels, self.iter_frames()), row_of_frame, max_pixels)
+
+    def iter_frames(self) -> Iterator[csr_array | np.ndarray]:
+        """Yield each parent frame cropped to this panel's region of interest."""
+        if self._images is not None:
+            return iter(self._images)
         r0, c0 = self._roi
         rows, cols = self._shape
-
-        def pixels():
-            frames = self._images
-            if frames is None:
-                frames = (image[r0:r0 + rows, c0:c0 + cols]
-                          for image in self._parent.images)
-            for frame in frames:
-                ids = np.empty(frame.nnz, dtype=np.int64)
-                transforms._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
-                yield ids, frame.data
-
-        yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
+        return (image[r0:r0 + rows, c0:c0 + cols] for image in self._parent.iter_frames())
 
     def __len__(self):
         return len(self._parent)
