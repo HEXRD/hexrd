@@ -7,7 +7,7 @@ with the settings for find-orientations and fit-grains.
 import enum
 import os
 import threading
-from functools import cached_property, lru_cache, partial
+from functools import lru_cache, partial
 from typing import Any, Literal, Optional
 
 import numpy as np
@@ -67,13 +67,9 @@ class _AdapterImageSeries(ImageSeries):
 
     def _initialize(self, panel, series, max_workers):
         from hexrd.core.imageseries.omega import OmegaImageSeries
-        from hexrd.core.imageseries.process import ProcessedImageSeries
 
         while type(series) is OmegaImageSeries:
             series = series._adapter
-        if type(series) is ProcessedImageSeries:
-            from ._images import lazy_images
-            series = lazy_images(series)
         self._series = series
         self._max_workers = max_workers
         self.panel = panel if panel is not None else self._series.metadata.get('panel')
@@ -82,13 +78,23 @@ class _AdapterImageSeries(ImageSeries):
         self._images = None
         self._lock = threading.Lock()
 
-    @cached_property
-    def shape(self) -> tuple[int, int]:
-        return tuple(self._series.shape)
+    @property
+    def _frame_source(self):
+        from hexrd.core.imageseries.process import ProcessedImageSeries
 
-    @cached_property
+        # Processed series read frame zero to determine shape and dtype.
+        if type(self._series) is ProcessedImageSeries:
+            from ._images import lazy_images
+            return lazy_images(self._series)
+        return self._series
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return tuple(self._frame_source.shape)
+
+    @property
     def dtype(self) -> np.dtype:
-        return np.dtype(self._series.dtype)
+        return np.dtype(self._frame_source.dtype)
 
     def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
         from hexrd.core.imageseries import ImageSeries as RegisteredImages
@@ -157,7 +163,8 @@ class _AdapterImageSeries(ImageSeries):
             if self._images is None:
                 from scipy.sparse import csr_array
 
-                self._images = [csr_array(self._series[i]) for i in range(len(self))]
+                frames = self._frame_source
+                self._images = [csr_array(frames[i]) for i in range(len(self))]
         return self._images
 
     @property

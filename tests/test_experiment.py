@@ -285,6 +285,24 @@ def test_roi_image_series_slices_parent(tmp_path):
                               frame[3:6, 2:8])
 
 
+def test_streamed_pixels_preserve_parent_calibration(tmp_path):
+    from hexrd.core.experiment import RoiImageSeries
+
+    class CalibratedSeries(ImageSeries):
+        @property
+        def images(self):
+            return [2 * frame for frame in super().images]
+
+    path = tmp_path / 'panel.npz'
+    _write_frame_cache(path, [np.array([[0, 0], [0, 7]])], [[0., 1.]])
+    parent = CalibratedSeries('panel', str(path))
+    crop = RoiImageSeries('crop', parent, [1, 1], (1, 1))
+    for series in (crop, parent):
+        _, counts, _, _ = next(series.pixel_chunks([0]))
+        np.testing.assert_array_equal(counts, [14.])
+        assert series[0].sum() == 14
+
+
 # ---------------------------------------------------------------------------
 # find-orientations config sections
 # ---------------------------------------------------------------------------

@@ -303,8 +303,8 @@ class ImageSeries:
 
     def iter_frames(self) -> Iterator[csr_array | np.ndarray]:
         """Yield detector frames in acquisition order, decoding each as needed."""
-        if self._images is not None:
-            return iter(self._images)
+        if self._images is not None or type(self).images is not ImageSeries.images:
+            return iter(self.images)
         return (_npz_frame(self._arrs, i, self.shape, self.dtype) for i in range(len(self)))
 
     @property
@@ -327,6 +327,10 @@ class ImageSeries:
 
     def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
         """Stream sparse pixels without materializing the image series."""
+        if type(self).images is not ImageSeries.images:
+            yield from _pixel_chunks(map(_frame_pixels, self.iter_frames()), row_of_frame, max_pixels)
+            return
+
         def load_frame(i):
             data = self._arrs[f'{i}_data']
             row, col = self._arrs[f'{i}_row'], self._arrs[f'{i}_col']
@@ -405,8 +409,8 @@ class RoiImageSeries:
 
     def iter_frames(self) -> Iterator[csr_array | np.ndarray]:
         """Yield each parent frame cropped to this panel's region of interest."""
-        if self._images is not None:
-            return iter(self._images)
+        if self._images is not None or type(self).images is not RoiImageSeries.images:
+            return iter(self.images)
         r0, c0 = self._roi
         rows, cols = self._shape
         return (image[r0:r0 + rows, c0:c0 + cols] for image in self._parent.iter_frames())

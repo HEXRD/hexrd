@@ -980,9 +980,7 @@ def test_saved_maps_preserve_crystallography(tmp_path):
         np.testing.assert_array_equal(loaded.plane_data.unexcluded_hkls, original.unexcluded_hkls)
 
 
-def test_cluster_support_accounts_for_stage_translation(tmp_path):
-    import hexrd.hedm.find_orientations as fo
-    from hexrd.core import imageseries
+def _single_ring_experiment(tmp_path, series):
     from hexrd.core.instrument import HEDMInstrument
     from hexrd.core.material.crystallography import PlaneData as LegacyPlaneData
     from hexrd.core.valunits import valWUnit
@@ -996,17 +994,57 @@ def test_cluster_support_accounts_for_stage_translation(tmp_path):
         'detectors': {'panel': {'transform': {'tilt': [0., 0., 0.], 'translation': [0., 0., -100.]},
                                 'pixels': {'rows': 100, 'columns': 100, 'size': [1., 1.]}}}},
         max_workers=1)
+    return HedmExperiment.from_objects(instrument, {'panel': series}, pd, {
+        'analysis_name': str(tmp_path), 'multiprocessing': 1,
+        'material': {'active': 'synthetic', 'tth_width': 1.},
+        'find_orientations': {'seed_search': {'hkl_seeds': [0]},
+                             'orientation_maps': {'eta_step': 5., 'threshold': 5.5},
+                             'clustering': {'radius': .5, 'completeness': .9}}})
+
+
+def test_cluster_support_accounts_for_stage_translation(tmp_path):
+    import hexrd.hedm.find_orientations as fo
+    from hexrd.core import imageseries
+
     series = imageseries.open(None, 'array', data=np.zeros((2, 100, 100)),
                               meta={'omega': np.array([[-180., 0.], [0., 180.]])})
-    experiment = HedmExperiment.from_objects(instrument, {'panel': series}, pd, {
-        'analysis_name': str(tmp_path), 'multiprocessing': 1, 'material': {'active': 'synthetic'},
-        'find_orientations': {'seed_search': {'hkl_seeds': [0]},
-                             'clustering': {'radius': .5, 'completeness': .9}}})
+    experiment = _single_ring_experiment(tmp_path, series)
     plane = experiment.get_active_material().plane_data
     maps = SimpleNamespace(ring_ids=np.array([0]))
     for translation, expected in ((0., 19), (50., 9), (0., 19)):
         experiment.oscillation_stage.translation[0] = translation
         assert fo._cached_min_samples(experiment, plane, maps) == expected
+
+
+def test_array_like_detector_frames_feed_the_map(tmp_path):
+    import h5py
+    from hexrd.core import imageseries
+    from hexrd.hedm.find_orientations import build_eta_omega_maps
+
+    with h5py.File(tmp_path / 'detector.h5', 'w') as f:
+        f['0'] = f['1'] = np.full((100, 100), 7.)
+        raw = imageseries.open(None, 'function', func=lambda i: f[str(i)], num_frames=2,
+                               meta={'omega': np.array([[-180., 0.], [0., 180.]])})
+        scan = _single_ring_experiment(tmp_path, raw)
+        plane = scan.get_active_material().plane_data
+        maps = build_eta_omega_maps(scan, plane).ring_maps
+        assert np.count_nonzero(maps > 0) == 144
+
+
+def test_indexing_and_fitting_use_current_corrections(tmp_path):
+    from hexrd.core import imageseries
+    from hexrd.core.imageseries.process import ProcessedImageSeries
+    from hexrd.hedm.find_orientations import build_eta_omega_maps
+
+    raw = imageseries.open(None, 'array', data=np.full((2, 100, 100), 3.),
+                           meta={'omega': np.array([[-180., 0.], [0., 180.]])})
+    corrected = ProcessedImageSeries(raw, [('gain', 2.)])
+    corrected.addop('gain', np.multiply)
+    scan = _single_ring_experiment(tmp_path, corrected)
+    corrected.addop('gain', np.add)
+    assert scan.image_series['panel'][0, 50, 50] == 5.
+    maps = build_eta_omega_maps(scan, scan.get_active_material().plane_data).ring_maps
+    assert np.isfinite(maps).any() and np.count_nonzero(maps > 0) == 0
 
 
 @pytest.mark.parametrize('codec', [zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED,
@@ -1018,7 +1056,11 @@ def test_npz_reader_preserves_codecs_and_checksums(tmp_path, codec):
     path = tmp_path / 'archive.npz'
     with zipfile.ZipFile(path, 'w', compression=codec) as archive:
         archive.writestr('data.npy', stream.getvalue())
-    with _NpzReader(path) as reader:
+    with _NpzReader(path, metadata_only=True) as reader:
+        if os.name == 'posix' and codec in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            replacement = tmp_path / 'replacement.npz'
+            np.savez(replacement, data=expected + 1)
+            replacement.replace(path)
         restored = reader['data']
     np.testing.assert_array_equal(restored, expected)
     if codec == zipfile.ZIP_STORED:

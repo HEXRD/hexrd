@@ -10,7 +10,7 @@ import pytest
 import yaml
 from scipy.sparse import csr_array, issparse
 
-from hexrd.core import imageseries
+from hexrd.core import constants, imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm import fitgrains
@@ -152,38 +152,52 @@ def test_fit_fch5_preserves_borrowed_and_processed_inputs(
         ops = [('rectangle', ((0, 3), (1, 5))), ('flip', 'v'), ('add', 3), ('scale', 2)]
         frames = imageseries.process.ProcessedImageSeries(source, ops, frame_list=[1, 2])
         frames.addop('scale', np.multiply)
+        view = _AdapterImageSeries.__new__(_AdapterImageSeries)
+        view._initialize('p', frames, max_workers=1)
+        assert view.shape == (3, 4)
+        dtype = view.dtype
         processed = OmegaImageSeries(frames)
         lazy = lazy_images(processed, 1024)
         worker_input = pickle.dumps(lazy)
         assert group.id.valid and not source._adapter._framelist_was_loaded
         expected = processed[0]
+        assert dtype == expected.dtype
         np.testing.assert_array_equal(worker[-2], source[1], strict=True)
         np.testing.assert_array_equal(lazy.omega, processed.omega)
     np.testing.assert_array_equal(pickle.loads(worker_input)[0], expected)
 
 
-def _sample_fit_pixel(grain: np.ndarray) -> tuple[float, int | None]:
-    series = fitgrains.paramMP['imgser_dict']['left']
-    value = series[0, np.array([[0]]), np.array([[2]])].item()
-    return value.real, getattr(series._adapter, '_budget', None)
+class _CustomOmegaSeries(OmegaImageSeries):
+    """An application-defined view must retain its own frame reader."""
 
 
-@pytest.mark.parametrize('mode, workers', [('lazy', 1), ('lazy', 2), ('eager', 1)])
+def _sample_fit_pixel(grain: np.ndarray) -> tuple[float, float, int | None]:
+    panels = fitgrains.paramMP['imgser_dict']
+    pixel = (0, np.array([[0]]), np.array([[2]]))
+    return (panels['left'][pixel].item().real, panels['right'][pixel].item().real,
+            getattr(panels['left']._adapter, '_budget', None))
+
+
+@pytest.mark.parametrize('mode', ['lazy', 'eager'])
+@pytest.mark.parametrize('workers', [1, 2])
 def test_fit_passes_cache_to_workers(
     cache_file: Path, monkeypatch: pytest.MonkeyPatch, mode: str, workers: int
 ) -> None:
     raw = imageseries.open(str(cache_file), 'frame-cache', style='fch5')
-    series = OmegaImageSeries(raw)
+    fallback = imageseries.open(str(cache_file), 'frame-cache', style='fch5')
+    panels = {'left': OmegaImageSeries(raw), 'right': _CustomOmegaSeries(fallback)}
     config = FitGrains.from_dict({'image_cache': {'mode': mode, 'max_size_mb': 1}}, str)
-    experiment = SimpleNamespace(image_series={'left': series, 'right': series},
+    experiment = SimpleNamespace(image_series=panels,
                                  max_workers=workers, fit_grains=config, instrument=None,
                                  eta_ranges=[], analysis_dir=cache_file.parent)
     monkeypatch.setattr(fitgrains, 'fit_grain_FF_reduced', _sample_fit_pixel)
     material = SimpleNamespace(_material=SimpleNamespace(planeData=None))
     results = fitgrains.fit_grains(experiment, np.array([[0], [1]]), material)
     budget = 1024**2 // (2 * workers) if mode == 'lazy' else None
-    assert results == [(5., budget)] * 2
-    assert raw._adapter._framelist_was_loaded == (mode == 'eager')
+    assert results == [(5., 5., budget)] * 2
+    parent_reads = workers == 1 or constants.mp_context.get_start_method() == 'fork'
+    assert fallback._adapter._framelist_was_loaded == parent_reads
+    assert raw._adapter._framelist_was_loaded == (parent_reads and mode == 'eager')
 
 
 def test_fit_cache_configuration() -> None:

@@ -407,10 +407,10 @@ def fit_grains(
         grains_table = grains_table[np.isin(grains_table[:, 0], ids_to_refine)]
 
     # grab imageseries dict
-    imsd = experiment.image_series
+    original_images = experiment.image_series
+    imsd = original_images
     cache = getattr(experiment.fit_grains, 'image_cache', None)
-    lazy = cache is not None and cache.mode == 'lazy'
-    if lazy:
+    if cache is not None and cache.mode == 'lazy':
         from ._images import lazy_images
 
         workers = max(1, min(experiment.max_workers, len(grains_table)))
@@ -473,14 +473,11 @@ def fit_grains(
         nproc = min(ncpus, len(grains_table))
         chunksize = max(1, len(grains_table) // ncpus)
 
-        if not lazy and constants.mp_context.get_start_method() == 'fork':
-            # For frame cache, we need to load in all of the data up-front
-            # so it can use fork multiprocessing to share with the other
-            # processes. Otherwise, every process will load in the data on
-            # its own. Accessing one frame in the imageseries is currently
-            # all we need to do to trigger frame caches to load in all the data.
-            for ims in imsd.values():
-                ims[0]
+        if constants.mp_context.get_start_method() == 'fork':
+            # Load eager frame caches in the parent so workers share their pixels.
+            for panel, ims in imsd.items():
+                if ims is original_images[panel]:
+                    ims[0]
 
         logger.info(
             "\tstarting fit on %d processes with chunksize %d", nproc, chunksize

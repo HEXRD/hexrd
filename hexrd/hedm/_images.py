@@ -9,7 +9,7 @@ from typing import Any, TypeAlias, overload
 
 import h5py
 import numpy as np
-from scipy.sparse import csr_array
+from scipy.sparse import csr_array, issparse
 
 from hexrd.core import imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
@@ -160,10 +160,10 @@ class LazyImages(ImageSeriesABC):
         budget = self._budget
         borrowed = not style and type(source) not in (NpzImages, HDF5ImageSeriesAdapter)
 
-        def prepare(frame: Frame) -> Frame:
+        def prepare(frame: Any) -> Frame:
             if not isinstance(frame, np.ndarray):
                 # A detector can reuse this buffer before a map batch consumes it.
-                frame = frame.tocsr(copy=borrowed)
+                frame = frame.tocsr(copy=borrowed) if issparse(frame) else np.asarray(frame)
             if roi:
                 frame = frame[roi]
             if sparse and style and not isinstance(frame, np.ndarray):
