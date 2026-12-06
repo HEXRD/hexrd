@@ -244,9 +244,10 @@ class FileInfo(object):
         with fabio.open(filename) as img:
             self._fabioclass = img.classname
             self._imgframes = img.nframes
-            self._shape = img.shape
             # GEL conversion changes the dtype. A zero-sized array needs no pixels.
-            self._dtype = _process_data(filename, np.empty((0, 0), dtype=img.dtype)).dtype
+            dtype = _process_data(filename, np.empty((0, 0), dtype=img.dtype)).dtype
+            # Keep the saved header names and the read-only properties.
+            self.__dict__.update(shape=img.shape, dtype=dtype)
 
         d = kwargs.copy()
         self._empty = d.pop('empty', 0)
@@ -284,24 +285,18 @@ fabio class: %s
 
     @property
     def shape(self):
-        return self._shape
+        return self.__dict__['shape']
 
     @property
     def dtype(self):
-        return self._dtype
-
-    def __getstate__(self) -> dict:
-        state = vars(self).copy()
-        state['shape'], state['dtype'] = state.pop('_shape'), state.pop('_dtype')
-        return state
+        return self.__dict__['dtype']
 
     def __setstate__(self, state: dict) -> None:
-        if 'shape' in state:
-            state['_shape'], state['_dtype'] = state.pop('shape'), state.pop('dtype')
-        elif '_shape' not in state:
-            # Older records stored the decoded frame itself.
+        if '_shape' in state:
+            state['shape'], state['dtype'] = state.pop('_shape'), state.pop('_dtype')
+        elif 'shape' not in state:  # Older records stored the decoded frame.
             frame = state['dat']
-            state['_shape'], state['_dtype'] = frame.shape, frame.dtype
+            state.update(shape=frame.shape, dtype=frame.dtype)
         self.__dict__.update(state)
 
     @property

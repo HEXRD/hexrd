@@ -69,17 +69,19 @@ class HDF5ImageSeriesAdapter(ImageSeriesAdapter):
             # Fully expand the array then apply the fancy indexing.
             return self[key[0]][tuple(key[1:])]
 
-        return self._read_frame(key)
-
-    def _read_frame(self, key: int, region: tuple[slice, ...] = ()) -> np.ndarray:
-        """Read a frame or rectangular window in one HDF5 selection."""
         if self._ndim == 2:
             if key != 0:
                 raise IndexError(
                     f'key {key} is out of range for imageseris with length 1'
                 )
-            return self.__image_dataset[region]
-        return self.__image_dataset[(key, *region)]
+            # !!! necessary when not returning a slice
+            return np.asarray(self.__image_dataset)
+        else:
+            return self.__image_dataset[key]
+
+    def _read_frame(self, index: int, region: tuple[slice, ...]) -> np.ndarray:
+        """Read a window of an already validated frame in one HDF5 selection."""
+        return self.__image_dataset[region if self._ndim == 2 else (index, *region)]
 
     def get_region(self, frame_idx: int, region: RegionType) -> np.ndarray:
         r = region

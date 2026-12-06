@@ -262,8 +262,9 @@ def _pixel_chunks(frames, row_of_frame, max_pixels):
 class ImageSeries:
     """A frame-cache (.npz) of sparse detector frames for one panel, with omegas.
 
-    Construction reads metadata. ``iter_frames()`` decodes frames individually,
-    and ``images`` materializes the complete series.
+    Construction only indexes the file; the frames themselves are decompressed
+    by ``iter_frames`` or ``images``, so runs that never look at the frames (e.g.
+    with cached eta-omega maps) never pay for them.
     """
 
     def __init__(self, panel: str, filename: str, max_workers: int = 8):

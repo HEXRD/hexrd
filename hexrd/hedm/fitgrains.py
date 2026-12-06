@@ -385,10 +385,6 @@ def fit_grains(
 
     operates on a single HEDM config block
 
-    By default, detector frames are read on demand. The fit_grains.image_cache
-    budget (max_size_mb, default 8192 MiB) is shared across panels and workers.
-    Set mode to "eager" to preload the images.
-
     The `check_if_canceled_func` has the following signature:
 
         check_if_canceled_func() -> bool

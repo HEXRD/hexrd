@@ -45,14 +45,12 @@ Frame Cache
 ++++++++++++++++++++
 The format name is ``frame-cache``.
 
-NPZ and FCH5 files store sparse detector frames and metadata together.
-Legacy YAML descriptors store the metadata alongside a reference to an NPZ file.
+The current format stores sparse frames and metadata in one NPZ or FCH5 file.
+Legacy YAML descriptors reference an NPZ file and supply its metadata.
 
 **On Open.**
 
-``style``
-    Use ``npz`` (default) for NumPy archives, ``fch5`` for HDF5 frame caches,
-    or ``yaml`` for legacy YAML descriptors.
+Set ``style`` to ``npz`` (default), ``fch5``, or ``yaml`` for legacy descriptors.
 
 **On Write.**
 
@@ -137,8 +135,8 @@ YAML keywords are:
   number of bytes to skip at the beginning of the file (in the header)
 
 ``meta``
-  Optional image-series metadata. For a HEDM scan, ``omega`` gives the start and
-  stop angles in degrees for each frame. Array paths are relative to the descriptor.
+  Optional metadata. HEDM uses the start and stop angles in degrees for each
+  frame in ``omega``. Array paths are relative to the descriptor.
 
 Here is an example that describes the GE format:
 

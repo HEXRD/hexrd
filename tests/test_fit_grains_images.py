@@ -14,10 +14,28 @@ from hexrd.core import imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm import fitgrains
-from hexrd.hedm._images import lazy_images
+from hexrd.hedm._images import LazyImages, lazy_images
 from hexrd.hedm.experiment import _AdapterImageSeries, FitGrains
 
 OMEGA = np.array([[0, 1], [1, 2], [2, 3]])
+COUNTS = np.arange(36).reshape(3, 3, 4)
+COUNTS[:, 0, 0] = 0
+COUNTS[2, 1, 1] = -1  # The maximum count when cast to an unsigned dtype.
+
+
+def hdf5_panel(path: Path, frames: np.ndarray) -> _AdapterImageSeries:
+    with h5py.File(path, 'w') as file:
+        file['entry/images'] = frames
+        file['entry'].attrs['omega'] = OMEGA[:1] if frames.ndim == 2 else OMEGA
+    return _AdapterImageSeries('p', str(path), 'hdf5', {'path': 'entry'})
+
+
+def assert_window(reader: imageseries.ImageSeries | LazyImages, index: int,
+                  region: tuple, expected: np.ndarray) -> None:
+    rows, cols = region
+    for actual in (reader.get_region(index, region), reader[index, slice(*rows), slice(*cols)]):
+        np.testing.assert_array_equal(actual, expected, strict=True)
+        assert actual.tobytes() == expected.tobytes()
 
 
 def write_fch5(path: Path, shape: tuple, indices: np.ndarray, values: np.ndarray, bounds: list) -> None:
@@ -68,7 +86,7 @@ def test_fit_fch5_matches_eager(cache_file: Path, view: str) -> None:
         regions = [((r, r + 1), (0, frame.shape[1])) for r in range(frame.shape[0])]
         for region in regions + [((1, 3), (1, 4)), ((-1, 0), (0, 3))]:
             expected = frame[slice(*region[0]), slice(*region[1])]
-            assert lazy.get_region(i, region).tobytes() == expected.tobytes()
+            assert_window(lazy, i, region, expected)
     with pytest.raises(IndexError):
         lazy[len(lazy)]
     assert len(lazy[-1:]) == 1
@@ -80,17 +98,6 @@ def test_lazy_crop_requires_two_offsets(cache_file: Path, offsets: list[int]) ->
     parent = _AdapterImageSeries('panel', str(cache_file), 'frame-cache', {'style': 'fch5'})
     with pytest.raises(ValueError):
         lazy_images(RoiImageSeries('crop', parent, offsets, (1, 2)))
-
-
-def test_saved_reader_frame_range(cache_file: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    source = imageseries.open(str(cache_file), 'frame-cache', style='fch5')
-    reader = lazy_images(source)
-    state = reader.__getstate__()
-    state['_indices'] = range(state.pop('_length'))
-    monkeypatch.setattr(type(reader), '__getstate__', lambda self: state)
-    restored = pickle.loads(pickle.dumps(reader))
-    assert len(restored) == len(source)
-    np.testing.assert_array_equal(restored[-2], source[1], strict=True)
 
 
 @pytest.fixture
@@ -134,7 +141,14 @@ def test_fit_fch5_preserves_borrowed_and_processed_inputs(
         with monkeypatch.context() as patch:
             patch.setattr(imageseries, 'open', lambda *a, **kw: pytest.fail('reopened borrowed file'))
             assert lazy[1, 0, 4] == 7
-        assert pickle.loads(pickle.dumps(lazy))[1, 0, 4] == 7
+        worker = pickle.loads(pickle.dumps(lazy))._adapter
+        assert worker[1, 0, 4] == 7
+        # Earlier worker snapshots stored the frame range instead of its length.
+        state = worker.__getstate__()
+        state['_indices'] = range(state.pop('_length'))
+        worker = type(worker).__new__(type(worker))
+        worker.__setstate__(state)
+        assert len(worker) == len(source)
         ops = [('rectangle', ((0, 3), (1, 5))), ('flip', 'v'), ('add', 3), ('scale', 2)]
         frames = imageseries.process.ProcessedImageSeries(source, ops, frame_list=[1, 2])
         frames.addop('scale', np.multiply)
@@ -143,6 +157,7 @@ def test_fit_fch5_preserves_borrowed_and_processed_inputs(
         worker_input = pickle.dumps(lazy)
         assert group.id.valid and not source._adapter._framelist_was_loaded
         expected = processed[0]
+        np.testing.assert_array_equal(worker[-2], source[1], strict=True)
         np.testing.assert_array_equal(lazy.omega, processed.omega)
     np.testing.assert_array_equal(pickle.loads(worker_input)[0], expected)
 
@@ -190,8 +205,7 @@ def check_lazy_frames(source: NpzImages | imageseries.ImageSeries, frames: np.nd
     for original in sources:
         lazy = lazy_images(OmegaImageSeries(original), 4096)
         for reader in (lazy, pickle.loads(pickle.dumps(lazy))):
-            np.testing.assert_array_equal(reader.get_region(2, ((1, 3), (0, 3))), expected, strict=True)
-            np.testing.assert_array_equal(reader[2, 1:3, :3], expected, strict=True)
+            assert_window(reader, 2, ((1, 3), (0, 3)), expected)
             np.testing.assert_array_equal(reader.omega, OMEGA)
     if isinstance(source, NpzImages):
         assert source._images is None
@@ -202,18 +216,12 @@ def check_lazy_frames(source: NpzImages | imageseries.ImageSeries, frames: np.nd
 @pytest.mark.parametrize('fmt', ['npz', 'yaml', 'registered-npz', 'fch5', 'hdf5'])
 @pytest.mark.parametrize('dtype', ['?', 'i1', 'u2', '>i4', 'i8', 'u8', 'f2', 'f4', 'f8', 'c8', 'c16'])
 def test_lazy_file_formats(tmp_path: Path, fmt: str, dtype: str) -> None:
-    pixels = np.arange(36).reshape(3, 3, 4)
-    pixels[2, 1, 1] = -1  # Becomes the maximum value for each unsigned dtype.
-    frames = pixels.astype(dtype)
+    frames = COUNTS.astype(dtype)
     if np.iscomplexobj(frames):
-        frames += 2j
-    frames[:, 0, 0] = 0
+        frames[COUNTS != 0] += 2j
     path = tmp_path / fmt
     if fmt == 'hdf5':
-        with h5py.File(path, 'w') as file:
-            file['entry/images'] = frames
-            file['entry'].attrs['omega'] = OMEGA
-        source = _AdapterImageSeries('p', str(path), 'hdf5', {'path': 'entry'})
+        source = hdf5_panel(path, frames)
     elif fmt == 'fch5':
         indices = np.tile(np.indices((3, 4)).reshape(2, -1).T, (3, 1))
         write_fch5(path, (3, 4), indices, frames, [0, 12, 12, 24, 24, 36])
@@ -238,35 +246,43 @@ def test_lazy_file_formats(tmp_path: Path, fmt: str, dtype: str) -> None:
 
     check_lazy_frames(source, frames)
     if frames.dtype.isnative and frames.dtype != np.float16:
-        frame = source[2]
-        if issparse(frame):
-            frame = frame.toarray()
-        np.testing.assert_array_equal(frame[1:3, :3], frames[2, 1:3, :3])
+        patch = source[2][1:3, :3]
+        np.testing.assert_array_equal(patch.toarray() if issparse(patch) else patch, frames[2, 1:3, :3])
 
 
-@pytest.mark.parametrize('budget, expected',
-                         [(0, [3, 3, 2, 3]), (32, [3, 3, 2, 3]), (64, [3, 2, 3]), (128, [3, 2])])
-def test_custom_reader_cache_and_indexing(budget: int, expected: list[int]) -> None:
+@pytest.mark.parametrize('dtype, sparse', [('f4', False), ('f4', True), ('f2', False), ('>u2', False)])
+@pytest.mark.parametrize('capacity, expected',
+                         [(0, [3, 3, 2, 3]), (0.5, [3, 3, 2, 3]), (1, [3, 2, 3]), (2, [3, 2])])
+def test_custom_reader_cache_and_indexing(dtype: str, sparse: bool, capacity: float, expected: list[int]) -> None:
     calls = []
     omega = np.column_stack((np.arange(5), np.arange(1, 6)))
+    buffer = np.ones((4, 4), dtype=dtype)
+    buffer = csr_array(buffer) if sparse else buffer
+    pixels = buffer.data if sparse else buffer
+    frame_bytes = pixels.nbytes + (buffer.indices.nbytes + buffer.indptr.nbytes if sparse else 0)
 
-    def read(index: int) -> np.ndarray:
+    def read(index: int) -> np.ndarray | csr_array:
         calls.append(index)
-        return np.full((4, 4), index, dtype='f4')
+        pixels.fill(index)  # Simulate a detector reusing its previous frame.
+        return buffer
 
     raw = imageseries.open(None, 'function', func=read, num_frames=5, meta={'omega': omega})
     calls.clear()  # The function adapter probes the first frame on construction.
-    lazy = lazy_images(OmegaImageSeries(raw), budget)
+    lazy = lazy_images(OmegaImageSeries(raw), int(capacity * frame_bytes))
     for index in (3, 3, 2, 3):
         assert lazy[index, 1, 0] == index
     assert calls == expected
     view = _AdapterImageSeries.__new__(_AdapterImageSeries)
     view._initialize('panel', raw, 1)
+    frames = list(view.iter_frames())
+    assert [frame[0, 0] for frame in frames] == list(range(5))
+    _, values, offsets, _ = next(view.pixel_chunks(np.arange(5)))
+    np.testing.assert_array_equal(values, np.repeat(np.arange(5), np.diff(offsets)))
     crop = RoiImageSeries('panel', view, [1, 2], (2, 2))
     calls.clear()
     ids, values, _, _ = next(crop.pixel_chunks(np.arange(5), max_pixels=2))
     assert calls == [0, 1]  # One frame of lookahead to pack the next chunk.
-    assert not len(ids) and not len(values)
+    assert len(ids) == len(values) == (4 if sparse else 0) and not values.any()
     assert crop._images is None and view._images is None
 
 
@@ -274,9 +290,7 @@ def test_custom_reader_cache_and_indexing(budget: int, expected: list[int]) -> N
 def test_file_series_with_omega_in_yaml(tmp_path: Path, fmt: str, monkeypatch: pytest.MonkeyPatch) -> None:
     from fabio.edfimage import EdfImage
 
-    frames = np.arange(36, dtype='>u2' if fmt == 'raw-image' else 'u2').reshape(3, 3, 4)
-    frames[:, 0, 0] = 0
-    frames[2, 1, 1] = np.iinfo(frames.dtype).max
+    frames = COUNTS.astype('>u2' if fmt == 'raw-image' else 'u2')
     spec = {'meta': {'omega': '++np.array', 'omega-array': OMEGA.tolist()}}
     if fmt == 'image-files':
         for i, frame in enumerate(frames):
@@ -299,46 +313,33 @@ def test_file_series_with_omega_in_yaml(tmp_path: Path, fmt: str, monkeypatch: p
     check_lazy_frames(source, frames)
 
 
-def test_cache_snapshots_reused_sparse_buffer() -> None:
-    buffer = csr_array([[1]])
-
-    def read(index: int) -> csr_array:
-        buffer.data.fill(index + 1)
-        return buffer
-
-    source = imageseries.open(None, 'function', func=read, num_frames=2)
-    reader = lazy_images(source, 1024)
-    assert [reader[i, 0, 0].item() for i in (0, 1, 0)] == [1, 2, 1]
-
-
 @pytest.mark.parametrize('ndim', [2, 3])
 @pytest.mark.parametrize('dtype', ['u2', '>u2'])
 def test_hdf5_reads_detector_windows(tmp_path: Path, hdf5_reads: dict, ndim: int, dtype: str) -> None:
-    path = tmp_path / 'scan.h5'
     frames = np.zeros((3, 8, 12), dtype=dtype)
     frames[:, 1:3, 2:5] = np.arange(18).reshape(3, 2, 3)
-    with h5py.File(path, 'w') as file:
-        file['entry/images'] = frames[-1] if ndim == 2 else frames
-        file['entry'].attrs['omega'] = OMEGA[:1] if ndim == 2 else OMEGA
-    panel = _AdapterImageSeries('p', str(path), 'hdf5', {'path': 'entry'})
+    panel = hdf5_panel(tmp_path / 'scan.h5', frames[-1] if ndim == 2 else frames)
     reads = hdf5_reads['/entry/images']
     window = (slice(1, 3), slice(2, 5))
     selection = window if ndim == 2 else (2, *window)
-    for source in (panel, panel._series):
-        reader = lazy_images(source, 0)
-        np.testing.assert_array_equal(reader.get_region(-1, ((1, 3), (2, 5))),
-                                      frames[-1][window], strict=True)
-        assert reads == [selection]
-        reads.clear()
 
-    reader = lazy_images(panel, frames[-1].nbytes - 1)
-    for _ in range(2):
-        np.testing.assert_array_equal(reader[-1, *window], frames[-1][window], strict=True)
+    region = ((1, 3), (2, 5))
     full_frame = () if ndim == 2 else (2,)
-    assert reads == ([full_frame] if frames.dtype.isnative else [selection, selection])
-    reads.clear()
+    crop = RoiImageSeries('crop', panel, [1, 2], (2, 3))
+    for source, budget, bounds, expected_reads in (
+        (panel, 0, region, [selection] * 2),
+        (panel._series, 0, region, [selection] * 2),
+        (panel, frames[-1].nbytes - 1, region, [full_frame] if frames.dtype.isnative else [selection] * 2),
+        (crop, 1024, ((0, 2), (0, 3)), [selection]),
+    ):
+        reads.clear()
+        assert_window(lazy_images(source, budget), -1, bounds, frames[-1][window])
+        assert reads == expected_reads
 
-    crop = lazy_images(RoiImageSeries('crop', panel, [1, 2], (2, 3)), 1024)
-    for _ in range(2):
-        np.testing.assert_array_equal(crop[-1, :, :], frames[-1][window], strict=True)
+    # Spot grids can repeat pixels and visit them in any order.
+    rows = np.array([[2, 1], [1, 2]])
+    cols = np.array([[4, 2], [4, 4]])
+    reads.clear()
+    actual = lazy_images(panel, 0)[-1, rows, cols]
+    np.testing.assert_array_equal(actual, frames[-1][rows, cols], strict=True)
     assert reads == [selection]

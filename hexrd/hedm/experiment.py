@@ -58,9 +58,12 @@ class _AdapterImageSeries(ImageSeries):
 
     def __init__(self, panel, filename, fmt, args, max_workers=1):
         from hexrd.core import imageseries
+        from hexrd.core.imageseries.load.imagefiles import ImageFilesImageSeriesAdapter
 
-        self._open = partial(imageseries.open, filename, fmt, **args)
-        self._initialize(panel, self._open(), max_workers)
+        self._initialize(panel, imageseries.open(filename, fmt, **args), max_workers)
+        # File lists already hold the acquisition order and open each frame separately.
+        if type(self._series._adapter) is not ImageFilesImageSeriesAdapter:
+            self._open = partial(imageseries.open, filename, fmt, **args)
 
     def _initialize(self, panel, series, max_workers):
         from hexrd.core.imageseries.omega import OmegaImageSeries
