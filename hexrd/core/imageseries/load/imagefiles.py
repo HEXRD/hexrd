@@ -244,9 +244,9 @@ class FileInfo(object):
         with fabio.open(filename) as img:
             self._fabioclass = img.classname
             self._imgframes = img.nframes
-            self.shape = img.shape
+            self._shape = img.shape
             # GEL conversion changes the dtype. A zero-sized array needs no pixels.
-            self.dtype = _process_data(filename, np.empty((0, 0), dtype=img.dtype)).dtype
+            self._dtype = _process_data(filename, np.empty((0, 0), dtype=img.dtype)).dtype
 
         d = kwargs.copy()
         self._empty = d.pop('empty', 0)
@@ -281,6 +281,28 @@ fabio class: %s
     @cached_property
     def dat(self) -> np.ndarray:
         return ImageFilesImageSeriesAdapter._load_data(self.filename)
+
+    @property
+    def shape(self):
+        return self._shape
+
+    @property
+    def dtype(self):
+        return self._dtype
+
+    def __getstate__(self) -> dict:
+        state = vars(self).copy()
+        state['shape'], state['dtype'] = state.pop('_shape'), state.pop('_dtype')
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        if 'shape' in state:
+            state['_shape'], state['_dtype'] = state.pop('shape'), state.pop('dtype')
+        elif '_shape' not in state:
+            # Older records stored the decoded frame itself.
+            frame = state['dat']
+            state['_shape'], state['_dtype'] = frame.shape, frame.dtype
+        self.__dict__.update(state)
 
     @property
     def fabioclass(self):

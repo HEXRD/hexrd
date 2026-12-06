@@ -138,8 +138,7 @@ YAML keywords are:
 
 ``meta``
   Optional image-series metadata. For a HEDM scan, ``omega`` gives the start and
-  stop angles in degrees for each frame. To load an array relative to the
-  descriptor, use ``omega: "! load-numpy-array omega.npy"`` under ``meta``.
+  stop angles in degrees for each frame. Array paths are relative to the descriptor.
 
 Here is an example that describes the GE format:
 
@@ -156,6 +155,8 @@ Here is an example that describes the GE format:
     #    "endian": use sys.byteorder to determine value for local system
     #
     filename: RUBY_4537.ge
+    meta:
+      omega: "! load-numpy-array omega.npy"
     shape: 2048 2048
     skip: 8192
     scalar:

@@ -2,8 +2,9 @@
 
 `hexrd fit-grains` reads detector images as it needs them to measure predicted
 diffraction spots. For row-sorted FCH5 frame caches, it can read just the rows
-around a spot. Other registered image formats supply frames through their usual
-readers.
+around a spot. For dense HDF5, it reads a configured panel crop directly and
+can read a rectangular window when the full frame exceeds the cache budget.
+For a list of detector files, each worker uses the file order recorded at startup.
 
 Omitting `fit_grains.image_cache` from the analysis YAML applies these defaults.
 

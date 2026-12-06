@@ -16,6 +16,8 @@ from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
 from hexrd.core.experiment import _cache_frame, _npz_frame, _supports_csr
 from hexrd.core.imageseries.imageseriesabc import ImageSeriesABC, RegionType
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
+from hexrd.core.imageseries.load.hdf5 import HDF5ImageSeriesAdapter
+from hexrd.core.imageseries.load.imagefiles import ImageFilesImageSeriesAdapter
 from hexrd.core.imageseries.load.rawimage import RawImageSeriesAdapter
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.core.imageseries.process import ProcessedImageSeries
@@ -76,7 +78,10 @@ def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int) -> FrameRead
     return frame
 
 
-def _cached_frames(load: Callable[[int], Frame], budget: int) -> FrameReader:
+def _cached_frames(load: Callable[[int], Frame], prepare: Callable[[Frame], Frame],
+                   budget: int, *, borrowed: bool) -> FrameReader:
+    if not budget:
+        return lambda index, rows: prepare(load(index))
     frames: OrderedDict[int, tuple[Frame, int]] = OrderedDict()
     free = budget
 
@@ -85,14 +90,16 @@ def _cached_frames(load: Callable[[int], Frame], budget: int) -> FrameReader:
         if index in frames:
             frames.move_to_end(index)
             return frames[index][0]
-        frame = load(index)
+        raw = load(index)
+        frame = prepare(raw)
         size = (frame.nbytes if isinstance(frame, np.ndarray)
                 else frame.data.nbytes + frame.indices.nbytes + frame.indptr.nbytes)
         if 0 < size <= budget:
             while free < size:
                 _, (_, released) = frames.popitem(last=False)
                 free += released
-            if isinstance(frame, np.ndarray):
+            # Detach dense crops from their parent and external buffers from their reader.
+            if isinstance(frame, np.ndarray) or (borrowed and not isinstance(raw, np.ndarray)):
                 frame = frame.copy()
             frames[index] = frame, size
             free -= size
@@ -143,6 +150,10 @@ class LazyImages(ImageSeriesABC):
 
     def _make_reader(self, source: Any) -> FrameReader:
         roi, sparse, style = self._roi, self._sparse, self._cache_style
+        load = source.__getitem__
+        if roi and type(source) is HDF5ImageSeriesAdapter:
+            load = partial(source._read_frame, region=roi)
+            roi = None  # HDF5 applies the crop before the frame enters the cache.
 
         def prepare(frame: Frame) -> Frame:
             if not isinstance(frame, np.ndarray):
@@ -166,15 +177,21 @@ class LazyImages(ImageSeriesABC):
             load = partial(_npz_frame, _NpzReader(path), shape=source.shape, dtype=self.dtype)
         elif type(source) is NpzImages:
             load = partial(_npz_frame, source._arrs, shape=source.shape, dtype=source.dtype)
-        else:
-            load = source.__getitem__
-        return _cached_frames(lambda index: prepare(load(index)), self._budget)
+        return _cached_frames(load, prepare, self._budget,
+                              borrowed=not style and type(source) is not NpzImages)
 
     def __getstate__(self) -> dict:
         state = dict(vars(self), _reader=None, _pid=None)
+        state.pop('_rows', None)  # Each worker can rebuild its FCH5 row indices.
         if self._reopen:
             state['_source'] = None
         return state
+
+    def __setstate__(self, state: dict) -> None:
+        # Some reader snapshots store a range instead of the frame count.
+        if '_indices' in state:
+            state['_length'] = len(state.pop('_indices'))
+        self.__dict__.update(state)
 
     @overload
     def __getitem__(self, key: int | tuple) -> Frame: ...
@@ -186,13 +203,24 @@ class LazyImages(ImageSeriesABC):
         if isinstance(key, slice):
             return [self[i] for i in range(*key.indices(len(self)))]
         index, pixels = (key[0], key[1:]) if isinstance(key, tuple) else (key, ())
+        index = range(len(self))[index]
         source = self._adapter
+        if (type(source) is HDF5ImageSeriesAdapter and self._roi is None
+                and len(pixels) == 2
+                and all(isinstance(p, slice) and p.step is None for p in pixels)):
+            height, width = source.shape
+            frame_bytes = height * width * source.dtype.itemsize
+            cache_sparse = self._sparse and _supports_csr(source.dtype)
+            # A sparse frame may fit even when the dense detector image does not.
+            if not self._budget or (not cache_sparse and frame_bytes > self._budget):
+                patch = source._read_frame(index, pixels)
+                return csr_array(patch).toarray() if cache_sparse else patch
         if self._reader is None:
             self._reader = self._make_reader(source)
         rows = None
         if self._cache_style == 'fch5' and (pixels or self._roi):
             rows = self._rows[pixels[0]] if pixels else self._rows
-        frame = self._reader(range(len(self))[index], rows)
+        frame = self._reader(index, rows)
         if pixels:
             if (self._cache_style and not self._sparse and len(pixels) == 2
                     and all(isinstance(p, np.ndarray) for p in pixels)):
@@ -251,7 +279,10 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
             if isinstance(op, MethodType) and op.__self__ is source:
                 processed._opdict[key] = MethodType(op.__func__, processed)
         source = processed
-    if type(source) is FrameCacheImageSeriesAdapter:
+    if type(source) is ImageFilesImageSeriesAdapter:
+        # Each frame opens its own file. Workers must keep the parent's ordered file list.
+        reopen = None
+    elif type(source) is FrameCacheImageSeriesAdapter:
         if source._framelist_was_loaded:
             return series
         if isinstance(source._fname, h5py.Group):

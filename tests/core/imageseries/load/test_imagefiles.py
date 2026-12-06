@@ -170,6 +170,17 @@ def test_FileInfo_properties_and_errors(tmp_path):
         imf.FileInfo(fname, empty=10, max_frames=0)
 
 
+def test_saved_file_info_headers() -> None:
+    frame = np.zeros((2, 3), dtype=np.uint16)
+    for header in ({'dat': frame}, {'shape': frame.shape, 'dtype': frame.dtype},
+                   {'_shape': frame.shape, '_dtype': frame.dtype}):
+        info = imf.FileInfo.__new__(imf.FileInfo)  # No detector file available.
+        info.__setstate__(header)
+        assert (info.shape, info.dtype) == (frame.shape, frame.dtype)
+        saved = info.__getstate__()
+        assert (saved['shape'], saved['dtype']) == (frame.shape, frame.dtype)
+
+
 def test_process_gel_data_and_scale_factor():
     arr = np.array([[0, 255], [128, 64]], dtype=np.uint8)
     out = imf._process_gel_data(arr)
