@@ -84,8 +84,7 @@ class HDF5ImageSeriesAdapter(ImageSeriesAdapter):
         return self.__image_dataset[region if self._ndim == 2 else (index, *region)]
 
     def get_region(self, frame_idx: int, region: RegionType) -> np.ndarray:
-        r = region
-        return self.__image_dataset[frame_idx][r[0][0] : r[0][1], r[1][0] : r[1][1]]
+        return self._read_frame(range(len(self))[frame_idx], tuple(slice(*axis) for axis in region))
 
     def __iter__(self):
         return ImageSeriesIterator(self)

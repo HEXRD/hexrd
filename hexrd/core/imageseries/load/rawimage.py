@@ -23,11 +23,10 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
     format = 'raw-image'
 
     def __init__(self, fname, **kwargs):
-        self._descriptor = fname
         with open(fname, "r") as f:
             y = yaml.safe_load(f)
 
-        self.fname = y['filename']
+        self.fname = os.path.abspath(y['filename'])
         self.dtype = self._get_dtype(y['scalar'])
         self._shape = tuple((int(si) for si in y['shape'].split()))
         self._frame_size = self._shape[0] * self._shape[1]
@@ -39,7 +38,17 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
         self.kwargs = kwargs
 
         # Open file for reading.
-        self.f = open(self.fname, "r")
+        self.f = open(self.fname, "rb")
+
+    def __getstate__(self) -> dict:
+        state = vars(self).copy()
+        del state['f'], state['_frame_read_lock']
+        return state
+
+    def __setstate__(self, state: dict) -> None:
+        self.__dict__.update(state)
+        self.f = open(self.fname, "rb")
+        self._frame_read_lock = threading.Lock()
 
     def _get_dtype(self, scalar):
         numtype = scalar['type']
@@ -57,7 +66,8 @@ class RawImageSeriesAdapter(ImageSeriesAdapter):
     def _get_length(self):
         """Read file and determine length"""
         nbytes = os.path.getsize(self.fname)
-        if nbytes % self._frame_bytes == self.skipbytes:
+        if (0 <= self.skipbytes <= nbytes and self._frame_bytes > 0
+                and (nbytes - self.skipbytes) % self._frame_bytes == 0):
             nframes = (nbytes - self.skipbytes) // self._frame_bytes
         else:
             msg = (

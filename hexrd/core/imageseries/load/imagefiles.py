@@ -44,7 +44,7 @@ class ImageFilesImageSeriesAdapter(ImageSeriesAdapter):
 
         if self.singleframes:
             frame = None
-            filename = self._files[key]
+            filename = self._files[range(len(self))[key]]
         else:
             (fnum, frame) = self._file_and_frame(key)
             filename = self.infolist[fnum].filename
@@ -115,7 +115,7 @@ number of files: %s
         # !!! must sort due to the non-determinate nature of glob on various
         #     filesystems.  See https://github.com/HEXRD/hexrd/issues/263
         self._files.sort()
-        self.optsd = d['options'] if 'options' else None
+        self.optsd = d.get('options') or {}
         self._empty = self.optsd[EMPTY] if EMPTY in self.optsd else 0
         self._maxframes_tot = self.optsd[MAXTOTF] if MAXTOTF in self.optsd else 0
         self._maxframes_file = self.optsd[MAXFILF] if MAXFILF in self.optsd else 0
@@ -142,7 +142,7 @@ number of files: %s
                 dtp = self._checkvalue(dtp, info.dtype, "inconsistent image dtypes")
             fcl = self._checkvalue(fcl, info.fabioclass, "inconsistent image types")
             nf += info.nframes
-            if info.nframes > 1:
+            if info._imgframes > 1:
                 self._singleframes = False
 
         self._nframes = nf

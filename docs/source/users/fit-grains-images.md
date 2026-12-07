@@ -16,3 +16,7 @@ fit_grains:
 Workers and panels share the total cache budget in MiB. Set it to `0` to disable
 frame retention. Working arrays and the underlying readers use additional memory.
 Use `mode: eager` for the previous loading behavior when many grains revisit a small scan.
+
+If you edit frames through the Python `images` property, HEXRD uses those
+edited pixels when building fresh eta/omega maps and fitting grains. On systems that spawn workers, each worker receives
+a copy of any frames you have already materialized.

@@ -23,6 +23,7 @@ _YamlLoader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 if TYPE_CHECKING:
     from scipy.sparse import csr_array
+    from hexrd.core.imageseries.imageseriesabc import RegionType
 
 from hexrd.core.material.material_data import Material
 from hexrd.core.extensions import transforms
@@ -190,7 +191,7 @@ def _frame_csr(data, row, col, shape, dtype) -> csr_array:
     """
     from scipy.sparse import csr_array
 
-    flat = row.astype(np.int64) * shape[1] + col
+    flat = np.ravel_multi_index((row, col), shape)
     if flat.size == 0 or np.all(np.diff(flat) > 0):
         indptr = np.searchsorted(row, np.arange(shape[0] + 1))
         return csr_array((data, col, indptr), shape=shape, dtype=dtype)
@@ -201,29 +202,61 @@ def _supports_csr(dtype: np.dtype) -> bool:
     return dtype.isnative and dtype.kind in 'biufc' and dtype != np.float16
 
 
+def _integer_indices(axis: np.ndarray) -> np.ndarray:
+    if axis.dtype.kind in 'iu':
+        return axis
+    if axis.dtype.kind == 'f' and np.all(np.isfinite(axis) & (axis == np.trunc(axis))):
+        return axis.astype(np.intp)
+    raise ValueError('frame-cache pixel index must be an integer')
+
+
 def _cache_frame(data: np.ndarray, row: np.ndarray, col: np.ndarray,
                  shape: tuple[int, int], dtype: np.dtype) -> csr_array | np.ndarray:
     """Decode only the selected pixels, retaining dtypes SciPy cannot represent."""
-    if row.size and (row.min() < 0 or row.max() >= shape[0]
-                     or col.min() < 0 or col.max() >= shape[1]):
-        raise ValueError('frame-cache pixel index is out of bounds')
-    # Older caches sometimes store their pixel coordinates as floats.
-    if row.dtype.kind not in 'iu' or col.dtype.kind not in 'iu':
-        row, col = row.astype(np.intp), col.astype(np.intp)
+    row, col = _integer_indices(row), _integer_indices(col)
     if _supports_csr(np.dtype(dtype)):
         return _frame_csr(data, row, col, shape, dtype)
     frame = np.zeros(shape, dtype=dtype)
-    np.add.at(frame, (row, col), data)
+    np.add.at(frame.ravel(), np.ravel_multi_index((row, col), shape), data)
     return frame
 
 
+def _npz_pixels(archive: _NpzReader, index: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    data = archive[f'{index}_data']
+    row, col = archive[f'{index}_row'], archive[f'{index}_col']
+    if data.ndim != 1 or row.shape != data.shape or col.shape != data.shape:
+        raise ValueError('frame-cache data, row and column must be equal-length vectors')
+    return data, _integer_indices(row), _integer_indices(col)
+
+
 def _npz_frame(archive: _NpzReader, index: int, shape: tuple[int, int],
-               dtype: np.dtype) -> csr_array | np.ndarray:
-    return _cache_frame(archive[f'{index}_data'], archive[f'{index}_row'],
-                        archive[f'{index}_col'], shape, dtype)
+               dtype: np.dtype, overflow: dict | None = None) -> csr_array | np.ndarray:
+    data, row, col = _npz_pixels(archive, index)
+    frame = _cache_frame(data, row, col, shape, dtype)
+    if (overflow is not None and dtype.kind in 'iu' and
+            (isinstance(frame, np.ndarray) or frame.nnz < len(data))):
+        # Map accumulation promotes duplicate integer counts before summing them.
+        wide = _frame_csr(data.astype(dtype, copy=False), row, col, shape, np.float64).tocoo()
+        original = np.asarray(frame[wide.row, wide.col]).ravel()
+        changed = wide.data != original
+        if np.any(changed):
+            overflow[index] = (wide.row[changed], wide.col[changed],
+                               original[changed], wide.data[changed])
+    return frame
 
 
-def _frame_pixels(frame: csr_array | np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _dense(frame: csr_array | np.ndarray) -> np.ndarray:
+    return frame.toarray() if hasattr(frame, 'toarray') else np.asarray(frame)
+
+
+def _frame_pixels(frame: csr_array | np.ndarray,
+                  overflow: tuple[np.ndarray, ...] | None = None) -> tuple[np.ndarray, np.ndarray]:
+    if overflow is not None:
+        row, col, original, counts = overflow
+        # Restore promoted integer sums only where the user hasn't edited the pixel.
+        keep = np.asarray(frame[row, col]).ravel() == original
+        frame = frame.astype(np.float64)
+        frame[row[keep], col[keep]] = counts[keep]
     if isinstance(frame, np.ndarray):
         ids = np.flatnonzero(frame)
         return ids, frame.ravel()[ids]
@@ -277,20 +310,21 @@ class ImageSeries:
         self._n_frames = int(self._arrs['nframes'])
         self._max_workers = max_workers
         self.omega = np.radians(self._arrs['omega'])   # (n_frames, 2): [start, stop]
-        self._images: list[csr_array] | None = None
+        self._images: list[csr_array | np.ndarray] | None = None
         self._lock = threading.Lock()
 
     def __getstate__(self) -> dict:
-        # The npz reader (an mmap) and lock can't be pickled, so the
-        # unpickled copy reopens the file instead
         state = self.__dict__.copy()
-        del state['_arrs'], state['_lock']
-        state['_images'] = None
+        state.pop('_arrs', None)
+        del state['_lock']
+        if self._images is not None:
+            state['_metadata'] = self.metadata
         return state
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__ = state
-        self._arrs = _NpzReader(self._filename, metadata_only=True)
+        if '_filename' in state and '_metadata' not in state:
+            self._arrs = _NpzReader(self._filename, metadata_only=True)
         self._lock = threading.Lock()
 
     @property
@@ -299,24 +333,27 @@ class ImageSeries:
 
     @property
     def dtype(self):
-        return np.dtype(self._dtype)
+        return self._images[0].dtype if self._images else np.dtype(self._dtype)
+
+    def _read_npz_frame(self, index: int, overflow: dict | None = None) -> csr_array | np.ndarray:
+        return _npz_frame(self._arrs, index, self._shape, self.dtype, overflow)
 
     def iter_frames(self) -> Iterator[csr_array | np.ndarray]:
         """Yield detector frames in acquisition order, decoding each as needed."""
+        if type(self).__getitem__ is not ImageSeries.__getitem__:
+            return (self[i] for i in range(len(self)))
         if self._images is not None or type(self).images is not ImageSeries.images:
             return iter(self.images)
-        return (_npz_frame(self._arrs, i, self.shape, self.dtype) for i in range(len(self)))
+        return map(self._read_npz_frame, range(len(self)))
 
     @property
-    def images(self) -> list[csr_array]:
+    def images(self) -> list[csr_array | np.ndarray]:
         with self._lock:
             if self._images is None:
-                arrs, shape, dtype = self._arrs, self._shape, self._dtype
+                self._map_overflow: dict[int, tuple[np.ndarray, ...]] = {}
 
-                def load_frames(lo: int, hi: int) -> list[csr_array]:
-                    return [_frame_csr(arrs[f'{i}_data'], arrs[f'{i}_row'],
-                                       arrs[f'{i}_col'], shape, dtype)
-                            for i in range(lo, hi)]
+                def load_frames(lo: int, hi: int) -> list[csr_array | np.ndarray]:
+                    return [self._read_npz_frame(i, self._map_overflow) for i in range(lo, hi)]
 
                 n_workers = min(self._max_workers, 8, max(self._n_frames, 1))
                 bounds = np.linspace(0, self._n_frames, n_workers + 1).astype(int)
@@ -327,17 +364,15 @@ class ImageSeries:
 
     def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
         """Stream sparse pixels without materializing the image series."""
-        if type(self).images is not ImageSeries.images:
-            yield from _pixel_chunks(map(_frame_pixels, self.iter_frames()), row_of_frame, max_pixels)
+        if self._images is not None or type(self) is not ImageSeries:
+            overflow = getattr(self, '_map_overflow', {}) if type(self) is ImageSeries else {}
+            pixels = (_frame_pixels(f, overflow.get(i)) for i, f in enumerate(self.iter_frames()))
+            yield from _pixel_chunks(pixels, row_of_frame, max_pixels)
             return
 
         def load_frame(i):
-            data = self._arrs[f'{i}_data']
-            row, col = self._arrs[f'{i}_row'], self._arrs[f'{i}_col']
-            if (np.any(row < 0) or np.any(row >= self._shape[0])
-                    or np.any(col < 0) or np.any(col >= self._shape[1])):
-                raise ValueError('frame-cache pixel index is out of bounds')
-            ids = row.astype(np.int64) * self._shape[1] + col
+            data, row, col = _npz_pixels(self._arrs, i)
+            ids = np.ravel_multi_index((row, col), self._shape)
             data = data.astype(self._dtype, copy=False)
             if np.any(np.diff(ids) <= 0):
                 # Coalesce before thresholding; promote integers to avoid overflow.
@@ -360,12 +395,19 @@ class ImageSeries:
 
     def __getitem__(self, key):
         if isinstance(key, tuple):
-            return self.images[key[0]][key[1:]].toarray()
+            return _dense(self.images[key[0]][key[1:]])
         return self.images[key]
+
+    def get_region(self, index: int, region: RegionType) -> np.ndarray:
+        rows, cols = slice(*region[0]), slice(*region[1])
+        if self._images is None and type(self) is ImageSeries:
+            frame = self._read_npz_frame(range(len(self))[index])
+            return _dense(frame[rows, cols])
+        return self[index, rows, cols]
 
     @property
     def metadata(self):
-        return {'omega': self._arrs['omega']}
+        return self._metadata if hasattr(self, '_metadata') else {'omega': self._arrs['omega']}
 
 
 class RoiImageSeries:
@@ -378,12 +420,18 @@ class RoiImageSeries:
 
     def __init__(self, panel: str, parent: ImageSeries,
                  roi: list, shape: tuple[int, int]):
+        if (len(roi) != 2 or len(shape) != 2 or
+                any(not isinstance(n, (int, np.integer)) for n in (*roi, *shape))):
+            raise ValueError(f'ROI for {panel!r} needs two integer offsets and dimensions')
+        if any(start < 0 or size <= 0 or int(start) + int(size) > limit
+               for start, size, limit in zip(roi, shape, parent.shape)):
+            raise ValueError(f'ROI {roi}, shape {shape} is outside parent image {parent.shape}')
         self.panel = panel
         self._parent = parent
-        self._roi = roi
-        self._shape = shape
+        self._roi = tuple(map(int, roi))
+        self._shape = int(shape[0]), int(shape[1])
         self.omega = parent.omega
-        self._images: list[csr_array] | None = None
+        self._images: list[csr_array | np.ndarray] | None = None
 
     @property
     def shape(self) -> tuple[int, int]:
@@ -395,7 +443,11 @@ class RoiImageSeries:
         return frames[0].dtype if frames else self._parent.dtype
 
     @property
-    def images(self) -> list[csr_array]:
+    def _slices(self) -> tuple[slice, ...]:
+        return tuple(slice(start, start + size) for start, size in zip(self._roi, self.shape))
+
+    @property
+    def images(self) -> list[csr_array | np.ndarray]:
         if self._images is None:
             r0, c0 = self._roi
             rows, cols = self._shape
@@ -411,17 +463,23 @@ class RoiImageSeries:
         """Yield each parent frame cropped to this panel's region of interest."""
         if self._images is not None or type(self).images is not RoiImageSeries.images:
             return iter(self.images)
-        r0, c0 = self._roi
-        rows, cols = self._shape
-        return (image[r0:r0 + rows, c0:c0 + cols] for image in self._parent.iter_frames())
+        crop = self._slices
+        return (image[crop] for image in self._parent.iter_frames())
 
     def __len__(self):
         return len(self._parent)
 
     def __getitem__(self, key):
         if isinstance(key, tuple):
-            return self.images[key[0]][key[1:]].toarray()
+            return _dense(self.images[key[0]][key[1:]])
         return self.images[key]
+
+    def get_region(self, index: int, region: RegionType) -> np.ndarray:
+        if self._images is None and type(self) is RoiImageSeries:
+            rows, cols = (slice(*axis).indices(size)[:2] for axis, size in zip(region, self.shape))
+            r, c = self._roi
+            return self._parent.get_region(index, ((r + rows[0], r + rows[1]), (c + cols[0], c + cols[1])))
+        return self[index, slice(*region[0]), slice(*region[1])]
 
     @property
     def metadata(self):

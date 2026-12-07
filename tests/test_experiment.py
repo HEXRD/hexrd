@@ -273,6 +273,19 @@ def test_roi_image_series_slices_parent(tmp_path):
         assert np.array_equal(np.asarray(top.images[i].todense()), frame[:3, :])
         assert np.array_equal(np.asarray(bottom.images[i].todense()),
                               frame[3:6, 2:8])
+    # Applications can override images to calibrate a detector before indexing.
+    class CalibratedSeries(ImageSeries):
+        @property
+        def images(self):
+            return [2 * frame for frame in super().images]
+
+    calibrated = CalibratedSeries('p', str(path))
+    for view, crop in ((calibrated, np.s_[:, :]),
+                       (RoiImageSeries('top', calibrated, [0, 0], (3, 8)), np.s_[:3, :])):
+        _, counts, _, _ = next(view.pixel_chunks([0, 1]))
+        assert counts.sum() == 2 * sum(frame[crop].sum() for frame in frames)
+        assert view[0].sum() == 2 * frames[0][crop].sum()
+
     # the parent's frames were decompressed once and shared
     assert top._parent is bottom._parent
 
@@ -283,24 +296,6 @@ def test_roi_image_series_slices_parent(tmp_path):
         assert np.array_equal(np.asarray(top2.images[i].todense()), frame[:3, :])
         assert np.array_equal(np.asarray(bottom2.images[i].todense()),
                               frame[3:6, 2:8])
-
-
-def test_streamed_pixels_preserve_parent_calibration(tmp_path):
-    from hexrd.core.experiment import RoiImageSeries
-
-    class CalibratedSeries(ImageSeries):
-        @property
-        def images(self):
-            return [2 * frame for frame in super().images]
-
-    path = tmp_path / 'panel.npz'
-    _write_frame_cache(path, [np.array([[0, 0], [0, 7]])], [[0., 1.]])
-    parent = CalibratedSeries('panel', str(path))
-    crop = RoiImageSeries('crop', parent, [1, 1], (1, 1))
-    for series in (crop, parent):
-        _, counts, _, _ = next(series.pixel_chunks([0]))
-        np.testing.assert_array_equal(counts, [14.])
-        assert series[0].sum() == 14
 
 
 # ---------------------------------------------------------------------------
@@ -775,7 +770,7 @@ def test_registered_image_series_and_metadata_panel(synthetic_config, style, mon
 
 
 @pytest.mark.parametrize('dtype', [np.uint16, np.float64])
-@pytest.mark.parametrize('index_dtype', [np.uint16, np.float64])
+@pytest.mark.parametrize('index_dtype', [np.uint16, np.uint64, np.float64])
 def test_fch5_filter_coalesces_before_thresholding(tmp_path, dtype, index_dtype):
     from hexrd.hedm.experiment import _fch5_pixels
 
@@ -815,6 +810,29 @@ def test_map_images_use_detector_shape(synthetic_config):
     experiment = HedmExperiment(str(synthetic_config))
     np.testing.assert_array_equal(build_eta_omega_maps(experiment, plane).ring_maps, expected)
     assert experiment.image_series_list[0]._images is None
+
+
+def test_detector_views_feed_the_map(synthetic_config: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from hexrd.core import imageseries
+    from hexrd.core.material.crystallography import PlaneData
+    from hexrd.hedm.find_orientations import build_eta_omega_maps
+
+    monkeypatch.setenv('XDG_CACHE_HOME', str(synthetic_config.parent / 'cache'))
+    setup = HedmExperiment(str(synthetic_config))
+    plane = PlaneData(np.array([[1], [0], [0]]), [100.], 'Oh', setup.beam_energy, .0025)
+    omega = np.degrees(setup.image_series_list[0].omega)
+    with h5py.File(synthetic_config.with_suffix('.h5'), 'w') as f:
+        frame = f.create_dataset('pixels', data=np.ones((4, 6)))
+        raw = imageseries.open(None, 'function', func=lambda i: frame, num_frames=len(omega), meta={'omega': omega})
+        corrected = imageseries.process.ProcessedImageSeries(raw, [('gain', 2.)])
+        corrected.addop('gain', np.add)
+        before, after = [HedmExperiment.from_objects(setup.instrument, {'p0': series}, plane, setup.config)
+                         for series in (raw, corrected)]
+        corrected.addop('gain', np.multiply)  # Change the calibration after opening the experiment.
+        rings = before.get_active_material().plane_data
+        expected = build_eta_omega_maps(before, rings).ring_maps
+        assert np.nanmax(expected) > 0
+        np.testing.assert_array_equal(build_eta_omega_maps(after, rings).ring_maps, 2 * expected)
 
 
 def test_grouped_panel_roi_config(synthetic_config):

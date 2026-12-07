@@ -144,6 +144,15 @@ def test_multi_frame_indexing_and_file_and_frame_logic(tmp_path):
         del adapter
 
 
+def test_one_selected_exposure_per_multiframe_file(tmp_path):
+    touch_files(tmp_path, ['multi.img'])
+    path, _ = write_yaml_file(tmp_path, tmp_path, 'multi.img',
+                              options={'empty-frames': 1, 'max-file-frames': 1})
+    series = imf.ImageFilesImageSeriesAdapter(path)
+    assert len(series) == 1
+    np.testing.assert_array_equal(series[0], FakeFabioImage('multi.img').getframe(1).data)
+
+
 def test__checkvalue_consistency_and_error():
     assert imf.ImageFilesImageSeriesAdapter._checkvalue(None, 5, "msg") == 5
     assert imf.ImageFilesImageSeriesAdapter._checkvalue(5, 5, "msg") == 5

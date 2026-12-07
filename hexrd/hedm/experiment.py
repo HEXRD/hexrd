@@ -7,7 +7,7 @@ with the settings for find-orientations and fit-grains.
 import enum
 import os
 import threading
-from functools import lru_cache, partial
+from functools import cached_property, lru_cache, partial
 from typing import Any, Literal, Optional
 
 import numpy as np
@@ -15,7 +15,7 @@ from pydantic import Field, NonNegativeFloat, TypeAdapter, field_validator
 from pydantic.dataclasses import dataclass
 
 from hexrd.core.experiment import (
-    Beam, Experiment, ImageSeries, _cache_frame, _frame_pixels, _pixel_chunks,
+    Beam, Experiment, ImageSeries, _cache_frame, _frame_pixels, _pixel_chunks, _supports_csr,
 )
 
 _FCH5_PARALLEL_MIN_PIXELS = 128 * 1024**2
@@ -34,10 +34,7 @@ def _fch5_pixels(group, start, stop, shape, dtype, threshold):
     data = group['data'][int(start):int(stop), 0].astype(dtype, copy=False)
     canonical = indices.dtype.kind in 'iu'
     if canonical:
-        if np.any(indices < 0) or np.any(indices >= shape):
-            raise ValueError('frame-cache pixel index is out of bounds')
-        ids = np.multiply(indices[:, 0], shape[1], dtype=np.int64)
-        ids += indices[:, 1]
+        ids = np.ravel_multi_index(indices.T, shape)
         canonical = np.all(ids[1:] > ids[:-1])
     if not canonical:
         ids, data = _frame_pixels(_cache_frame(data, *indices.T, shape, dtype))
@@ -59,10 +56,11 @@ class _AdapterImageSeries(ImageSeries):
     def __init__(self, panel, filename, fmt, args, max_workers=1):
         from hexrd.core import imageseries
         from hexrd.core.imageseries.load.imagefiles import ImageFilesImageSeriesAdapter
+        from hexrd.core.imageseries.load.rawimage import RawImageSeriesAdapter
 
         self._initialize(panel, imageseries.open(filename, fmt, **args), max_workers)
-        # File lists already hold the acquisition order and open each frame separately.
-        if type(self._series._adapter) is not ImageFilesImageSeriesAdapter:
+        # Keep the resolved files and raw acquisition metadata in workers.
+        if type(self._series._adapter) not in (ImageFilesImageSeriesAdapter, RawImageSeriesAdapter):
             self._open = partial(imageseries.open, filename, fmt, **args)
 
     def _initialize(self, panel, series, max_workers):
@@ -78,29 +76,40 @@ class _AdapterImageSeries(ImageSeries):
         self._images = None
         self._lock = threading.Lock()
 
-    @property
-    def _frame_source(self):
-        from hexrd.core.imageseries.process import ProcessedImageSeries
+    def __getstate__(self) -> dict:
+        state = super().__getstate__()
+        if self._images or '_open' in state:
+            state.pop('_series', None)
+        if self._images:
+            state.pop('_open', None)
+        return state
 
-        # Processed series read frame zero to determine shape and dtype.
-        if type(self._series) is ProcessedImageSeries:
-            from ._images import lazy_images
-            return lazy_images(self._series)
-        return self._series
+    @cached_property
+    def _series(self):
+        return self._open()  # A spawned worker reopens the source on first use.
+
+    @property
+    def _reader(self):
+        from ._images import lazy_images
+        reader = lazy_images(self)
+        return self._series if reader is self else reader
 
     @property
     def shape(self) -> tuple[int, int]:
-        return tuple(self._frame_source.shape)
+        return self._images[0].shape if self._images else tuple(self._reader.shape)
 
     @property
     def dtype(self) -> np.dtype:
-        return np.dtype(self._frame_source.dtype)
+        return self._images[0].dtype if self._images else np.dtype(self._reader.dtype)
 
     def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
         from hexrd.core.imageseries import ImageSeries as RegisteredImages
-        from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
+        from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _fch5_frame_bounds
         from hexrd.hedm._progress import activity, check_cancelled
 
+        if self._images is not None:
+            yield from super().pixel_chunks(row_of_frame, max_pixels, threshold)
+            return
         if isinstance(self._series, ImageSeries):
             yield from self._series.pixel_chunks(row_of_frame, max_pixels, threshold)
             return
@@ -110,7 +119,7 @@ class _AdapterImageSeries(ImageSeries):
             import psutil
 
             with adapter._fch5_group_cm() as group:
-                frames = group['frame_ids'][()].reshape(-1, 2)
+                frames = _fch5_frame_bounds(group, len(self))
                 shape, dtype = tuple(adapter.shape), adapter.dtype
                 largest = max((int(stop) - int(start) for start, stop in frames), default=0)
                 budget = min(16 * 1024**3, psutil.virtual_memory().available // 4)
@@ -153,23 +162,31 @@ class _AdapterImageSeries(ImageSeries):
         yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
 
     def iter_frames(self):
-        from ._images import lazy_images
+        if self._images is not None:
+            return iter(self._images)
+        reader = self._reader
+        if reader is self._series:
+            from scipy.sparse import csr_array
+            # Use the caller's already-loaded and possibly edited frames.
+            return (csr_array(f, copy=True) if _supports_csr(f.dtype) else np.array(f, copy=True)
+                    for f in reader)
+        return iter(reader)
 
-        return iter(lazy_images(self)) if self._images is None else iter(self._images)
+    def get_region(self, index: int, region: tuple[tuple[int, int], tuple[int, int]]) -> np.ndarray:
+        if self._images is not None:
+            return super().get_region(index, region)
+        return self._reader.get_region(index, region)
 
     @property
     def images(self):
         with self._lock:
             if self._images is None:
-                from scipy.sparse import csr_array
-
-                frames = self._frame_source
-                self._images = [csr_array(frames[i]) for i in range(len(self))]
+                self._images = list(self.iter_frames())
         return self._images
 
     @property
     def metadata(self):
-        return self._series.metadata
+        return self._metadata if hasattr(self, '_metadata') else self._series.metadata
 
 
 class SeedSearchMethod(enum.StrEnum):

@@ -84,7 +84,7 @@ class _NpzReader:
                 self._archive = zipfile.ZipFile(self._buf)
             return self._archive
 
-    def _index(self, metadata_only):
+    def _index(self, metadata_only=False):
         from hexrd.core.extensions import transforms
 
         members = transforms._npzIndex(self._buf, metadata_only)
@@ -97,7 +97,7 @@ class _NpzReader:
 
     def _complete(self, name=None):
         if self._metadata_only and (name is None or name + '.npy' not in self._members):
-            self._index(False)
+            self._index()
 
     def __getitem__(self, name):
         self._complete(name)
