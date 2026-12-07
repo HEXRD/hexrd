@@ -21,6 +21,8 @@ File readers and working arrays use additional memory.
 Sorted FCH5 files support spot-row reads. Dense HDF5 supports spot-rectangle reads with caching disabled.
 Frame selections preserve spot access for both formats, NPZ and NumPy arrays.
 Pixel processing, including dark subtraction, runs before sampling.
+On uncropped, file-backed FCH5 panels, workers can use spare cache space to reuse
+a spot window when a later request falls entirely inside it.
 
 Workers use the same detector file list throughout the fit. Edits to the Python `images` property carry
 through to fitting and fresh eta/omega maps. Spawned workers receive a copy of materialized frames.
