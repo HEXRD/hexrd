@@ -99,8 +99,8 @@ class Incoherent_material:
         WPPF, puts it on the scale of the Bragg intensities.
 
         For the "experimental" model type it is instead the measured
-        intensity interpolated onto tth, with no scaling. WPPF adds it to
-        the pattern as is.
+        intensity interpolated onto tth, multiplied by scale. WPPF adds it
+        to the pattern as is.
 
     Attributes
     ----------
@@ -126,6 +126,10 @@ class Incoherent_material:
         2theta (degrees) and incoherent intensity in observed intensity
         units. It is linearly interpolated onto tth; the intensity is zero
         outside the 2theta range of the data.
+
+    scale : float
+        only used for the "experimental" model type. Scale factor applied
+        to the whole measured intensity.
     '''
 
     def __init__(
@@ -136,12 +140,14 @@ class Incoherent_material:
         composition: dict[str, float] | None = None,
         model_type: str = 'computed',
         model_data: np.ndarray | None = None,
+        scale: float = 1.0,
     ):
         self.mat = material
         self._wavelength = wavelength
         self._composition = composition
         self.model_type = model_type
         self.model_data = model_data
+        self.scale = 1.0 if scale is None else scale
         self.validate()
         self.tth = tth
 
@@ -277,10 +283,10 @@ class Incoherent_material:
         to Angstrom units.
 
         for the experimental model type this is the measured intensity
-        interpolated onto the current tth, with nothing else applied.
+        interpolated onto the current tth and multiplied by scale.
         """
         if self.model_type == 'experimental':
-            return np.interp(
+            return self.scale * np.interp(
                 self.tth,
                 self.model_data[:, 0],
                 self.model_data[:, 1],
@@ -319,6 +325,10 @@ class Incoherent:
         phase name --> n x 2 array of 2theta (degrees) and intensity, for
         the phases with the "experimental" model type. The same data is used
         for every wavelength.
+
+    scale : dict, optional
+        phase name --> scale factor of the experimental data. Phases not
+        listed use 1.
     '''
 
     def __init__(
@@ -328,11 +338,13 @@ class Incoherent:
         composition: dict[str, dict[str, float]] | None = None,
         model_type: dict[str, str] | None = None,
         model_data: dict[str, np.ndarray] | None = None,
+        scale: dict[str, float] | None = None,
     ):
         self.tth = tth
         self.composition = {} if composition is None else composition
         self.model_type = {} if model_type is None else model_type
         self.model_data = {} if model_data is None else model_data
+        self.scale = {} if scale is None else scale
         self.incoherent_models = {}
         self.phases = phases
 
@@ -359,4 +371,5 @@ class Incoherent:
                     composition=self.composition.get(pname),
                     model_type=self.model_type.get(pname, 'computed'),
                     model_data=self.model_data.get(pname),
+                    scale=self.scale.get(pname, 1.0),
                 )

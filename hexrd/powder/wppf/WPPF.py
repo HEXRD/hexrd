@@ -77,20 +77,15 @@ def _unique_profiles(
     return tth[idx], dsp[idx], hkls[idx], xs[idx], Isum, inv
 
 
-def _experimental_incoherent_signal(
-    incoherent_model: Incoherent, phase_name: str, wavelength_name: str
-) -> np.ndarray:
-    # The measured incoherent intensity is already the total over all
-    # wavelengths of the beam, in observed intensity units. Since WPPF sums
-    # the signal over the wavelengths, it is returned unweighted for the
-    # first wavelength of the phase and as zeros for the others, so it is
-    # added to the pattern only once.
-    models = incoherent_model.incoherent_models[phase_name]
-    inc_mat = models[wavelength_name]
-    if wavelength_name != next(iter(models)):
-        return np.zeros(inc_mat.tth.shape)
-
-    return inc_mat.incoherent_lineout
+def _normalized_wavelength_weight(
+    phases: Phases_LeBail | Phases_Rietveld, wavelength_name: str
+) -> float:
+    # The wavelength weights are normalized to sum to one, so that the
+    # incoherent intensity summed over the wavelengths is not changed by
+    # them. For the experimental model, the measured intensity is already
+    # the total over all wavelengths of the beam, in observed intensity units.
+    total = sum(v[1] for v in phases.wavelength.values())
+    return phases.wavelength[wavelength_name][1] / total
 
 
 class AbstractWPPF(ABC):
@@ -1416,9 +1411,9 @@ class LeBail(AbstractWPPF):
     ) -> np.ndarray:
         # only the experimental model is allowed for LeBail (checked in the
         # incoherent_model setter)
-        return _experimental_incoherent_signal(
-            self.incoherent_model, phase_name, wavelength_name
-        )
+        inc_mat = self.incoherent_model.incoherent_models[phase_name][wavelength_name]
+        weight = _normalized_wavelength_weight(self.phases, wavelength_name)
+        return weight * inc_mat.incoherent_lineout
 
     def CalcIobs(self):
         """
@@ -2670,9 +2665,9 @@ class Rietveld(AbstractWPPF):
         k = wavelength_name
 
         inc_mat = self.incoherent_model.incoherent_models[p][k]
-        weight = self.phases.wavelength[k][1]
+        weight = _normalized_wavelength_weight(self.phases, k)
         if inc_mat.model_type == 'experimental':
-            return _experimental_incoherent_signal(self.incoherent_model, p, k)
+            return weight * inc_mat.incoherent_lineout
 
         lp = self.polfactor_full_inc
         pf = self.phases[p][k].pf / self.phases[p][k].vol ** 2

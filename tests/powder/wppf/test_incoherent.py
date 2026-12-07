@@ -211,3 +211,36 @@ def test_wrapper_composition_override():
 def test_wrapper_rejects_bad_phases():
     with pytest.raises(ValueError):
         Incoherent(phases=None, tth=TTH)
+
+
+def test_lebail_experimental_scale_and_weights():
+    m = make_lif()
+    kwargs = wppf_kwargs(m)
+    # weights that do not sum to one
+    kwargs['wavelength'] = {
+        'k1': [_angstrom(LAM), 1.0],
+        'k2': [_angstrom(LAM * 1.001), 0.5],
+    }
+    fit = LeBail(**kwargs)
+    data = np.column_stack((TTH, np.linspace(1.0, 2.0, TTH.size)))
+    inc = Incoherent(
+        phases=fit.phases,
+        tth=fit.tth_list,
+        model_type={'LiF': 'experimental'},
+        model_data={'LiF': data},
+        scale={'LiF': 3.0},
+    )
+    fit.incoherent_model = inc
+
+    # summed over wavelengths it is the measured intensity times the scale
+    total = sum(fit.calculate_scaled_incoherent_signal('LiF', k) for k in ('k1', 'k2'))
+    expected = 3.0 * np.interp(fit.tth_list, data[:, 0], data[:, 1])
+    np.testing.assert_allclose(total, expected, rtol=1e-12)
+
+
+def test_lebail_computed_not_implemented():
+    m = make_lif()
+    fit = LeBail(**wppf_kwargs(m))
+    inc = Incoherent(phases=fit.phases, tth=fit.tth_list)
+    with pytest.raises(NotImplementedError):
+        fit.incoherent_model = inc
