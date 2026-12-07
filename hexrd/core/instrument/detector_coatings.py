@@ -90,6 +90,10 @@ class AbstractLayer:
         self._formula = value
 
     def absorption_length(self, energy):
+        # A layer with no thickness is absent; it absorbs nothing
+        if np.isclose(self.thickness, 0):
+            return np.inf
+
         if isinstance(energy, float):
             energy_inp = np.array([energy])
         elif isinstance(energy, list):
@@ -112,6 +116,10 @@ class AbstractLayer:
             return abs_length
 
     def energy_absorption_length(self, energy):
+        # A layer with no thickness is absent; it absorbs nothing
+        if np.isclose(self.thickness, 0):
+            return np.inf
+
         if isinstance(energy, float):
             energy_inp = np.array([energy])
         elif isinstance(energy, list):
