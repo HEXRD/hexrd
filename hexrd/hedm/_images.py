@@ -5,6 +5,7 @@ from collections.abc import Callable
 from copy import copy
 from functools import cached_property, lru_cache, partial
 from math import prod
+from threading import Lock
 from types import MethodType
 from typing import Any, TypeAlias, overload
 
@@ -39,7 +40,8 @@ def _hdf5_window(pixels: tuple, shape: tuple[int, int]) -> tuple[tuple, tuple] |
     return None
 
 
-def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple | None) -> FrameReader:
+def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple | None,
+                 prepare: Callable[[Frame, bool], Frame], sparse: bool) -> FrameReader:
     """Read spot rows from disk. Unsorted frames and duplicate pixels use whole-frame sums."""
     if isinstance(source._fname, h5py.Group):
         group = source._fname[source._path] if source._path else source._fname
@@ -86,7 +88,87 @@ def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple |
                     return patch
         return read(start, stop)
 
-    return frame
+    def sample(i: int, pixels: tuple) -> Frame:
+        return _sample(prepare(frame(i, pixels), not pixels), pixels, not sparse)
+
+    # Reserve space for HDF5 chunks and one row-offset table per frame.
+    available = max(0, budget // 2 - len(source) * table_bytes)
+    if (not sparse or roi or not isinstance(source._fname, (str, os.PathLike))
+            or not _supports_csr(dtype) or indices.dtype.kind not in 'iu'):
+        return sample
+
+    def crop(i: int, rows: slice, cols: slice) -> np.ndarray:
+        start, stop = map(int, bounds[i])
+        table = offsets(start, stop)
+        if table is not None:
+            pointers = table[rows.start:rows.stop + 1]
+            lo, hi = pointers[0], pointers[-1]
+            columns = indices[lo:hi, 1]
+            if not columns.size or (columns.min() >= 0 and columns.max() < shape[1]):
+                strip = csr_array(
+                    (values[lo:hi, 0], columns, pointers - lo),
+                    shape=(rows.stop - rows.start, shape[1]), dtype=dtype,
+                )
+                strip.sum_duplicates()
+                if strip.nnz == hi - lo:
+                    return strip[:, cols].toarray()
+        return _dense(prepare(read(start, stop), False)[rows, cols])
+
+    return _spot_windows(sample, crop, shape, dtype.itemsize, available)
+
+
+def _spot_windows(sample: FrameReader, crop: Callable[[int, slice, slice], np.ndarray],
+                  shape: tuple[int, int], itemsize: int, budget: int) -> FrameReader:
+    """Reuse the measured detector rectangle when a refinement narrows its search."""
+    windows: OrderedDict[tuple[int, int, int], tuple[int, int, np.ndarray]] = OrderedDict()
+    used = 0
+    lock = Lock()
+    # Allow for the array header, bounds, and cache entry.
+    entry_overhead = 512
+
+    def read(i: int, pixels: tuple) -> Frame:
+        nonlocal used
+        if (len(pixels) != 2
+                or not all(type(p) is np.ndarray and p.ndim == 2 for p in pixels)
+                or pixels[0].shape != pixels[1].shape):
+            return sample(i, pixels)
+        window = _hdf5_window(pixels, shape)
+        if window is None:
+            return sample(i, pixels)
+        (rows, cols), local = window
+        height, width = rows.stop - rows.start, cols.stop - cols.start
+        area = height * width
+        # Widely separated indices can enclose most of the detector.
+        if area > 4 * pixels[0].size:
+            return sample(i, pixels)
+        charge = area * itemsize + entry_overhead
+        if charge > budget:
+            return crop(i, rows, cols)[local]
+
+        # Index window centers on a 64-pixel grid.
+        key = (i, (rows.start + rows.stop) // 128, (cols.start + cols.stop) // 128)
+        with lock:
+            previous = windows.get(key)
+            if previous is not None:
+                r, c, block = previous
+                y, x = rows.start - r, cols.start - c
+                if 0 <= y <= block.shape[0] - height and 0 <= x <= block.shape[1] - width:
+                    windows.move_to_end(key)
+                    region = block[y:y + height, x:x + width]
+                    return region[local]
+        block = crop(i, rows, cols)
+        with lock:
+            previous = windows.pop(key, None)
+            if previous is not None:
+                used -= previous[2].nbytes + entry_overhead
+            while used + charge > budget:
+                _, (_, _, evicted) = windows.popitem(last=False)
+                used -= evicted.nbytes + entry_overhead
+            windows[key] = rows.start, cols.start, block
+            used += charge
+        return block[local]
+
+    return read
 
 
 def _cached_frames(load: Callable[[int], Frame], budget: int) -> Callable[[int], Frame]:
@@ -175,8 +257,7 @@ class LazyImages(ImageSeriesABC):
             return frame
 
         if style == 'fch5':
-            rows = _fch5_reader(source, budget, roi)
-            return lambda i, pixels: _sample(prepare(rows(i, pixels), not pixels), pixels, not sparse)
+            return _fch5_reader(source, budget, roi, prepare, sparse)
         windows = False
         load: Callable[[int], Frame]
         if style:

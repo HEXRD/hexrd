@@ -50,14 +50,17 @@ def cache_file(tmp_path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize('view', ['registered', 'panel', 'roi'])
-def test_fch5_pixels_match_eager(cache_file: Path, view: str) -> None:
+@pytest.mark.parametrize('view, budget', [
+    ('registered', 0), ('roi', 0), ('panel', 0), ('panel', 4096),
+])
+def test_fch5_pixels_match_eager(cache_file: Path, view: str, budget: int) -> None:
     source = imageseries.open(str(cache_file), 'frame-cache', style='fch5')
     panel = panel_view(source)
     series = {'registered': source, 'panel': panel, 'roi': RoiImageSeries('crop', panel, [1, 1], (3, 4))}
     eager = OmegaImageSeries(series[view])
-    lazy = lazy_images(eager)
+    lazy = lazy_images(eager, budget)
     rows, cols = np.array([[0, 1, -1]]), np.array([[2, 1, -1]])
+    grid = tuple(np.indices(lazy.shape))
     for i in range(len(eager)):
         expected, actual = eager[i], lazy[i]
         if issparse(expected):
@@ -67,6 +70,7 @@ def test_fch5_pixels_match_eager(cache_file: Path, view: str) -> None:
         np.testing.assert_array_equal(actual, expected, strict=True)
         assert actual.tobytes() == expected.tobytes()  # Includes the sign of zero.
         assert lazy[i, rows, cols].tobytes() == eager[i, rows, cols].tobytes()
+        assert lazy[i, *grid].tobytes() == eager[i, *grid].tobytes()
         for row_range in ((0, 1), (1, 2), (0, 0)):
             bounds = (row_range, (0, lazy.shape[1]))
             assert lazy.get_region(i, bounds).tobytes() == eager.get_region(i, bounds).tobytes()
@@ -199,6 +203,26 @@ def detector_series(directory: Path, fmt: str, frames: np.ndarray) -> NpzImages 
             meta={'omega': '++np.array', 'omega-array': OMEGA.tolist()})))
         return imageseries.open(str(descriptor), 'frame-cache', style=fmt)
     return imageseries.open(str(path), 'frame-cache')
+
+
+def test_fch5_reuses_only_contained_spots(tmp_path: Path, hdf5_reads: dict) -> None:
+    frames = np.arange(3 * 64 * 64, dtype=np.int16).reshape(3, 64, 64)
+    # One 32-by-40 spot fits alongside HDF5 chunks and row tables.
+    reader = lazy_images(detector_series(tmp_path, 'fch5', frames), 10 * 1024)
+    for frame, row, col, height, width, reads in [
+        (0, 1, 1, 32, 40, 1),
+        (0, 2, 2, 1, 2, 1),
+        (0, 31, 23, 32, 40, 2),
+        (1, 31, 23, 32, 40, 3),
+        (0, 31, 23, 32, 40, 4),
+    ]:
+        rr, cc = np.mgrid[row:row + height, col:col + width]
+        actual = reader[frame, rr, cc]
+        np.testing.assert_array_equal(actual, frames[frame, rr, cc], strict=True)
+        actual.fill(0)
+        assert len(hdf5_reads['/data']) == reads
+    restored = worker_copy(reader)
+    np.testing.assert_array_equal(restored[frame, rr, cc], frames[frame, rr, cc])
 
 
 @pytest.mark.parametrize('fmt, dtype', [('npz', '?'), ('npz', 'f2'), ('npz', 'c8'),
