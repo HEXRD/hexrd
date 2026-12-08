@@ -328,7 +328,8 @@ class Incoherent:
 
     scale : dict, optional
         phase name --> scale factor of the experimental data. Phases not
-        listed use 1.
+        listed use 1. In WPPF it is the refinable parameter
+        <phase>_incoherent_scale.
     '''
 
     def __init__(

@@ -672,8 +672,21 @@ class AbstractWPPF(ABC):
         if self.amorphous_model is not None:
             self._set_amorphous_params_vals_to_class(params)
 
+        self._set_incoherent_params_vals_to_class(params)
+
         # In case U, V, or W were modified...
         self.on_smoothing_modified()
+
+    def _set_incoherent_params_vals_to_class(self, params: lmfit.Parameters):
+        if self.incoherent_model is None:
+            return
+
+        # scale factors of the experimental incoherent models
+        for p, models in self.incoherent_model.incoherent_models.items():
+            nn = f'{p}_incoherent_scale'
+            if nn in params:
+                for inc_mat in models.values():
+                    inc_mat.scale = params[nn].value
 
     def _set_amorphous_params_vals_to_class(self, params: lmfit.Parameters):
         if self.amorphous_model is None:
@@ -1101,6 +1114,7 @@ class LeBail(AbstractWPPF):
             self.peakshape,
             self.bkgmethod,
             amorphous_model=self.amorphous_model,
+            incoherent_model=self.incoherent_model,
         )
 
     def _add_phase_params(self, params: lmfit.Parameters):
@@ -1822,6 +1836,7 @@ class Rietveld(AbstractWPPF):
             init_val=self.cheb_init_coef,
             amorphous_model=self.amorphous_model,
             texture_model=self.texture_model,
+            incoherent_model=self.incoherent_model,
         )
 
     @AbstractWPPF.params.setter

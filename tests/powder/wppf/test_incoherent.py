@@ -244,3 +244,28 @@ def test_lebail_computed_not_implemented():
     inc = Incoherent(phases=fit.phases, tth=fit.tth_list)
     with pytest.raises(NotImplementedError):
         fit.incoherent_model = inc
+
+
+@pytest.mark.parametrize('method', [Rietveld, LeBail])
+def test_experimental_scale_is_refined(method):
+    m = make_lif()
+    fit = method(**wppf_kwargs(m))
+    data = np.column_stack((TTH, np.linspace(1.0, 2.0, TTH.size)))
+    fit.incoherent_model = Incoherent(
+        phases=fit.phases,
+        tth=fit.tth_list,
+        model_type={'LiF': 'experimental'},
+        model_data={'LiF': data},
+    )
+
+    # the scale factor is a parameter like the amorphous scale
+    params = fit.generate_default_parameters()
+    assert params['LiF_incoherent_scale'].value == 1.0
+    assert not params['LiF_incoherent_scale'].vary
+
+    params['LiF_incoherent_scale'].value = 2.0
+    fit._set_params_vals_to_class(params)
+    expected = 2.0 * np.interp(fit.tth_list, data[:, 0], data[:, 1])
+    np.testing.assert_allclose(
+        fit.calculate_scaled_incoherent_signal('LiF', 'k'), expected
+    )
