@@ -47,6 +47,10 @@ class EigerStreamV2ImageSeriesAdapter(ImageSeriesAdapter):
         For man_diff, the multiplier is utilitzed in the expression:
 
             threshold_1 - multiplier * threshold_2
+
+        Pixels that are saturated (the max value of the integer dtype,
+        e.g. 2^32 - 1) in either threshold are set to that saturated value
+        in the man_diff result, so they are still treated as saturated.
         """
         return self._threshold_setting
 
@@ -61,6 +65,10 @@ class EigerStreamV2ImageSeriesAdapter(ImageSeriesAdapter):
         For man_diff, the multiplier is utilitzed in the expression:
 
             threshold_1 - multiplier * threshold_2
+
+        Pixels that are saturated (the max value of the integer dtype,
+        e.g. 2^32 - 1) in either threshold are set to that saturated value
+        in the man_diff result, so they are still treated as saturated.
         """
         possible_values = [
             'threshold_1',
@@ -130,6 +138,17 @@ class EigerStreamV2ImageSeriesAdapter(ImageSeriesAdapter):
             threshold_1_data = self._load_frame(idx, 'threshold_1')
             threshold_2_data = self._load_frame(idx, 'threshold_2')
             data = threshold_1_data - self.multiplier * threshold_2_data
+
+            # Saturated pixels hold the max value of the integer dtype. The
+            # difference is meaningless if either threshold is saturated, and
+            # it can come out as a huge positive or negative number. Report
+            # those pixels as saturated instead.
+            if np.issubdtype(threshold_1_data.dtype, np.integer):
+                sat_value = np.iinfo(threshold_1_data.dtype).max
+                saturated = (threshold_1_data == sat_value) | (
+                    threshold_2_data == sat_value
+                )
+                data[saturated] = sat_value
         else:
             data = self._load_frame(idx, self.threshold_setting)
 
