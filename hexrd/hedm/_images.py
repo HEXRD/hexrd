@@ -16,6 +16,7 @@ from hexrd.core import imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
 from hexrd.core.experiment import _cache_frame, _dense, _npz_frame, _supports_csr
 from hexrd.core.imageseries.imageseriesabc import ImageSeriesABC, RegionType
+from hexrd.core.imageseries.load.array import ArrayImageSeriesAdapter
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _fch5_frame_bounds
 from hexrd.core.imageseries.load.hdf5 import HDF5ImageSeriesAdapter
 from hexrd.core.imageseries.omega import OmegaImageSeries
@@ -32,7 +33,7 @@ def _hdf5_window(pixels: tuple, shape: tuple[int, int]) -> tuple[tuple, tuple] |
     if len(pixels) == 2:
         if all(isinstance(p, slice) and p.step in (None, 1) for p in pixels):
             return pixels, ()
-        if all(isinstance(p, np.ndarray) and p.dtype.kind in 'iu' and p.size for p in pixels):
+        if all(type(p) is np.ndarray and p.dtype.kind in 'iu' and p.size for p in pixels):
             box = tuple(slice(int(p.min()), int(p.max()) + 1) for p in pixels)
             if all(0 <= s.start and s.stop <= n for s, n in zip(box, shape)):
                 return box, tuple(p - s.start for p, s in zip(pixels, box))
@@ -238,6 +239,40 @@ class LazyImages(ImageSeriesABC):
         return np.asarray(self[index, slice(*region[0]), slice(*region[1])])
 
 
+class _SelectedFrames(LazyImages):
+    """Read spots in the original detector coordinates of a frame-only selection."""
+
+    @cached_property
+    def shape(self) -> tuple[int, int]:
+        source = self._adapter
+        return tuple((self[0] if source.oplist else source._imser).shape)
+
+    @cached_property
+    def dtype(self) -> np.dtype:
+        source = self._adapter
+        return np.dtype((self[0] if source.oplist else source._imser).dtype)
+
+    def _make_reader(self, source: ProcessedImageSeries) -> FrameReader:
+        frames = source._imser
+        adapter = frames._adapter
+
+        def read(index: int, pixels: tuple) -> Frame:
+            index = range(len(frames))[source._get_index(index)]
+            # A caller can add pixel operations after creating the view.
+            if source.oplist:
+                return _sample(source._process_frame(index), pixels, False)
+            window = _hdf5_window(pixels, frames.shape)
+            if window is None:
+                return _sample(frames[index], pixels, False)
+            (rows, cols), local = window
+            if type(adapter) is ArrayImageSeriesAdapter:
+                return adapter[index, rows, cols][local]
+            region = ((rows.start, rows.stop), (cols.start, cols.stop))
+            return frames.get_region(index, region)[local]
+
+        return read
+
+
 def _sample(frame: Frame, pixels: tuple, dense: bool) -> Frame:
     """Keep the registered frame-cache adapter's paired indexing and dense output."""
     if not pixels:
@@ -268,6 +303,7 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
         omega._adapter = source
         return omega
     roi = reopen = None
+    reader = LazyImages
     sparse = type(source) in (NpzImages, _AdapterImageSeries, RoiImageSeries)
     if sparse and source._images is not None:
         return series
@@ -287,7 +323,20 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
         source = lazy_images(source)
     if type(source) is ProcessedImageSeries:
         processed = copy(source)
-        processed._imser = lazy_images(source._imser)
+        parent = source._imser
+        while type(parent) is OmegaImageSeries:
+            parent = parent._adapter
+        region_adapters = (ArrayImageSeriesAdapter, FrameCacheImageSeriesAdapter,
+                           HDF5ImageSeriesAdapter)
+        if (not sparse and not source.oplist and type(parent) is imageseries.ImageSeries
+                and type(parent._adapter) in region_adapters):
+            reader = _SelectedFrames
+            # Cache the sparse source frames. Dense sources can read spots directly.
+            cache_sparse = (type(parent._adapter) is FrameCacheImageSeriesAdapter
+                            and _supports_csr(parent.dtype))
+            processed._imser = lazy_images(parent, budget if cache_sparse else 0)
+        else:
+            processed._imser = lazy_images(source._imser)
         # A method bound to the original series would also pickle its open file.
         processed._opdict = source._opdict.copy()
         for key, op in source._opdict.items():
@@ -301,4 +350,4 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
             with source._fch5_group_cm() as group:
                 if group.file.mode == 'r' and group.file.driver in ('sec2', 'stdio', 'windows'):
                     reopen = partial(_open_group, group.file.filename, group.name, budget)
-    return LazyImages(source, budget, sparse=sparse, roi=roi, reopen=reopen)
+    return reader(source, budget, sparse=sparse, roi=roi, reopen=reopen)

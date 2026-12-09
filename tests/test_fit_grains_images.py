@@ -341,3 +341,41 @@ def test_malformed_cache_rejected_before_use(tmp_path: Path, fmt: str, indices) 
                  lambda: panel.images):
         with pytest.raises(ValueError, match='frame-cache' if fmt == 'npz' else 'frame_ids'):
             read()
+
+
+@pytest.mark.parametrize('fmt, preview', [('array', False), ('hdf5', False), ('registered-npz', False),
+                                         ('registered-npz', True), ('fch5', False)])
+def test_frame_selection_reads_spot_regions(
+    tmp_path: Path, fmt: str, preview: bool, hdf5_reads: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    frames = np.arange(144, dtype=np.uint16).reshape(3, 6, 8)
+    if fmt == 'array':
+        source = imageseries.open(None, 'array', data=frames, meta={'omega': OMEGA})
+    else:
+        source = detector_series(tmp_path, fmt, frames)
+    if isinstance(source, _AdapterImageSeries):
+        source = source._series
+    if preview:
+        source[0]  # A GUI preview materializes the sparse frame cache before fitting.
+        (tmp_path / 'frames.npz').unlink()
+    selected = imageseries.process.ProcessedImageSeries(
+        OmegaImageSeries(source), [], frame_list=np.array([2, 0, 2]))
+    live = lazy_images(OmegaImageSeries(selected), 8192 * 1024**2)
+    assert isinstance(live, OmegaImageSeries)
+    reader = worker_copy(live)
+    rows, cols = np.array([[2, 1], [1, 2]]), np.array([[4, 2], [4, 4]])
+    with monkeypatch.context() as patch:
+        def full_frame(*args: object) -> None:
+            pytest.fail('A spot read materialized a full processed frame')
+        patch.setattr(type(selected), '__getitem__', full_frame)
+        assert reader.shape == frames.shape[1:] and reader.dtype == frames.dtype
+        for i, original in enumerate([2, 0, 2]):
+            np.testing.assert_array_equal(reader[i, rows, cols], frames[original, rows, cols], strict=True)
+    if fmt == 'hdf5':
+        assert hdf5_reads['/entry/images'] == [(i, slice(1, 3), slice(2, 5)) for i in (2, 0, 2)]
+    np.testing.assert_array_equal(reader.omega, OMEGA[[2, 0, 2]])
+    np.testing.assert_array_equal(reader[-1], frames[2], strict=True)
+    masked_rows = np.ma.array(rows, mask=rows == 1)
+    np.testing.assert_array_equal(reader[0, masked_rows, cols], frames[2, masked_rows, cols], strict=True)
+    selected.oplist.append(('flip', 'v'))
+    np.testing.assert_array_equal(live[0, rows, cols], frames[2, :, ::-1][rows, cols], strict=True)

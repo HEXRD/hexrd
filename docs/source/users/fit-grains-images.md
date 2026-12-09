@@ -4,7 +4,11 @@
 spot rows directly from row-sorted FCH5 caches. With frame caching disabled,
 it can read just the rectangle around a spot on a dense HDF5 panel. Workers use
 the same file list even if new detector files arrive during a run.
-The default settings are
+When a Python image series only selects or reorders frames from HDF5, a frame
+cache, or a NumPy array, fitting reads the region around each spot from the
+original frame.
+Image operations such as dark subtraction still run before HEXRD samples the spot.
+The cache grows on demand up to the configured limit. The default settings are
 
 ```yaml
 fit_grains:
