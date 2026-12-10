@@ -5,6 +5,7 @@ beam:
     polar_angle: 90.0
 detectors:
   Varex1:
+    buffer: null
     detector_type: planar
     pixels:
       columns: 2880
@@ -15,14 +16,15 @@ detectors:
     saturation_level: 14000.0
     transform:
       tilt:
-      - -1.1993716471482228
-      - 0.044388196740224595
-      - 2.882069943870495
+      - -1.199371647148222
+      - 0.04438819674022449
+      - 2.8820699438704946
       translation:
       - 151.18106409857853
       - -244.39105904935926
       - -151.64125179106293
   Varex2:
+    buffer: null
     detector_type: planar
     pixels:
       columns: 2880
@@ -33,9 +35,9 @@ detectors:
     saturation_level: 14000.0
     transform:
       tilt:
-      - -1.2219868969754015
+      - -1.2219868969754017
       - -0.007147864589267325
-      - 2.8824890099757896
+      - 2.88248900997579
       translation:
       - 157.3792565441871
       - 244.92718829312406
