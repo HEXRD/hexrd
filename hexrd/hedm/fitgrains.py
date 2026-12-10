@@ -415,7 +415,8 @@ def fit_grains(
 
         workers = max(1, min(experiment.max_workers, len(grains_table)))
         budget = int(cache.max_size_mb * 1024**2) // (workers * len(imsd))
-        readers = {panel: lazy_images(series, budget) for panel, series in imsd.items()}
+        readers = {panel: lazy_images(series, budget, workers=workers)
+                   for panel, series in imsd.items()}
         eager_images = [ims for panel, ims in imsd.items() if readers[panel] is ims]
         imsd = readers
 

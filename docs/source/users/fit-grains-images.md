@@ -19,6 +19,8 @@ fit_grains:
 
 Workers and panels share the total cache budget in MiB. Set it to `0` to disable
 frame retention. Working arrays and the underlying readers use additional memory.
+For NPZ panels, HEXRD also divides each panel's frame count by the number of
+fitting workers. This per-worker frame limit rounds down, with a minimum of one.
 Use `mode: eager` for the previous loading behavior when many grains revisit a small scan.
 
 If you edit frames through the Python `images` property, HEXRD uses those

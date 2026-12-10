@@ -4,6 +4,7 @@ from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TypeVar
+from unittest.mock import patch
 
 import h5py
 import numpy as np
@@ -11,7 +12,7 @@ import pytest
 import yaml
 from scipy.sparse import csr_array, issparse
 
-from hexrd.core import constants, imageseries
+from hexrd.core import constants, experiment, imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm import fitgrains
@@ -124,6 +125,7 @@ def test_worker_can_open_an_older_reader_snapshot(cache_file: Path) -> None:
     reader = lazy_images(imageseries.open(str(cache_file), 'frame-cache', style='fch5'))
     state = reader.__getstate__()
     state['_indices'] = range(state.pop('_length'))
+    state.pop('_cache_workers')
     restored = type(reader).__new__(type(reader))
     restored.__setstate__(state)
     assert len(restored) == 3 and restored[-2, 0, 4] == 7
@@ -133,11 +135,12 @@ class _CustomOmegaSeries(OmegaImageSeries):
     """A user-defined view keeps its own reader."""
 
 
-def _sample_fit_pixel(grain: np.ndarray) -> tuple[complex, complex, int | None]:
+def _sample_fit_pixel(grain: np.ndarray) -> tuple[complex, complex, int | None, int | None]:
     panels = fitgrains.paramMP['imgser_dict']
+    reader = panels['left']._adapter
     pixel = (0, np.array([[0]]), np.array([[2]]))
     return (panels['left'][pixel].item(), panels['right'][pixel].item(),
-            getattr(panels['left']._adapter, '_budget', None))
+            getattr(reader, '_budget', None), getattr(reader, '_cache_workers', None))
 
 
 @pytest.mark.parametrize('workers, mode', [(1, 'lazy'), (2, 'lazy'), (2, 'eager')])
@@ -154,7 +157,7 @@ def test_fit_passes_cache_to_workers(
     material = SimpleNamespace(_material=SimpleNamespace(planeData=None))
     results = fitgrains.fit_grains(experiment, np.array([[0], [1]]), material)
     budget = 1024**2 // (2 * workers) if mode == 'lazy' else None
-    assert results == [(5., 5., budget)] * 2
+    assert results == [(5., 5., budget, workers if mode == 'lazy' else None)] * 2
     parent_reads = workers == 1 or constants.mp_context.get_start_method() == 'fork'
     assert fallback._adapter._framelist_was_loaded == parent_reads
     assert raw._adapter._framelist_was_loaded == (parent_reads and mode == 'eager')
@@ -199,6 +202,18 @@ def detector_series(directory: Path, fmt: str, frames: np.ndarray) -> NpzImages 
             meta={'omega': '++np.array', 'omega-array': OMEGA.tolist()})))
         return imageseries.open(str(descriptor), 'frame-cache', style=fmt)
     return imageseries.open(str(path), 'frame-cache')
+
+
+@pytest.mark.parametrize('fmt', ['npz', 'registered-npz'])
+@pytest.mark.parametrize('workers, reads', [(1, 3), (2, 5), (5, 5)])
+def test_npz_worker_frame_limit(tmp_path: Path, fmt: str, workers: int, reads: int) -> None:
+    frames = np.arange(36, dtype=np.uint16).reshape(3, 3, 4)
+    panel = detector_series(tmp_path, fmt, frames)
+    reader = worker_copy(lazy_images(OmegaImageSeries(panel), 1024**2, workers=workers))
+    with patch.object(experiment, '_npz_pixels', wraps=experiment._npz_pixels) as decode:
+        for i in (0, 0, 1, 0, 2, 0):
+            assert reader[i, 1, 2] == frames[i, 1, 2]
+        assert decode.call_count == reads
 
 
 @pytest.mark.parametrize('fmt, dtype', [('npz', '?'), ('npz', 'f2'), ('npz', 'c8'),

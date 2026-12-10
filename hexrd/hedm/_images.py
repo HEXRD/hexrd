@@ -90,8 +90,9 @@ def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple |
     return frame
 
 
-def _cached_frames(load: Callable[[int], Frame], budget: int) -> Callable[[int], Frame]:
-    """Retain the most recently used frames that fit in the worker's byte budget."""
+def _cached_frames(load: Callable[[int], Frame], budget: int,
+                   max_frames: int) -> Callable[[int], Frame]:
+    """Keep recently used frames within the byte and frame limits."""
     frames: OrderedDict[int, tuple[Frame, int]] = OrderedDict()
     free = budget
 
@@ -104,7 +105,7 @@ def _cached_frames(load: Callable[[int], Frame], budget: int) -> Callable[[int],
         size = (frame.nbytes if isinstance(frame, np.ndarray)
                 else frame.data.nbytes + frame.indices.nbytes + frame.indptr.nbytes)
         if 0 < size <= budget:
-            while free < size:
+            while free < size or len(frames) >= max_frames:
                 _, (_, released) = frames.popitem(last=False)
                 free += released
             frames[index] = frame, size
@@ -118,11 +119,12 @@ class LazyImages(ImageSeriesABC):
     """An image series backed by one frame reader, opened on first use."""
 
     def __init__(self, source: Any, budget: int, *, sparse: bool, roi: tuple | None,
-                 reopen: Callable[[], imageseries.ImageSeries] | None) -> None:
+                 reopen: Callable[[], imageseries.ImageSeries] | None, workers: int = 1) -> None:
         self.metadata, self._length = source.metadata, len(source)
         self._source, self._reopen, self._pid = source, reopen, os.getpid()
         self._reader: FrameReader | None = None
         self._roi, self._budget, self._sparse = roi, budget, sparse
+        self._cache_workers = workers
 
     def __len__(self) -> int:
         return self._length
@@ -195,7 +197,11 @@ class LazyImages(ImageSeriesABC):
             roi = None  # HDF5 applies the crop before the frame enters the cache.
         else:
             load = source.__getitem__
-        cached = _cached_frames(lambda i: prepare(load(i)), budget)
+        max_frames = len(self)
+        if style or type(source) is NpzImages:
+            # Each worker could otherwise retain a full copy of the NPZ panel.
+            max_frames = max(1, max_frames // self._cache_workers)
+        cached = _cached_frames(lambda i: prepare(load(i)), budget, max_frames)
 
         def read(index: int, pixels: tuple) -> Frame:
             window = _hdf5_window(pixels, source.shape) if windows else None
@@ -216,6 +222,7 @@ class LazyImages(ImageSeriesABC):
         if '_indices' in state:
             state['_length'] = len(state.pop('_indices'))
         state.pop('_rows', None)  # Older snapshots could include derived FCH5 row indices.
+        state.setdefault('_cache_workers', 1)
         self.__dict__.update(state)
 
     @overload
@@ -288,7 +295,7 @@ def _open_group(filename: str, path: str, budget: int) -> imageseries.ImageSerie
     return imageseries.open(group, 'frame-cache', style='fch5')
 
 
-def lazy_images(series: Series, budget: int = 0) -> Series:
+def lazy_images(series: Series, budget: int = 0, *, workers: int = 1) -> Series:
     """Replace the pixel reader of built-in views, preserving their omega and preprocessing."""
     from .experiment import _AdapterImageSeries
 
@@ -296,7 +303,7 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
     if isinstance(series, OmegaImageSeries):
         if type(series) is not OmegaImageSeries:
             return series
-        source = lazy_images(series._adapter, budget)
+        source = lazy_images(series._adapter, budget, workers=workers)
         if source is series._adapter:
             return series
         omega = copy(series)
@@ -334,7 +341,7 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
             # Cache the sparse source frames. Dense sources can read spots directly.
             cache_sparse = (type(parent._adapter) is FrameCacheImageSeriesAdapter
                             and _supports_csr(parent.dtype))
-            processed._imser = lazy_images(parent, budget if cache_sparse else 0)
+            processed._imser = lazy_images(parent, budget if cache_sparse else 0, workers=workers)
         else:
             processed._imser = lazy_images(source._imser)
         # A method bound to the original series would also pickle its open file.
@@ -350,4 +357,4 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
             with source._fch5_group_cm() as group:
                 if group.file.mode == 'r' and group.file.driver in ('sec2', 'stdio', 'windows'):
                     reopen = partial(_open_group, group.file.filename, group.name, budget)
-    return reader(source, budget, sparse=sparse, roi=roi, reopen=reopen)
+    return reader(source, budget, sparse=sparse, roi=roi, reopen=reopen, workers=workers)
