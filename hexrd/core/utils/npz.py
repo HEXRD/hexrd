@@ -12,6 +12,7 @@ import mmap
 import math
 import re
 import struct
+import threading
 import zipfile
 
 import numpy as np
@@ -55,6 +56,13 @@ def _read_array(raw, *, copy=True):
     return np.lib.format.read_array(io.BytesIO(raw), allow_pickle=False)
 
 
+class _ZipBuffer(mmap.mmap):
+    """ZipFile asks its input stream whether it can seek when opening a member."""
+
+    def seekable(self):
+        return True
+
+
 class _NpzReader:
     """Index the ZIP directory, then decompress only requested numeric members.
 
@@ -63,39 +71,44 @@ class _NpzReader:
     """
 
     def __init__(self, filename, *, metadata_only=False, copy=True):
-        self._filename, self._metadata_only = filename, metadata_only
         self._copy = copy
+        self._archive = None
+        self._lock = threading.Lock()
         with open(filename, 'rb') as stream:
-            self._buf = mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
-        self._index()
+            self._buf = _ZipBuffer(stream.fileno(), 0, access=mmap.ACCESS_READ)
+        self._index(metadata_only)
 
-    def _index(self):
+    def _zip(self):
+        with self._lock:
+            if self._archive is None:
+                self._archive = zipfile.ZipFile(self._buf)
+            return self._archive
+
+    def _index(self, metadata_only=False):
         from hexrd.core.extensions import transforms
 
-        self._members = transforms._npzIndex(self._buf, self._metadata_only)
-        if self._members is None:
-            with zipfile.ZipFile(self._filename) as archive:
-                self._members = {i.filename: (i.header_offset, i.compress_size, i.compress_type, i.CRC)
-                                 for i in archive.infolist()}
-            self._metadata_only = False
+        members = transforms._npzIndex(self._buf, metadata_only)
+        if members is None:
+            members = {i.filename: (i.header_offset, i.compress_size, i.compress_type, i.CRC)
+                       for i in self._zip().infolist()}
+            metadata_only = False
+        self._members = members
+        self._metadata_only = metadata_only
 
     def _complete(self, name=None):
         if self._metadata_only and (name is None or name + '.npy' not in self._members):
-            self._metadata_only = False
             self._index()
 
     def __getitem__(self, name):
         self._complete(name)
         offset, size, method, crc = self._members[name + '.npy']
+        if method not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            return _read_array(self._zip().read(name + '.npy'), copy=self._copy)
         name_len, extra_len = struct.unpack_from('<HH', self._buf, offset + 26)
         start = offset + 30 + name_len + extra_len
         raw = self._buf[start:start + size] if self._copy else memoryview(self._buf)[start:start + size]
         if method == zipfile.ZIP_DEFLATED:
             raw = zlib.decompress(raw, wbits=-15)
-        elif method != zipfile.ZIP_STORED:
-            # Preserve np.load compatibility for less common ZIP codecs.
-            with zipfile.ZipFile(io.BytesIO(self._buf)) as archive:
-                raw = archive.read(name + '.npy')
         if zlib.crc32(raw) & 0xffffffff != crc:
             raise zipfile.BadZipFile(f'Bad CRC-32 for {name}.npy')
         return _read_array(raw, copy=self._copy)
@@ -112,6 +125,8 @@ class _NpzReader:
         return self
 
     def __exit__(self, *exc):
+        if self._archive is not None:
+            self._archive.close()
         try:
             self._buf.close()
         except BufferError:

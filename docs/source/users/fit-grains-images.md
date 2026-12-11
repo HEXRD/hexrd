@@ -1,0 +1,26 @@
+# Detector image loading in fit-grains
+
+The default configuration is
+
+```yaml
+fit_grains:
+  image_cache:
+    mode: auto
+    max_size_mb: 8192
+```
+
+- **auto** reads on demand. With multiple fork workers and at least two grains per worker,
+  HEXRD uses the first and last selected grains to predict which NPZ panels to decode once and share.
+- **lazy** always reads on demand. Each worker caches at most its share of the NPZ frame count,
+  rounded down with a minimum of one frame if it fits the byte budget.
+- **eager** uses the original loading behavior.
+
+Workers and panels divide the budget. Set it to `0` to disable frame retention in auto or lazy mode.
+File readers and working arrays use additional memory.
+
+Sorted FCH5 files support spot-row reads. Dense HDF5 supports spot-rectangle reads with caching disabled.
+Frame selections preserve spot access for both formats, NPZ and NumPy arrays.
+Pixel processing, including dark subtraction, runs before sampling.
+
+Workers use the same detector file list throughout the fit. Edits to the Python `images` property carry
+through to fitting and fresh eta/omega maps. Spawned workers receive a copy of materialized frames.

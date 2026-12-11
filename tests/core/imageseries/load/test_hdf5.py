@@ -46,8 +46,9 @@ def test_2d_adapter_basic(tmp_path):
     np.testing.assert_array_equal(adapter[0], arr)
     with pytest.raises(IndexError):
         _ = adapter[1]
+    np.testing.assert_array_equal(adapter.get_region(0, ((1, 3), (2, 5))), arr[1:3, 2:5])
     with pytest.raises(IndexError):
-        adapter.get_region(0, ((1, 3), (2, 5)))
+        adapter.get_region(1, ((1, 3), (2, 5)))
 
     assert len(list(adapter)) == 1
 

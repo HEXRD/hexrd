@@ -2,6 +2,7 @@
 
 import glob
 import os
+from functools import cached_property
 
 import numpy as np
 import fabio
@@ -43,7 +44,7 @@ class ImageFilesImageSeriesAdapter(ImageSeriesAdapter):
 
         if self.singleframes:
             frame = None
-            filename = self._files[key]
+            filename = self._files[range(len(self))[key]]
         else:
             (fnum, frame) = self._file_and_frame(key)
             filename = self.infolist[fnum].filename
@@ -114,7 +115,7 @@ number of files: %s
         # !!! must sort due to the non-determinate nature of glob on various
         #     filesystems.  See https://github.com/HEXRD/hexrd/issues/263
         self._files.sort()
-        self.optsd = d['options'] if 'options' else None
+        self.optsd = d.get('options') or {}
         self._empty = self.optsd[EMPTY] if EMPTY in self.optsd else 0
         self._maxframes_tot = self.optsd[MAXTOTF] if MAXTOTF in self.optsd else 0
         self._maxframes_file = self.optsd[MAXFILF] if MAXFILF in self.optsd else 0
@@ -141,7 +142,7 @@ number of files: %s
                 dtp = self._checkvalue(dtp, info.dtype, "inconsistent image dtypes")
             fcl = self._checkvalue(fcl, info.fabioclass, "inconsistent image types")
             nf += info.nframes
-            if info.nframes > 1:
+            if info._imgframes > 1:
                 self._singleframes = False
 
         self._nframes = nf
@@ -220,7 +221,8 @@ number of files: %s
         """indicates whether all files are single frames"""
         return self._singleframes
 
-    def _load_data(self, filename, frame=None):
+    @staticmethod
+    def _load_data(filename, frame=None):
         """Load data from a file, including processing if needed"""
         with fabio.open(filename) as img:
             if frame is None:
@@ -242,7 +244,10 @@ class FileInfo(object):
         with fabio.open(filename) as img:
             self._fabioclass = img.classname
             self._imgframes = img.nframes
-            self.dat = _process_data(filename, img.data)
+            # GEL conversion changes the dtype. A zero-sized array needs no pixels.
+            dtype = _process_data(filename, np.empty((0, 0), dtype=img.dtype)).dtype
+            # Keep the saved header names and the read-only properties.
+            self.__dict__.update(shape=img.shape, dtype=dtype)
 
         d = kwargs.copy()
         self._empty = d.pop('empty', 0)
@@ -274,13 +279,25 @@ fabio class: %s
     def empty(self):
         return self._empty
 
+    @cached_property
+    def dat(self) -> np.ndarray:
+        return ImageFilesImageSeriesAdapter._load_data(self.filename)
+
     @property
     def shape(self):
-        return self.dat.shape
+        return self.__dict__['shape']
 
     @property
     def dtype(self):
-        return self.dat.dtype
+        return self.__dict__['dtype']
+
+    def __setstate__(self, state: dict) -> None:
+        if '_shape' in state:
+            state['shape'], state['dtype'] = state.pop('_shape'), state.pop('_dtype')
+        elif 'shape' not in state:  # Older records stored the decoded frame.
+            frame = state['dat']
+            state.update(shape=frame.shape, dtype=frame.dtype)
+        self.__dict__.update(state)
 
     @property
     def fabioclass(self):

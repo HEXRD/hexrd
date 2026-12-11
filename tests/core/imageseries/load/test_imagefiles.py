@@ -35,6 +35,8 @@ class FakeFabioImage:
             self.classname = "IMGCLASS"
             self.nframes = 1
 
+        self.shape, self.dtype = self.data.shape, self.data.dtype
+
     def getframe(self, idx):
         arr = self.data[idx]
         return type("G", (), {"data": arr})
@@ -142,6 +144,15 @@ def test_multi_frame_indexing_and_file_and_frame_logic(tmp_path):
         del adapter
 
 
+def test_one_selected_exposure_per_multiframe_file(tmp_path):
+    touch_files(tmp_path, ['multi.img'])
+    path, _ = write_yaml_file(tmp_path, tmp_path, 'multi.img',
+                              options={'empty-frames': 1, 'max-file-frames': 1})
+    series = imf.ImageFilesImageSeriesAdapter(path)
+    assert len(series) == 1
+    np.testing.assert_array_equal(series[0], FakeFabioImage('multi.img').getframe(1).data)
+
+
 def test__checkvalue_consistency_and_error():
     assert imf.ImageFilesImageSeriesAdapter._checkvalue(None, 5, "msg") == 5
     assert imf.ImageFilesImageSeriesAdapter._checkvalue(5, 5, "msg") == 5
@@ -158,6 +169,7 @@ def test_FileInfo_properties_and_errors(tmp_path):
     assert info.filename == fname
     assert info.fabioclass == "IMGCLASS"
     assert info.nframes == 1
+    assert 'dat' not in vars(info)
     assert info.shape == info.dat.shape
     assert info.dtype == info.dat.dtype
 
@@ -165,6 +177,17 @@ def test_FileInfo_properties_and_errors(tmp_path):
 
     with pytest.raises(ValueError):
         imf.FileInfo(fname, empty=10, max_frames=0)
+
+
+def test_saved_file_info_headers() -> None:
+    frame = np.zeros((2, 3), dtype=np.uint16)
+    for header in ({'dat': frame}, {'shape': frame.shape, 'dtype': frame.dtype},
+                   {'_shape': frame.shape, '_dtype': frame.dtype}):
+        info = imf.FileInfo.__new__(imf.FileInfo)  # No detector file available.
+        info.__setstate__(header)
+        assert (info.shape, info.dtype) == (frame.shape, frame.dtype)
+        saved = info.__getstate__()
+        assert (saved['shape'], saved['dtype']) == (frame.shape, frame.dtype)
 
 
 def test_process_gel_data_and_scale_factor():

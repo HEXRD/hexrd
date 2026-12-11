@@ -462,8 +462,19 @@ def fit_grains(
             raise ValueError(f'Requested grain IDs not found: {sorted(missing_ids)}')
         grains_table = grains_table[np.isin(grains_table[:, 0], ids_to_refine)]
 
-    # grab imageseries dict
-    imsd = experiment.image_series
+    sources = experiment.image_series
+    ncpus = experiment.max_workers
+    cache = getattr(experiment.fit_grains, 'image_cache', None)
+    readers = sources
+    if cache is not None and cache.mode != 'eager':
+        from ._images import lazy_images
+
+        workers = max(1, min(ncpus, len(grains_table)))
+        panel_budget = int(cache.max_size_mb * 1024**2) // len(sources)
+        readers = {panel: lazy_images(series, panel_budget // workers, workers=workers)
+                   for panel, series in sources.items()}
+
+    imsd = readers
     energy_file = experiment.fit_grains.beam_energy_file
     if energy_file is not None:
         energies = load_beam_energy_file(energy_file, next(iter(imsd.values())))
@@ -499,9 +510,6 @@ def fit_grains(
     oims = next(iter(imsd.values()))
     ome_period = np.radians(oims.omega[0, 0] + np.r_[0.0, 360.0])
 
-    # number of processes
-    ncpus = experiment.max_workers
-
     # threshold for fitting
     threshold = experiment.fit_grains.threshold
 
@@ -536,21 +544,30 @@ def fit_grains(
         logger.info("\tstarting serial fit")
         start = timeit.default_timer()
         fit_grain_FF_init(params)
-        fit_results = list(map(fit_grain_FF_reduced, grains_table))
-        fit_grain_FF_cleanup()
+        try:
+            fit_results = list(map(fit_grain_FF_reduced, grains_table))
+        finally:
+            fit_grain_FF_cleanup()
         elapsed = timeit.default_timer() - start
     else:
         nproc = min(ncpus, len(grains_table))
         chunksize = max(1, len(grains_table) // ncpus)
 
         if constants.mp_context.get_start_method() == 'fork':
+            if (cache is not None and cache.mode == 'auto' and panel_budget
+                    and len(grains_table) >= 2 * nproc and check_if_canceled_func is None
+                    and type(instr) is instrument.HEDMInstrument):
+                from ._images import share_npz_frames
+
+                share_npz_frames(dict(params, imgser_dict=readers), grains_table, panel_budget)
             # For frame cache, we need to load in all of the data up-front
             # so it can use fork multiprocessing to share with the other
             # processes. Otherwise, every process will load in the data on
             # its own. Accessing one frame in the imageseries is currently
             # all we need to do to trigger frame caches to load in all the data.
-            for ims in imsd.values():
-                ims[0]
+            for panel, ims in sources.items():
+                if ims is readers[panel]:
+                    ims[0]
 
         logger.info(
             "\tstarting fit on %d processes with chunksize %d", nproc, chunksize

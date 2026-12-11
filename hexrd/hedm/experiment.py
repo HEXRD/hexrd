@@ -8,14 +8,16 @@ import enum
 import os
 import threading
 from collections.abc import Callable
-from functools import lru_cache
-from typing import Any, Optional
+from functools import cached_property, lru_cache, partial
+from typing import Any, Literal, Optional
 
 import numpy as np
-from pydantic import Field, TypeAdapter, field_validator
+from pydantic import Field, NonNegativeFloat, TypeAdapter, field_validator
 from pydantic.dataclasses import dataclass
 
-from hexrd.core.experiment import Beam, Experiment, ImageSeries, _pixel_chunks
+from hexrd.core.experiment import (
+    Beam, Experiment, ImageSeries, _cache_frame, _frame_pixels, _pixel_chunks, _supports_csr,
+)
 
 _FCH5_PARALLEL_MIN_PIXELS = 128 * 1024**2
 
@@ -29,20 +31,14 @@ def _fch5_file(filename):
 
 
 def _fch5_pixels(group, start, stop, shape, dtype, threshold):
-    from scipy.sparse import csr_array
-
     indices = group['indices'][int(start):int(stop)]
     data = group['data'][int(start):int(stop), 0].astype(dtype, copy=False)
     canonical = indices.dtype.kind in 'iu'
     if canonical:
-        if np.any(indices < 0) or np.any(indices >= shape):
-            raise ValueError('frame-cache pixel index is out of bounds')
-        ids = np.multiply(indices[:, 0], shape[1], dtype=np.int64)
-        ids += indices[:, 1]
+        ids = np.ravel_multi_index(indices.T, shape)
         canonical = np.all(ids[1:] > ids[:-1])
     if not canonical:
-        frame = csr_array((data, (indices[:, 0], indices[:, 1])), shape=shape, dtype=dtype).tocoo()
-        ids, data = frame.row.astype(np.int64) * shape[1] + frame.col, frame.data
+        ids, data = _frame_pixels(_cache_frame(data, *indices.T, shape, dtype))
     if threshold is not None:
         data = data.astype(np.float64, copy=False)
         keep = ~(data < threshold)
@@ -58,19 +54,23 @@ def _read_fch5_frame(args):
 class _AdapterImageSeries(ImageSeries):
     """Expose registered image-series formats as sparse frames for map building."""
 
-    def __init__(self, panel, filename, fmt, args, max_workers=1):
+    def __init__(self, panel, filename, fmt=None, args=None, max_workers=1):
         from hexrd.core import imageseries
-
-        self._initialize(panel, imageseries.open(filename, fmt, **args), max_workers)
-
-    def _initialize(self, panel, series, max_workers):
+        from hexrd.core.imageseries.load.imagefiles import ImageFilesImageSeriesAdapter
+        from hexrd.core.imageseries.load.rawimage import RawImageSeriesAdapter
         from hexrd.core.imageseries.omega import OmegaImageSeries
 
-        while isinstance(series, OmegaImageSeries):
+        if fmt is None:
+            series = filename  # Already open.
+        else:
+            open_series = partial(imageseries.open, filename, fmt, **(args or {}))
+            series = open_series()
+            # Preserve the resolved file list and acquisition metadata in workers.
+            if type(series._adapter) not in (ImageFilesImageSeriesAdapter, RawImageSeriesAdapter):
+                self._open = open_series
+        while type(series) is OmegaImageSeries:
             series = series._adapter
         self._series = series
-        self._shape = tuple(self._series.shape)
-        self._dtype = self._series.dtype
         self._max_workers = max_workers
         self.panel = panel if panel is not None else self._series.metadata.get('panel')
         self.omega = np.radians(self._series.metadata['omega'])
@@ -78,24 +78,50 @@ class _AdapterImageSeries(ImageSeries):
         self._images = None
         self._lock = threading.Lock()
 
+    def __getstate__(self) -> dict:
+        state = super().__getstate__()
+        if self._images or '_open' in state:
+            state.pop('_series', None)
+        if self._images:
+            state.pop('_open', None)
+        return state
+
+    @cached_property
+    def _series(self):
+        return self._open()  # A spawned worker reopens the source on first use.
+
+    @property
+    def _reader(self):
+        from ._images import lazy_images
+        reader = lazy_images(self)
+        return self._series if reader is self else reader
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self._images[0].shape if self._images else tuple(self._reader.shape)
+
+    @property
+    def dtype(self) -> np.dtype:
+        return self._images[0].dtype if self._images else np.dtype(self._reader.dtype)
+
     def pixel_chunks(self, row_of_frame, max_pixels=8_000_000, threshold=None):
-        from scipy.sparse import csr_array
-        from hexrd.core.imageseries.imageseriesabc import ImageSeriesABC
-        from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter
-        from hexrd.core.imageseries.process import ProcessedImageSeries
-        from hexrd.core.extensions import transforms as native
+        from hexrd.core.imageseries import ImageSeries as RegisteredImages
+        from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _fch5_frame_bounds
         from hexrd.hedm._progress import activity, check_cancelled
 
+        if self._images is not None:
+            yield from super().pixel_chunks(row_of_frame, max_pixels, threshold)
+            return
         if isinstance(self._series, ImageSeries):
             yield from self._series.pixel_chunks(row_of_frame, max_pixels, threshold)
             return
-        adapter = getattr(self._series, '_adapter', None)
-        if isinstance(adapter, FrameCacheImageSeriesAdapter) and adapter._style == 'fch5':
+        adapter = self._series._adapter if type(self._series) is RegisteredImages else None
+        if type(adapter) is FrameCacheImageSeriesAdapter and adapter._style == 'fch5':
             import multiprocessing as mp
             import psutil
 
             with adapter._fch5_group_cm() as group:
-                frames = group['frame_ids'][()].reshape(-1, 2)
+                frames = _fch5_frame_bounds(group, len(self))
                 shape, dtype = tuple(adapter.shape), adapter.dtype
                 largest = max((int(stop) - int(start) for start, stop in frames), default=0)
                 budget = min(16 * 1024**3, psutil.virtual_memory().available // 4)
@@ -129,44 +155,40 @@ class _AdapterImageSeries(ImageSeries):
                 yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
             return
 
-        def sparse_frame(series: ImageSeriesABC, i: int) -> csr_array:
-            if isinstance(series, ProcessedImageSeries):
-                if any(k != series.RECT or series._opdict[k] != series._rectangle
-                       for k, _ in series.oplist):
-                    return csr_array(series[i])
-                frame = sparse_frame(series._imser, series._get_index(i))
-                for _, region in series.oplist:
-                    frame = series._rectangle(frame, region)
-                return frame
-            if hasattr(series, '_adapter'):
-                return sparse_frame(series._adapter, i)
-            if isinstance(series, FrameCacheImageSeriesAdapter):
-                series._load_framelist_if_needed()
-                return series._framelist[i]
-            return csr_array(series[i])
-
         def pixels():
-            for i in range(len(self)):
+            frames = self.iter_frames()
+            for _ in range(len(self)):
                 check_cancelled()
-                frame = sparse_frame(self._series, i)
-                ids = np.empty(frame.nnz, dtype=np.int64)
-                native._csrPixelIds(frame.indptr, frame.indices, frame.shape[1], ids)
-                yield ids, frame.data
+                yield _frame_pixels(next(frames))
 
         yield from _pixel_chunks(pixels(), row_of_frame, max_pixels)
+
+    def iter_frames(self):
+        if self._images is not None:
+            return iter(self._images)
+        reader = self._reader
+        if reader is self._series:
+            from scipy.sparse import csr_array
+            # Use the caller's already-loaded and possibly edited frames.
+            return (csr_array(f, copy=True) if _supports_csr(f.dtype) else np.array(f, copy=True)
+                    for f in reader)
+        return iter(reader)
+
+    def get_region(self, index: int, region: tuple[tuple[int, int], tuple[int, int]]) -> np.ndarray:
+        if self._images is not None:
+            return super().get_region(index, region)
+        return self._reader.get_region(index, region)
 
     @property
     def images(self):
         with self._lock:
             if self._images is None:
-                from scipy.sparse import csr_array
-
-                self._images = [csr_array(self._series[i]) for i in range(len(self))]
+                self._images = list(self.iter_frames())
         return self._images
 
     @property
     def metadata(self):
-        return self._series.metadata
+        return self._metadata if hasattr(self, '_metadata') else self._series.metadata
 
 
 class SeedSearchMethod(enum.StrEnum):
@@ -389,6 +411,13 @@ class FitGrainsTolerance:
                    _pair(d.get('tth')))
 
 
+@dataclass(frozen=True, config={'allow_inf_nan': False})
+class ImageCache:
+    """Detector read mode and total cache budget in MiB across fit workers and panels."""
+    mode: Literal['auto', 'lazy', 'eager'] = 'auto'
+    max_size_mb: NonNegativeFloat = 8192.0
+
+
 @dataclass(frozen=True, config={'arbitrary_types_allowed': True})
 class FitGrains:
     do_fit: bool
@@ -402,6 +431,7 @@ class FitGrains:
     exclusion_parameters: dict
     beam_energy_iterations: int = Field(default=1, ge=0, strict=True)
     beam_energy_file: str | None = None
+    image_cache: ImageCache = Field(default_factory=ImageCache)
 
     @classmethod
     def from_dict(cls, d: dict, path: Callable[[str], str]) -> 'FitGrains':
@@ -421,7 +451,8 @@ class FitGrains:
                    _pair(d.get('refit')), d.get('tth_max', True),
                    d.get('reset_exclusions', True), exclusions,
                    beam_energy_iterations=d.get('beam_energy_iterations', 1),
-                   beam_energy_file=energy_file)
+                   beam_energy_file=energy_file,
+                   image_cache=ImageCache(**(d.get('image_cache') or {})))
 
 
 class HedmExperiment(Experiment):
@@ -490,9 +521,8 @@ class HedmExperiment(Experiment):
         for panel, series in image_series.items():
             if panel not in experiment.detectors:
                 raise ValueError(f'unknown detector panel: {panel}')
-            view = _AdapterImageSeries.__new__(_AdapterImageSeries)
-            view._initialize(panel, series, experiment.max_workers)
-            experiment.image_series_list.append(view)
+            experiment.image_series_list.append(
+                _AdapterImageSeries(panel, series, max_workers=experiment.max_workers))
         groups = {'ci': 2, 'c2h': 5, 'd2h': 8, 'c4h': 11, 'd4h': 15,
                   'c3i': 17, 's6': 17, 'd3d': 20, 'd3d_31m': 20,
                   'c6h': 23, 'd6h': 27, 'th': 29, 'oh': 32}
