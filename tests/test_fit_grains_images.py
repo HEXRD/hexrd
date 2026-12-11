@@ -201,6 +201,29 @@ def detector_series(directory: Path, fmt: str, frames: np.ndarray) -> NpzImages 
     return imageseries.open(str(path), 'frame-cache')
 
 
+def test_energy_file_preserves_lazy_npz_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    source = detector_series(tmp_path, 'npz', PIXELS)
+    energies = np.array([60., 61., 62.])
+    np.savetxt(tmp_path / 'energies.txt', energies)
+    config = FitGrains.from_dict({'beam_energy_file': str(tmp_path / 'energies.txt')}, str)
+    panel = SimpleNamespace(roi=None, group=None)
+    scan = SimpleNamespace(image_series={'p': OmegaImageSeries(source)}, max_workers=1,
+                           fit_grains=config, instrument=SimpleNamespace(detectors={'p': panel}),
+                           eta_ranges=[], analysis_dir=tmp_path)
+
+    def sample(_grain: np.ndarray) -> int:
+        series = fitgrains.paramMP['imgser_dict']['p']
+        np.testing.assert_array_equal(series.metadata['beam_energy'], energies)
+        return series[1, 1, 2]
+
+    monkeypatch.setattr(fitgrains, 'fit_grain_FF_reduced', sample)
+    material = SimpleNamespace(_material=SimpleNamespace(planeData=None))
+    with patch.object(experiment, '_npz_pixels', wraps=experiment._npz_pixels) as decode:
+        assert fitgrains.fit_grains(scan, np.array([[0]]), material) == [PIXELS[1, 1, 2]]
+        assert decode.call_count == 1
+    assert 'beam_energy' not in source.metadata
+
+
 @pytest.mark.parametrize('fmt', ['npz', 'registered-npz'])
 @pytest.mark.parametrize('workers, reads', [(1, 3), (2, 5), (5, 5)])
 def test_npz_worker_frame_limit(tmp_path: Path, fmt: str, workers: int, reads: int) -> None:

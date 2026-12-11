@@ -74,8 +74,14 @@ def test_format_eiger_stream_v2(example_repo_path: Path):
     assert not np.allclose(array1, diff_array)
     assert not np.allclose(array2, diff_array)
 
-    # In fact, it should be equal to the following formula:
+    # In fact, it should be equal to the following formula, except that
+    # pixels saturated in either threshold are reported as saturated.
+    # This dataset has some pixels saturated in only one threshold.
     expected_diff_array = array1.astype(np.float64) - multiplier * array2
+    sat_value = np.iinfo(array1.dtype).max
+    saturated = (array1 == sat_value) | (array2 == sat_value)
+    assert (saturated & (array1 != array2)).any()
+    expected_diff_array[saturated] = sat_value
     assert np.allclose(diff_array, expected_diff_array)
 
 
