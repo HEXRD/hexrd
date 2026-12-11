@@ -25,10 +25,8 @@ format. Possible formats currently are:
   ``file`` is the name of the HDF5 file.
 
 ``frame-cache``
-  Sparse frames are stored in NPZ or FCH5 files. A legacy YAML descriptor can
-  also supply the NPZ filename and metadata. Opening the series reads metadata.
-  HEDM can read pixels on demand during analysis. See
-  :doc:`detector image loading in fit-grains </users/fit-grains-images>`.
+  NPZ and FCH5 files store sparse detector frames. HEDM can read them on
+  demand. See :doc:`detector image loading in fit-grains </users/fit-grains-images>`.
 
 ``image-files``
   The images are stored as one or more regular image files on

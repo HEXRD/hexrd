@@ -21,10 +21,11 @@ from hexrd.hedm.experiment import _AdapterImageSeries, FitGrains
 
 T = TypeVar('T')
 OMEGA = np.array([[0, 1], [1, 2], [2, 3]])
+PIXELS = np.arange(36).reshape(3, 3, 4)
 
 
-def worker_copy(series: T) -> T:
-    return pickle.loads(pickle.dumps(series))
+def worker_copy(series: T, protocol: int | None = None) -> T:
+    return pickle.loads(pickle.dumps(series, protocol))
 
 
 def write_fch5(path: Path, shape: tuple, indices: np.ndarray, values: np.ndarray, bounds) -> None:
@@ -48,7 +49,7 @@ def cache_file(tmp_path: Path) -> Path:
 @pytest.mark.parametrize('view', ['registered', 'panel', 'roi'])
 def test_fch5_pixels_match_eager(cache_file: Path, view: str) -> None:
     source = imageseries.open(str(cache_file), 'frame-cache', style='fch5')
-    panel = _AdapterImageSeries.from_series('p', source)
+    panel = _AdapterImageSeries('p', source)
     series = {'registered': source, 'panel': panel, 'roi': RoiImageSeries('crop', panel, [1, 1], (3, 4))}
     eager = OmegaImageSeries(series[view])
     lazy = lazy_images(eager)
@@ -103,7 +104,7 @@ def test_borrowed_fch5_survives_processing_and_worker_reopen(cache_file: Path) -
         frames = imageseries.process.ProcessedImageSeries(
             source, [('rectangle', ((0, 3), (1, 5))), ('scale', 2)], frame_list=[1, 2])
         frames.addop('scale', np.multiply)
-        panel = _AdapterImageSeries.from_series('p', frames)
+        panel = _AdapterImageSeries('p', frames)
         assert panel.shape == (3, 4) and panel.dtype == np.complex128
         lazy = lazy_images(OmegaImageSeries(frames))
         np.testing.assert_array_equal(lazy.omega, frames.metadata['omega'])
@@ -142,7 +143,7 @@ def test_fit_passes_cache_to_workers(
     cache_file: Path, monkeypatch: pytest.MonkeyPatch, workers: int, mode: str
 ) -> None:
     raw = imageseries.open(str(cache_file), 'frame-cache', style='fch5')
-    fallback = imageseries.open(str(cache_file), 'frame-cache', style='fch5')
+    fallback = worker_copy(raw)
     panels = {'left': OmegaImageSeries(raw), 'right': _CustomOmegaSeries(fallback)}
     config = FitGrains.from_dict({'image_cache': {'mode': mode, 'max_size_mb': 1}}, str)
     experiment = SimpleNamespace(image_series=panels, max_workers=workers, fit_grains=config,
@@ -169,6 +170,8 @@ def test_fit_cache_configuration() -> None:
 
 def detector_series(directory: Path, fmt: str, frames: np.ndarray) -> NpzImages | imageseries.ImageSeries:
     """Write known pixels independently of HEXRD's decoders."""
+    if fmt == 'array':
+        return imageseries.open(None, 'array', data=frames, meta={'omega': OMEGA})
     path = directory / f'frames.{fmt}'
     if fmt == 'hdf5':
         with h5py.File(path, 'w') as f:
@@ -201,7 +204,7 @@ def detector_series(directory: Path, fmt: str, frames: np.ndarray) -> NpzImages 
 @pytest.mark.parametrize('fmt', ['npz', 'registered-npz'])
 @pytest.mark.parametrize('workers, reads', [(1, 3), (2, 5), (5, 5)])
 def test_npz_worker_frame_limit(tmp_path: Path, fmt: str, workers: int, reads: int) -> None:
-    frames = np.arange(36, dtype=np.uint16).reshape(3, 3, 4)
+    frames = PIXELS.astype('u2')
     panel = detector_series(tmp_path, fmt, frames)
     reader = worker_copy(lazy_images(OmegaImageSeries(panel), 1024**2, workers=workers))
     with patch.object(experiment, '_npz_pixels', wraps=experiment._npz_pixels) as decode:
@@ -217,7 +220,7 @@ def test_npz_worker_frame_limit(tmp_path: Path, fmt: str, workers: int, reads: i
 def test_fork_shares_only_reused_npz_within_budget(
     tmp_path: Path, last_angle: float, budget: int, broken: bool, share: bool,
 ) -> None:
-    frames = np.arange(36, dtype=np.uint16).reshape(3, 3, 4)
+    frames = PIXELS.astype('u2')
     source = detector_series(tmp_path, 'npz', frames)
     assert isinstance(source, NpzImages)
     scan = experiment.Experiment.__new__(experiment.Experiment)
@@ -250,8 +253,7 @@ def test_fork_shares_only_reused_npz_within_budget(
 @pytest.mark.parametrize('fmt, dtype', [('npz', '?'), ('npz', 'f2'), ('npz', 'c8'),
                                        ('registered-npz', 'u8'), ('yaml', 'u2'), ('fch5', 'f2')])
 def test_window_preserves_detector_dtype(tmp_path: Path, fmt: str, dtype: str) -> None:
-    values = np.arange(36).reshape(3, 3, 4) - 1
-    frames = values.astype(dtype)
+    frames = (PIXELS - 1).astype(dtype)
     if np.iscomplexobj(frames):
         frames += 2j
     source = detector_series(tmp_path, fmt, frames)
@@ -282,7 +284,7 @@ def test_reused_detector_buffer_and_cache_budget(dtype: str, sparse: bool, capac
     for index in (2, 2, 1, 2):
         assert lazy[index, 0, 0] == index
     assert len(calls) == reads
-    panel = _AdapterImageSeries.from_series('p', raw)
+    panel = _AdapterImageSeries('p', raw)
     crop = RoiImageSeries('crop', panel, [1, 1], (2, 2))
     calls.clear()
     ids, weights, _, _ = next(crop.pixel_chunks(range(3), max_pixels=2))
@@ -296,7 +298,7 @@ def test_reused_detector_buffer_and_cache_budget(dtype: str, sparse: bool, capac
 def test_worker_preserves_acquisition_after_descriptor_removed(tmp_path: Path, fmt: str) -> None:
     from fabio.edfimage import EdfImage
 
-    frames = np.arange(36).reshape(3, 3, 4).astype('>u2' if fmt == 'raw-image' else 'u2')
+    frames = PIXELS.astype('>u2' if fmt == 'raw-image' else 'u2')
     spec = {'meta': {'omega': '++np.array', 'omega-array': OMEGA.tolist()}}
     if fmt == 'image-files':
         for i, frame in enumerate(frames):
@@ -334,7 +336,7 @@ def test_hdf5_spot_and_crop_disk_reads(tmp_path: Path, hdf5_reads: dict, ndim: i
     crop = RoiImageSeries('crop', panel, [1, 2], (2, 3))
     for source, bounds, budget, disk_read in (
         (crop, ((0, 2), (0, 3)), 1024, selection),
-        (panel, ((1, 3), (2, 5)), frames[-1].nbytes - 1, (2,) if ndim == 3 else selection),
+        (panel, ((1, 3), (2, 5)), frames[-1].nbytes - 1, 2 if ndim == 3 else selection),
     ):
         reads.clear()
         actual = lazy_images(source, budget).get_region(-1, bounds)
@@ -344,7 +346,7 @@ def test_hdf5_spot_and_crop_disk_reads(tmp_path: Path, hdf5_reads: dict, ndim: i
 
 @pytest.mark.parametrize('fmt, dtype', [('npz', 'u2'), ('fch5', '>u2'), ('hdf5', 'u2'), ('hdf5', '>u2')])
 def test_crops_and_maps_see_in_memory_edits(tmp_path: Path, fmt: str, dtype: str) -> None:
-    frames = np.arange(36).reshape(3, 3, 4).astype(dtype)
+    frames = PIXELS.astype(dtype)
     panel = detector_series(tmp_path, fmt, frames)
     fresh = worker_copy(panel)
     crop = RoiImageSeries('crop', fresh, [1, 1], (2, 3))
@@ -354,7 +356,7 @@ def test_crops_and_maps_see_in_memory_edits(tmp_path: Path, fmt: str, dtype: str
     worker = worker_copy(panel)
     crop = RoiImageSeries('crop', worker, [1, 2], (1, 1))
     assert lazy_images(crop)[0, 0, 0] == crop.get_region(0, ((0, 1), (0, 1))).item() == 42
-    nested = RoiImageSeries('crop', _AdapterImageSeries.from_series('p', worker), [1, 2], (1, 1))
+    nested = RoiImageSeries('crop', _AdapterImageSeries('p', worker), [1, 2], (1, 1))
     assert next(nested.iter_frames())[0, 0] == lazy_images(nested)[0, 0, 0] == 42
     _, weights, _, _ = next(worker.pixel_chunks(range(3)))
     assert weights.sum() == frames.sum()
@@ -392,15 +394,13 @@ def test_malformed_cache_rejected_before_use(tmp_path: Path, fmt: str, indices) 
 @pytest.mark.parametrize('fmt, preview', [('array', False), ('hdf5', False), ('registered-npz', False),
                                          ('registered-npz', True), ('fch5', False)])
 def test_frame_selection_reads_spot_regions(
-    tmp_path: Path, fmt: str, preview: bool, hdf5_reads: dict, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, fmt: str, preview: bool, hdf5_reads: dict
 ) -> None:
-    frames = np.arange(144, dtype=np.uint16).reshape(3, 6, 8)
-    if fmt == 'array':
-        source = imageseries.open(None, 'array', data=frames, meta={'omega': OMEGA})
-    else:
-        source = detector_series(tmp_path, fmt, frames)
+    frames = np.arange(144, dtype='>u2' if fmt == 'array' else 'u2').reshape(3, 6, 8)
+    source = detector_series(tmp_path, fmt, frames)
     if isinstance(source, _AdapterImageSeries):
         source = source._series
+    assert isinstance(source, imageseries.ImageSeries)
     if preview:
         source[0]  # A GUI preview materializes the sparse frame cache before fitting.
         (tmp_path / 'frames.npz').unlink()
@@ -408,22 +408,22 @@ def test_frame_selection_reads_spot_regions(
         OmegaImageSeries(source), [], frame_list=np.array([2, 0, 2]))
     live = lazy_images(OmegaImageSeries(selected), 8192 * 1024**2)
     assert isinstance(live, OmegaImageSeries)
-    reader = worker_copy(live)
+    assert (live.shape, live.dtype) == (frames.shape[1:], frames.dtype)
+    reader = worker_copy(live, protocol=4)
+    # Protocol 4 converts in-memory arrays to native byte order.
+    expected_frames = worker_copy(frames, protocol=4) if fmt == 'array' else frames
     rows, cols = np.array([[2, 1], [1, 2]]), np.array([[4, 2], [4, 4]])
-    with monkeypatch.context() as patch:
-        def full_frame(*args: object) -> None:
-            pytest.fail('A spot read materialized a full processed frame')
-        patch.setattr(type(selected), '__getitem__', full_frame)
-        assert reader.shape == frames.shape[1:] and reader.dtype == frames.dtype
+    with patch.object(type(selected), '__getitem__', side_effect=AssertionError('full frame read')):
+        assert reader.shape == frames.shape[1:] and reader.dtype == expected_frames.dtype
         for i, original in enumerate([2, 0, 2]):
-            np.testing.assert_array_equal(reader[i, rows, cols], frames[original, rows, cols], strict=True)
+            np.testing.assert_array_equal(reader[i, rows, cols], expected_frames[original, rows, cols], strict=True)
     if fmt == 'hdf5':
         assert hdf5_reads['/entry/images'] == [(i, slice(1, 3), slice(2, 5)) for i in (2, 0, 2)]
     np.testing.assert_array_equal(reader.omega, OMEGA[[2, 0, 2]])
-    np.testing.assert_array_equal(reader[-1], frames[2], strict=True)
+    np.testing.assert_array_equal(reader[-1], expected_frames[2], strict=True)
     masked_rows = np.ma.array(rows, mask=rows == 1)
-    np.testing.assert_array_equal(reader[0, masked_rows, cols], frames[2, masked_rows, cols], strict=True)
-    assert (live.shape, live.dtype) == (frames.shape[1:], frames.dtype)
+    for pixels in ((masked_rows, cols), (slice(None), cols), (rows, slice(None))):
+        np.testing.assert_array_equal(reader[(0, *pixels)], expected_frames[2][pixels], strict=True)
     selected.oplist.extend([('flip', 'v'), ('flip', 'T'), ('add', 0.25)])
     expected = frames[2, :, ::-1].T.astype(np.float32) + 0.25
     assert (live.shape, live.dtype) == (expected.shape, expected.dtype)

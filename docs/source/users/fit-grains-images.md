@@ -1,6 +1,6 @@
 # Detector image loading in fit-grains
 
-The following YAML shows the defaults.
+The default configuration is
 
 ```yaml
 fit_grains:
@@ -9,20 +9,18 @@ fit_grains:
     max_size_mb: 8192
 ```
 
-- **auto** reads on demand. With multiple fork workers and at least two grains
-  per worker, the first and last selected grains help predict frame reuse.
-  A frequently revisited NPZ panel can share one decoded copy across workers.
-- **lazy** always reads on demand. Each worker can retain its share of the NPZ
-  frames, rounded down to at least one, within its byte budget.
+- **auto** reads on demand. With multiple fork workers and at least two grains per worker,
+  HEXRD uses the first and last selected grains to predict which NPZ panels to decode once and share.
+- **lazy** always reads on demand. Each worker caches at most its share of the NPZ frame count,
+  rounded down with a minimum of one frame if it fits the byte budget.
 - **eager** uses the original loading behavior.
 
-Workers and panels divide the budget. Set it to `0` to disable frame retention
-in auto or lazy mode. Working arrays and file readers use additional memory.
+Workers and panels divide the budget. Set it to `0` to disable frame retention in auto or lazy mode.
+File readers and working arrays use additional memory.
 
-Sorted FCH5 caches support spot-row reads. Dense HDF5 supports spot-rectangle
-reads with caching disabled. Frame-only selections on HDF5, frame caches and
-NumPy arrays preserve spot access. Processing such as dark subtraction runs
-before sampling. Workers keep the same detector file list throughout a fit.
+Sorted FCH5 files support spot-row reads. Dense HDF5 supports spot-rectangle reads with caching disabled.
+Frame selections preserve spot access for both formats, NPZ and NumPy arrays.
+Pixel processing, including dark subtraction, runs before sampling.
 
-Edits through the Python `images` property carry through to fitting and fresh
-eta/omega maps. Spawned workers receive a copy of materialized frames.
+Workers use the same detector file list throughout the fit. Edits to the Python `images` property carry
+through to fitting and fresh eta/omega maps. Spawned workers receive a copy of materialized frames.

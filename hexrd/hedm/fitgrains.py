@@ -449,12 +449,16 @@ def fit_grains(
 
     cache = getattr(experiment.fit_grains, 'image_cache', None)
     if cache is not None and cache.mode != 'eager':
-        from ._images import lazy_images
+        from ._images import lazy_images, share_npz_frames
 
         workers = max(1, min(ncpus, len(grains_table)))
         panel_budget = int(cache.max_size_mb * 1024**2) // len(imsd)
         params['imgser_dict'] = {panel: lazy_images(series, panel_budget // workers, workers=workers)
                                  for panel, series in imsd.items()}
+        if (cache.mode == 'auto' and panel_budget and workers > 1 and len(grains_table) >= 2 * workers
+                and check_if_canceled_func is None and type(instr) is instrument.HEDMInstrument
+                and constants.mp_context.get_start_method() == 'fork'):
+            share_npz_frames(params, grains_table, panel_budget)
 
     # =====================================================================
     # EXECUTE MP FIT
@@ -475,12 +479,6 @@ def fit_grains(
         chunksize = max(1, len(grains_table) // ncpus)
 
         if constants.mp_context.get_start_method() == 'fork':
-            if (cache is not None and cache.mode == 'auto' and panel_budget
-                    and nproc > 1 and len(grains_table) >= 2 * nproc
-                    and check_if_canceled_func is None and type(instr) is instrument.HEDMInstrument):
-                from ._images import share_npz_frames
-
-                share_npz_frames(params, grains_table, panel_budget)
             # For frame cache, we need to load in all of the data up-front
             # so it can use fork multiprocessing to share with the other
             # processes. Otherwise, every process will load in the data on
