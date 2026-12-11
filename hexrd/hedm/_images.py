@@ -1,4 +1,5 @@
-"""Read detector images on demand with a private cache in each fit worker."""
+"""Detector image readers and cache selection for grain fitting."""
+import logging
 import os
 from collections import OrderedDict
 from collections.abc import Callable
@@ -23,6 +24,7 @@ from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.core.imageseries.process import ProcessedImageSeries
 from hexrd.core.utils.npz import _NpzReader
 
+logger = logging.getLogger(__name__)
 Series = ImageSeriesABC | NpzImages | RoiImageSeries
 Frame: TypeAlias = csr_array | np.ndarray
 FrameReader = Callable[[int, tuple], Frame]
@@ -249,12 +251,12 @@ class LazyImages(ImageSeriesABC):
 class _SelectedFrames(LazyImages):
     """Read spots in the original detector coordinates of a frame-only selection."""
 
-    @cached_property
+    @property
     def shape(self) -> tuple[int, int]:
         source = self._adapter
         return tuple((self[0] if source.oplist else source._imser).shape)
 
-    @cached_property
+    @property
     def dtype(self) -> np.dtype:
         source = self._adapter
         return np.dtype((self[0] if source.oplist else source._imser).dtype)
@@ -278,6 +280,54 @@ class _SelectedFrames(LazyImages):
             return frames.get_region(index, region)[local]
 
         return read
+
+
+def _npz_fits_budget(source: NpzImages, budget: int) -> bool:
+    """Bound retained CSR array bytes using only the open archive's directory."""
+    offsets = len(source) * (int(source.shape[0]) + 1)
+    if offsets * 8 > budget or not _supports_csr(source.dtype):
+        return False
+    # Each stored column uses at least one byte. Its ZIP size includes the NPY header.
+    directory = source._arrs._zip()
+    entries = sum(directory.getinfo(f'{i}_col.npy').file_size for i in range(len(source)))
+    return entries * (source.dtype.itemsize + 8) + offsets * 8 <= budget
+
+
+def share_npz_frames(fit: dict, grains: np.ndarray, panel_budget: int) -> None:
+    """Share a panel if its size fits the budget and trial grains predict scan-wide reuse."""
+    from .experiment import _AdapterImageSeries
+
+    images = fit['imgser_dict']
+    predictions = None
+    for panel, omega in images.items():
+        reader = omega._adapter if type(omega) is OmegaImageSeries else None
+        if type(reader) is not LazyImages or reader._roi is not None or type(reader._source) is not NpzImages:
+            continue
+        try:
+            if not _npz_fits_budget(reader._source, panel_budget):
+                continue
+            if predictions is None:
+                wedges = next(iter(images.values())).omegawedges.wedges
+                predictions = fit['instrument'].simulate_rotation_series(
+                    fit['plane_data'], grains[[0, -1], 3:15], eta_ranges=fit['eta_ranges'],
+                    ome_period=fit['ome_period'],
+                    ome_ranges=np.radians([(w['ostart'], w['ostop']) for w in wedges]))
+            first, last = (
+                {omega.omega_to_frame(angle)[0] for angle in np.degrees(angles[:, 2])} - {-1}
+                for angles in predictions[panel][2]
+            )
+            # Use new frame visits between the two orientations to estimate reuse across grains.
+            visits = len(first | last) + (len(grains) - 2) * len(first ^ last) // 2
+            if visits < len(reader):
+                continue
+            # Publish a fit-local panel only after every frame has decoded successfully.
+            shared = _AdapterImageSeries.from_series(panel, reader._source)
+            shared._images = list(reader._source.iter_frames())
+            omega._adapter = shared
+            logger.info('Sharing %d NPZ frames for %s before fork', len(reader), panel)
+        except Exception:
+            # A probe can encounter a frame the fit never needs. Keep the on-demand reader.
+            logger.debug('Using on-demand reads for %s', panel, exc_info=True)
 
 
 def _sample(frame: Frame, pixels: tuple, dense: bool) -> Frame:

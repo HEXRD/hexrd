@@ -63,6 +63,12 @@ class _AdapterImageSeries(ImageSeries):
         if type(self._series._adapter) not in (ImageFilesImageSeriesAdapter, RawImageSeriesAdapter):
             self._open = partial(imageseries.open, filename, fmt, **args)
 
+    @classmethod
+    def from_series(cls, panel, series, max_workers=1):
+        view = cls.__new__(cls)
+        view._initialize(panel, series, max_workers)
+        return view
+
     def _initialize(self, panel, series, max_workers):
         from hexrd.core.imageseries.omega import OmegaImageSeries
 
@@ -412,7 +418,7 @@ class FitGrainsTolerance:
 @dataclass(frozen=True, config={'allow_inf_nan': False})
 class ImageCache:
     """Detector read mode and total cache budget in MiB across fit workers and panels."""
-    mode: Literal['lazy', 'eager'] = 'lazy'
+    mode: Literal['auto', 'lazy', 'eager'] = 'auto'
     max_size_mb: NonNegativeFloat = 8192.0
 
 
@@ -512,9 +518,8 @@ class HedmExperiment(Experiment):
         for panel, series in image_series.items():
             if panel not in experiment.detectors:
                 raise ValueError(f'unknown detector panel: {panel}')
-            view = _AdapterImageSeries.__new__(_AdapterImageSeries)
-            view._initialize(panel, series, experiment.max_workers)
-            experiment.image_series_list.append(view)
+            experiment.image_series_list.append(
+                _AdapterImageSeries.from_series(panel, series, experiment.max_workers))
         groups = {'ci': 2, 'c2h': 5, 'd2h': 8, 'c4h': 11, 'd4h': 15,
                   'c3i': 17, 's6': 17, 'd3d': 20, 'd3d_31m': 20,
                   'c6h': 23, 'd6h': 27, 'th': 29, 'oh': 32}

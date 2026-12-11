@@ -4,7 +4,7 @@ from collections import defaultdict
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TypeVar
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import h5py
 import numpy as np
@@ -16,17 +16,11 @@ from hexrd.core import constants, experiment, imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm import fitgrains
-from hexrd.hedm._images import lazy_images
+from hexrd.hedm._images import lazy_images, share_npz_frames
 from hexrd.hedm.experiment import _AdapterImageSeries, FitGrains
 
 T = TypeVar('T')
 OMEGA = np.array([[0, 1], [1, 2], [2, 3]])
-
-
-def panel_view(series: imageseries.ImageSeries | NpzImages) -> _AdapterImageSeries:
-    panel = _AdapterImageSeries.__new__(_AdapterImageSeries)
-    panel._initialize('p', series, max_workers=1)
-    return panel
 
 
 def worker_copy(series: T) -> T:
@@ -54,7 +48,7 @@ def cache_file(tmp_path: Path) -> Path:
 @pytest.mark.parametrize('view', ['registered', 'panel', 'roi'])
 def test_fch5_pixels_match_eager(cache_file: Path, view: str) -> None:
     source = imageseries.open(str(cache_file), 'frame-cache', style='fch5')
-    panel = panel_view(source)
+    panel = _AdapterImageSeries.from_series('p', source)
     series = {'registered': source, 'panel': panel, 'roi': RoiImageSeries('crop', panel, [1, 1], (3, 4))}
     eager = OmegaImageSeries(series[view])
     lazy = lazy_images(eager)
@@ -109,7 +103,7 @@ def test_borrowed_fch5_survives_processing_and_worker_reopen(cache_file: Path) -
         frames = imageseries.process.ProcessedImageSeries(
             source, [('rectangle', ((0, 3), (1, 5))), ('scale', 2)], frame_list=[1, 2])
         frames.addop('scale', np.multiply)
-        panel = panel_view(frames)
+        panel = _AdapterImageSeries.from_series('p', frames)
         assert panel.shape == (3, 4) and panel.dtype == np.complex128
         lazy = lazy_images(OmegaImageSeries(frames))
         np.testing.assert_array_equal(lazy.omega, frames.metadata['omega'])
@@ -143,7 +137,7 @@ def _sample_fit_pixel(grain: np.ndarray) -> tuple[complex, complex, int | None, 
             getattr(reader, '_budget', None), getattr(reader, '_cache_workers', None))
 
 
-@pytest.mark.parametrize('workers, mode', [(1, 'lazy'), (2, 'lazy'), (2, 'eager')])
+@pytest.mark.parametrize('workers, mode', [(1, 'lazy'), (2, 'lazy'), (2, 'auto'), (2, 'eager')])
 def test_fit_passes_cache_to_workers(
     cache_file: Path, monkeypatch: pytest.MonkeyPatch, workers: int, mode: str
 ) -> None:
@@ -156,8 +150,8 @@ def test_fit_passes_cache_to_workers(
     monkeypatch.setattr(fitgrains, 'fit_grain_FF_reduced', _sample_fit_pixel)
     material = SimpleNamespace(_material=SimpleNamespace(planeData=None))
     results = fitgrains.fit_grains(experiment, np.array([[0], [1]]), material)
-    budget = 1024**2 // (2 * workers) if mode == 'lazy' else None
-    assert results == [(5., 5., budget, workers if mode == 'lazy' else None)] * 2
+    budget = 1024**2 // (2 * workers) if mode != 'eager' else None
+    assert results == [(5., 5., budget, workers if mode != 'eager' else None)] * 2
     parent_reads = workers == 1 or constants.mp_context.get_start_method() == 'fork'
     assert fallback._adapter._framelist_was_loaded == parent_reads
     assert raw._adapter._framelist_was_loaded == (parent_reads and mode == 'eager')
@@ -165,7 +159,7 @@ def test_fit_passes_cache_to_workers(
 
 def test_fit_cache_configuration() -> None:
     default = FitGrains.from_dict({}, str).image_cache
-    assert (default.mode, default.max_size_mb) == ('lazy', 8192)
+    assert (default.mode, default.max_size_mb) == ('auto', 8192)
     assert FitGrains.from_dict({'image_cache': {'mode': 'eager'}}, str).image_cache.max_size_mb == 8192
     assert FitGrains.from_dict({'image_cache': {'max_size_mb': 0}}, str).image_cache.max_size_mb == 0
     for options in ({'mode': 'unknown'}, {'max_size_mb': -1}, {'max_size_mb': np.inf}):
@@ -216,6 +210,43 @@ def test_npz_worker_frame_limit(tmp_path: Path, fmt: str, workers: int, reads: i
         assert decode.call_count == reads
 
 
+@pytest.mark.parametrize('last_angle, budget, broken, share', [
+    (2.5, 65536, False, True), (0.5, 65536, False, False),
+    (2.5, 128, False, False), (2.5, 65536, True, False),
+])
+def test_fork_shares_only_reused_npz_within_budget(
+    tmp_path: Path, last_angle: float, budget: int, broken: bool, share: bool,
+) -> None:
+    frames = np.arange(36, dtype=np.uint16).reshape(3, 3, 4)
+    source = detector_series(tmp_path, 'npz', frames)
+    assert isinstance(source, NpzImages)
+    scan = experiment.Experiment.__new__(experiment.Experiment)
+    scan.image_series_list = [source]
+    omega = lazy_images(scan.image_series['p'], budget // 2, workers=2)
+    assert isinstance(omega, OmegaImageSeries)
+    predictions = [np.array([[0., 0., np.radians(a)]]) for a in (0.5, last_angle)]
+    predict = Mock(return_value={'p': (None, None, predictions)})
+    if broken:
+        source._arrs._complete()
+        del source._arrs._members['1_data.npy']
+    fit = dict(imgser_dict={'p': omega}, instrument=SimpleNamespace(simulate_rotation_series=predict),
+               plane_data=None, eta_ranges=(), ome_period=())
+    share_npz_frames(fit, np.zeros((4, 15)), budget)
+    assert predict.called == (budget == 65536)
+    assert source._images is None  # Sharing is local to this fit.
+    with patch.object(source, '_read_npz_frame', wraps=source._read_npz_frame) as decode:
+        assert omega[0, 1, 2] == frames[0, 1, 2]
+        assert decode.call_count == (0 if share else 1)
+        if share:
+            snapshot = worker_copy(omega)
+            for i, frame in enumerate(frames):
+                np.testing.assert_array_equal(snapshot[i].toarray(), frame)
+            decode.assert_not_called()
+        if broken:
+            with pytest.raises(KeyError):
+                omega[1]
+
+
 @pytest.mark.parametrize('fmt, dtype', [('npz', '?'), ('npz', 'f2'), ('npz', 'c8'),
                                        ('registered-npz', 'u8'), ('yaml', 'u2'), ('fch5', 'f2')])
 def test_window_preserves_detector_dtype(tmp_path: Path, fmt: str, dtype: str) -> None:
@@ -251,7 +282,7 @@ def test_reused_detector_buffer_and_cache_budget(dtype: str, sparse: bool, capac
     for index in (2, 2, 1, 2):
         assert lazy[index, 0, 0] == index
     assert len(calls) == reads
-    panel = panel_view(raw)
+    panel = _AdapterImageSeries.from_series('p', raw)
     crop = RoiImageSeries('crop', panel, [1, 1], (2, 2))
     calls.clear()
     ids, weights, _, _ = next(crop.pixel_chunks(range(3), max_pixels=2))
@@ -323,7 +354,7 @@ def test_crops_and_maps_see_in_memory_edits(tmp_path: Path, fmt: str, dtype: str
     worker = worker_copy(panel)
     crop = RoiImageSeries('crop', worker, [1, 2], (1, 1))
     assert lazy_images(crop)[0, 0, 0] == crop.get_region(0, ((0, 1), (0, 1))).item() == 42
-    nested = RoiImageSeries('crop', panel_view(worker), [1, 2], (1, 1))
+    nested = RoiImageSeries('crop', _AdapterImageSeries.from_series('p', worker), [1, 2], (1, 1))
     assert next(nested.iter_frames())[0, 0] == lazy_images(nested)[0, 0, 0] == 42
     _, weights, _, _ = next(worker.pixel_chunks(range(3)))
     assert weights.sum() == frames.sum()
@@ -392,5 +423,8 @@ def test_frame_selection_reads_spot_regions(
     np.testing.assert_array_equal(reader[-1], frames[2], strict=True)
     masked_rows = np.ma.array(rows, mask=rows == 1)
     np.testing.assert_array_equal(reader[0, masked_rows, cols], frames[2, masked_rows, cols], strict=True)
-    selected.oplist.append(('flip', 'v'))
-    np.testing.assert_array_equal(live[0, rows, cols], frames[2, :, ::-1][rows, cols], strict=True)
+    assert (live.shape, live.dtype) == (frames.shape[1:], frames.dtype)
+    selected.oplist.extend([('flip', 'v'), ('flip', 'T'), ('add', 0.25)])
+    expected = frames[2, :, ::-1].T.astype(np.float32) + 0.25
+    assert (live.shape, live.dtype) == (expected.shape, expected.dtype)
+    np.testing.assert_array_equal(live[0, rows, cols], expected[rows, cols], strict=True)
