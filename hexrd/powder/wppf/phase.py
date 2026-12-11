@@ -29,6 +29,31 @@ class AbstractMaterial:
     pass
 
 
+def calc_composition(atom_type, numat, occupancy) -> dict[str, float]:
+    """number of atoms of each element in the unit cell, weighted by
+    the site occupancy. sites occupied by the same element are summed.
+
+    Parameters
+    ----------
+    atom_type : array-like
+        atomic number (Z) of each asymmetric site
+    numat : array-like
+        number of equivalent positions of each asymmetric site
+    occupancy : array-like
+        fractional occupancy of each asymmetric site
+
+    Returns
+    -------
+    dict
+        element symbol --> atoms per unit cell
+    """
+    composition = {}
+    for Z, n, occ in zip(atom_type, numat, occupancy):
+        elem = constants.ptableinverse[int(Z)]
+        composition[elem] = composition.get(elem, 0.0) + float(n) * float(occ)
+    return composition
+
+
 class Material_LeBail(AbstractMaterial):
     """
     ========================================================================================
@@ -49,6 +74,12 @@ class Material_LeBail(AbstractMaterial):
 
     def __init__(self, fhdf=None, xtal=None, dmin=None, material_obj=None):
         self._shkl = np.zeros((15,))
+
+        # atoms of each element per unit cell (occupancy weighted). this is
+        # not needed for the Le Bail fit itself, but it lets incoherent
+        # scattering be computed for a Le Bail phase. it is only known when
+        # the class is initialized from a Material or Material_Rietveld
+        self.composition = None
 
         if isinstance(material_obj, Material):
             self._init_from_materials(material_obj)
@@ -137,6 +168,12 @@ class Material_LeBail(AbstractMaterial):
 
         self.hkls = material_obj.planeData.getHKLs()
 
+        self.composition = calc_composition(
+            material_obj.unitcell.atom_type,
+            material_obj.unitcell.numat,
+            material_obj.unitcell.atom_pos[:, 3],
+        )
+
         self._calcrmt()
 
     def _init_from_rietveld(self, mat: 'Material_Rietveld'):
@@ -168,6 +205,10 @@ class Material_LeBail(AbstractMaterial):
         ]
         for name in attrs_to_copy:
             setattr(self, name, copy.deepcopy(getattr(mat, name)))
+
+        self.composition = calc_composition(
+            mat.atom_type, mat.numat, mat.atom_pos[:, 3]
+        )
 
         self._calcrmt()
 

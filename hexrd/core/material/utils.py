@@ -1,18 +1,18 @@
 import importlib.resources
-import hexrd.core.resources
-from hexrd.core.constants import (
-    cClassicalelectronRad as re,
-    cAvogadro,
-    ATOM_WEIGHTS_DICT,
-)
+from copy import deepcopy
+
 import chemparse
+import h5py
 import numpy as np
 from numpy.typing import NDArray
-
-import h5py
-from copy import deepcopy
 from scipy.interpolate import interp1d
+
+import hexrd.core.resources
 from hexrd.core import constants
+from hexrd.core.constants import (
+    ATOM_WEIGHTS_DICT,
+    cAvogadro,
+)
 
 """
 calculate the molecular weight given the formula unit
@@ -100,8 +100,10 @@ def calculate_linear_absorption_length(density, formula, energy_vector):
 
     resource = importlib.resources.files(hexrd.core.resources) / 'mu_en.h5'
     mu_rho = 0.0
-    with importlib.resources.as_file(resource) as data_path, \
-            h5py.File(data_path, 'r') as fid:
+    with (
+        importlib.resources.as_file(resource) as data_path,
+        h5py.File(data_path, 'r') as fid,
+    ):
         for k, v in formula_dict.items():
             wi = v * ATOM_WEIGHTS_DICT[k] / molecular_mass
 
@@ -163,8 +165,10 @@ def calculate_energy_absorption_length(density, formula, energy_vector):
 
     resource = importlib.resources.files(hexrd.core.resources) / 'mu_en.h5'
     mu_rho = 0.0
-    with importlib.resources.as_file(resource) as data_path, \
-            h5py.File(data_path, 'r') as fid:
+    with (
+        importlib.resources.as_file(resource) as data_path,
+        h5py.File(data_path, 'r') as fid,
+    ):
         for k, v in formula_dict.items():
             wi = v * ATOM_WEIGHTS_DICT[k] / molecular_mass
 
@@ -235,6 +239,7 @@ def calculate_coherent_scattering_factor(
     Q: NDArray[np.float64],
 ) -> NDArray[np.float64]:
     s = Q / (4.0 * np.pi)
+    s = s**2
     sfact = constants.scatfac[element]
     fe = sfact[5]
     for jj in range(5):
@@ -255,7 +260,7 @@ def calculate_incoherent_scattering_factor(
     interp = interp1d(
         compton_table[:, 0],
         compton_table[:, 1],
-        kind='cubic',
+        kind='linear',
     )
     return interp(Q)
 
@@ -304,5 +309,5 @@ def calculate_incoherent_scattering(
     norm_elemental_abundances = normalize_composition(formula)
     res: NDArray[np.float64] = np.zeros_like(Q, dtype=np.float64)
     for key, value in norm_elemental_abundances.items():
-        res += (value * calculate_incoherent_scattering_factor(key, Q)) ** 2
+        res += value * calculate_incoherent_scattering_factor(key, Q)
     return res
