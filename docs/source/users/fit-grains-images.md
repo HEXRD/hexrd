@@ -1,26 +1,28 @@
 # Detector image loading in fit-grains
 
-`hexrd fit-grains` reads pixels as it measures diffraction spots. It can read
-spot rows directly from row-sorted FCH5 caches. With frame caching disabled,
-it can read just the rectangle around a spot on a dense HDF5 panel. Workers use
-the same file list even if new detector files arrive during a run.
-The default settings are
+The default configuration is
 
 ```yaml
 fit_grains:
   image_cache:
-    mode: lazy
+    mode: auto
     max_size_mb: 8192
 ```
 
-Workers and panels share the total cache budget in MiB. Set it to `0` to disable
-frame retention. Working arrays and the underlying readers use additional memory.
-Use `mode: eager` for the previous loading behavior when many grains revisit a small scan.
+- **auto** reads on demand. With multiple fork workers and at least two grains per worker,
+  HEXRD uses the first and last selected grains to predict which NPZ panels to decode once and share.
+- **lazy** always reads on demand. Each worker caches at most its share of the NPZ frame count,
+  rounded down with a minimum of one frame if it fits the byte budget.
+- **eager** uses the original loading behavior.
 
-On uncropped, file-backed FCH5 panels, each worker can use spare cache space for
-spot windows. A later request can reuse the pixels when it falls entirely
-inside a cached window.
+Workers and panels divide the budget. Set it to `0` to disable frame retention in auto or lazy mode.
+File readers and working arrays use additional memory.
 
-If you edit frames through the Python `images` property, HEXRD uses those
-edited pixels when building fresh eta/omega maps and fitting grains. On systems that spawn workers, each worker receives
-a copy of any frames you have already materialized.
+Sorted FCH5 files support spot-row reads. Dense HDF5 supports spot-rectangle reads with caching disabled.
+Frame selections preserve spot access for both formats, NPZ and NumPy arrays.
+Pixel processing, including dark subtraction, runs before sampling.
+On uncropped, file-backed FCH5 panels, workers can use spare cache space to reuse
+a spot window when a later request falls entirely inside it.
+
+Workers use the same detector file list throughout the fit. Edits to the Python `images` property carry
+through to fitting and fresh eta/omega maps. Spawned workers receive a copy of materialized frames.

@@ -79,12 +79,10 @@ class HDF5ImageSeriesAdapter(ImageSeriesAdapter):
         else:
             return self.__image_dataset[key]
 
-    def _read_frame(self, index: int, region: tuple[slice, ...]) -> np.ndarray:
-        """Read a window of an already validated frame in one HDF5 selection."""
-        return self.__image_dataset[region if self._ndim == 2 else (index, *region)]
-
     def get_region(self, frame_idx: int, region: RegionType) -> np.ndarray:
-        return self._read_frame(range(len(self))[frame_idx], tuple(slice(*axis) for axis in region))
+        index = range(len(self))[frame_idx]
+        rows, cols = (slice(*axis) for axis in region)
+        return self.__image_dataset[(rows, cols) if self._ndim == 2 else (index, rows, cols)]
 
     def __iter__(self):
         return ImageSeriesIterator(self)

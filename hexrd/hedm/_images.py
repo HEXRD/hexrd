@@ -1,4 +1,5 @@
-"""Read detector images on demand with a private cache in each fit worker."""
+"""Detector image readers and cache selection for grain fitting."""
+import logging
 import os
 from collections import OrderedDict
 from collections.abc import Callable
@@ -17,27 +18,35 @@ from hexrd.core import imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
 from hexrd.core.experiment import _cache_frame, _dense, _npz_frame, _supports_csr
 from hexrd.core.imageseries.imageseriesabc import ImageSeriesABC, RegionType
+from hexrd.core.imageseries.load.array import ArrayImageSeriesAdapter
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _fch5_frame_bounds
 from hexrd.core.imageseries.load.hdf5 import HDF5ImageSeriesAdapter
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.core.imageseries.process import ProcessedImageSeries
 from hexrd.core.utils.npz import _NpzReader
+from .experiment import _AdapterImageSeries
 
+logger = logging.getLogger(__name__)
 Series = ImageSeriesABC | NpzImages | RoiImageSeries
 Frame: TypeAlias = csr_array | np.ndarray
 FrameReader = Callable[[int, tuple], Frame]
 
 
-def _hdf5_window(pixels: tuple, shape: tuple[int, int]) -> tuple[tuple, tuple] | None:
-    """Return the disk rectangle and the indices within it for a detector spot."""
+def _read_spot(source: 'imageseries.ImageSeries | HDF5ImageSeriesAdapter | LazyImages',
+               shape: tuple[int, int], prepare: Callable[[Any], Frame], index: int, pixels: tuple) -> Frame:
+    """Read the bounding rectangle for a spot and apply NumPy indexing within it."""
     if len(pixels) == 2:
+        rows, cols = pixels
         if all(isinstance(p, slice) and p.step in (None, 1) for p in pixels):
-            return pixels, ()
-        if all(isinstance(p, np.ndarray) and p.dtype.kind in 'iu' and p.size for p in pixels):
-            box = tuple(slice(int(p.min()), int(p.max()) + 1) for p in pixels)
-            if all(0 <= s.start and s.stop <= n for s, n in zip(box, shape)):
-                return box, tuple(p - s.start for p, s in zip(pixels, box))
-    return None
+            region = ((rows.start, rows.stop), (cols.start, cols.stop))
+            return _dense(prepare(source.get_region(index, region)))
+        if all(type(p) is np.ndarray and p.dtype.kind in 'iu' and p.size for p in pixels):
+            r0, c0 = int(rows.min()), int(cols.min())
+            r1, c1 = int(rows.max()) + 1, int(cols.max()) + 1
+            if 0 <= r0 < r1 <= shape[0] and 0 <= c0 < c1 <= shape[1]:
+                patch = prepare(source.get_region(index, ((r0, r1), (c0, c1))))
+                return _dense(patch[rows - r0, cols - c0])
+    return _sample(prepare(source[index]), pixels, False)
 
 
 def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple | None,
@@ -129,18 +138,19 @@ def _spot_windows(sample: FrameReader, crop: Callable[[int, slice, slice], np.nd
     def read(i: int, pixels: tuple) -> Frame:
         nonlocal used
         if (len(pixels) != 2
-                or not all(type(p) is np.ndarray and p.ndim == 2 for p in pixels)
+                or not all(type(p) is np.ndarray and p.ndim == 2 and p.size and p.dtype.kind in 'iu'
+                           for p in pixels)
                 or pixels[0].shape != pixels[1].shape):
             return sample(i, pixels)
-        window = _hdf5_window(pixels, shape)
-        if window is None:
+        rows, cols = (slice(int(p.min()), int(p.max()) + 1) for p in pixels)
+        if not (0 <= rows.start < rows.stop <= shape[0] and 0 <= cols.start < cols.stop <= shape[1]):
             return sample(i, pixels)
-        (rows, cols), local = window
         height, width = rows.stop - rows.start, cols.stop - cols.start
         area = height * width
         # Widely separated indices can enclose most of the detector.
         if area > 4 * pixels[0].size:
             return sample(i, pixels)
+        local = pixels[0] - rows.start, pixels[1] - cols.start
         charge = area * itemsize + entry_overhead
         if charge > budget:
             return crop(i, rows, cols)[local]
@@ -171,8 +181,9 @@ def _spot_windows(sample: FrameReader, crop: Callable[[int, slice, slice], np.nd
     return read
 
 
-def _cached_frames(load: Callable[[int], Frame], budget: int) -> Callable[[int], Frame]:
-    """Retain the most recently used frames that fit in the worker's byte budget."""
+def _cached_frames(load: Callable[[int], Frame], budget: int,
+                   max_frames: int) -> Callable[[int], Frame]:
+    """Keep recently used frames within the byte and frame limits."""
     frames: OrderedDict[int, tuple[Frame, int]] = OrderedDict()
     free = budget
 
@@ -185,7 +196,7 @@ def _cached_frames(load: Callable[[int], Frame], budget: int) -> Callable[[int],
         size = (frame.nbytes if isinstance(frame, np.ndarray)
                 else frame.data.nbytes + frame.indices.nbytes + frame.indptr.nbytes)
         if 0 < size <= budget:
-            while free < size:
+            while free < size or len(frames) >= max_frames:
                 _, (_, released) = frames.popitem(last=False)
                 free += released
             frames[index] = frame, size
@@ -199,11 +210,12 @@ class LazyImages(ImageSeriesABC):
     """An image series backed by one frame reader, opened on first use."""
 
     def __init__(self, source: Any, budget: int, *, sparse: bool, roi: tuple | None,
-                 reopen: Callable[[], imageseries.ImageSeries] | None) -> None:
+                 reopen: Callable[[], imageseries.ImageSeries] | None, workers: int = 1) -> None:
         self.metadata, self._length = source.metadata, len(source)
         self._source, self._reopen, self._pid = source, reopen, os.getpid()
         self._reader: FrameReader | None = None
         self._roi, self._budget, self._sparse = roi, budget, sparse
+        self._cache_workers = workers
 
     def __len__(self) -> int:
         return self._length
@@ -258,8 +270,7 @@ class LazyImages(ImageSeriesABC):
 
         if style == 'fch5':
             return _fch5_reader(source, budget, roi, prepare, sparse)
-        windows = False
-        load: Callable[[int], Frame]
+        load: Callable[[int], Frame] = source.__getitem__
         if style:
             path = (os.path.join(os.path.dirname(source._fname), source._cache)
                     if source._from_yml else source._fname)
@@ -267,25 +278,21 @@ class LazyImages(ImageSeriesABC):
         elif type(source) is NpzImages:
             load = source._read_npz_frame
         elif type(source) is HDF5ImageSeriesAdapter:
-            load = partial(source._read_frame, region=roi or ())
-            # A sparse frame may fit even if its dense representation exceeds the budget.
-            frame_bytes = prod(source.shape) * source.dtype.itemsize
-            dense = not (sparse and _supports_csr(source.dtype))
-            windows = roi is None and (not budget or (dense and frame_bytes > budget))
-            roi = None  # HDF5 applies the crop before the frame enters the cache.
-        else:
-            load = source.__getitem__
-        cached = _cached_frames(lambda i: prepare(load(i)), budget)
+            if roi is not None:
+                rows, cols = roi
+                load = partial(source.get_region, region=((rows.start, rows.stop), (cols.start, cols.stop)))
+                roi = None  # The on-disk read already applies the crop.
+            else:
+                dense = not (sparse and _supports_csr(source.dtype))
+                if not budget or (dense and prod(source.shape) * source.dtype.itemsize > budget):
+                    return partial(_read_spot, source, source.shape, prepare)
+        max_frames = len(self)
+        if style or type(source) is NpzImages:
+            # Each worker could otherwise retain a full copy of the NPZ panel.
+            max_frames = max(1, max_frames // self._cache_workers)
+        cached = _cached_frames(lambda i: prepare(load(i)), budget, max_frames)
 
-        def read(index: int, pixels: tuple) -> Frame:
-            window = _hdf5_window(pixels, source.shape) if windows else None
-            if window:
-                box, local = window
-                patch = prepare(source._read_frame(index, box))
-                return _dense(patch[local] if local else patch)
-            return _sample(cached(index), pixels, bool(style) and not sparse)
-
-        return read
+        return lambda i, pixels: _sample(cached(i), pixels, bool(style) and not sparse)
 
     def __getstate__(self) -> dict:
         return dict(vars(self), _reader=None, _pid=None,
@@ -296,6 +303,9 @@ class LazyImages(ImageSeriesABC):
         if '_indices' in state:
             state['_length'] = len(state.pop('_indices'))
         state.pop('_rows', None)  # Older snapshots could include derived FCH5 row indices.
+        if 'dtype' in state and not state['dtype'].isnative:
+            del state['dtype']  # Pickle may restore NumPy arrays in native byte order.
+        state.setdefault('_cache_workers', 1)
         self.__dict__.update(state)
 
     @overload
@@ -319,6 +329,82 @@ class LazyImages(ImageSeriesABC):
         return np.asarray(self[index, slice(*region[0]), slice(*region[1])])
 
 
+class _SelectedFrames(LazyImages):
+    """Read spots in the original detector coordinates of a frame-only selection."""
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        source = self._adapter
+        return tuple((self[0] if source.oplist else source._imser).shape)
+
+    @property
+    def dtype(self) -> np.dtype:
+        source = self._adapter
+        return np.dtype((self[0] if source.oplist else source._imser).dtype)
+
+    def _make_reader(self, source: ProcessedImageSeries) -> FrameReader:
+        frames = source._imser
+        adapter = frames._adapter
+
+        def read(index: int, pixels: tuple) -> Frame:
+            index = range(len(frames))[source._get_index(index)]
+            if source.oplist:  # Pixel operations can be added after selecting the frames.
+                return _sample(source._process_frame(index), pixels, False)
+            if type(adapter) is ArrayImageSeriesAdapter:
+                return np.asarray(adapter._data[index][pixels]).copy()
+            if type(adapter) is HDF5ImageSeriesAdapter:
+                return frames[(index, *pixels)]  # This reader already fetches spot rectangles.
+            return _read_spot(frames, frames.shape, np.asarray, index, pixels)
+
+        return read
+
+
+def _npz_fits_budget(source: NpzImages, budget: int) -> bool:
+    """Bound retained CSR array bytes using only the open archive's directory."""
+    offsets = len(source) * (int(source.shape[0]) + 1)
+    if offsets * 8 > budget or not _supports_csr(source.dtype):
+        return False
+    # Each stored column uses at least one byte. Its ZIP size includes the NPY header.
+    directory = source._arrs._zip()
+    entries = sum(directory.getinfo(f'{i}_col.npy').file_size for i in range(len(source)))
+    return entries * (source.dtype.itemsize + 8) + offsets * 8 <= budget
+
+
+def share_npz_frames(fit: dict, grains: np.ndarray, panel_budget: int) -> None:
+    """Share a panel if its size fits the budget and trial grains predict scan-wide reuse."""
+    images = fit['imgser_dict']
+    predictions = None
+    for panel, omega in images.items():
+        reader = omega._adapter if type(omega) is OmegaImageSeries else None
+        if type(reader) is not LazyImages or reader._roi is not None or type(reader._source) is not NpzImages:
+            continue
+        try:
+            if not _npz_fits_budget(reader._source, panel_budget):
+                continue
+            if predictions is None:
+                wedges = next(iter(images.values())).omegawedges.wedges
+                predictions = fit['instrument'].simulate_rotation_series(
+                    fit['plane_data'], grains[[0, -1], 3:15], eta_ranges=fit['eta_ranges'],
+                    ome_period=fit['ome_period'],
+                    ome_ranges=np.radians([(w['ostart'], w['ostop']) for w in wedges]))
+            first, last = (
+                {omega.omega_to_frame(angle)[0] for angle in np.degrees(angles[:, 2])} - {-1}
+                for angles in predictions[panel][2]
+            )
+            # Use new frame visits between the two orientations to estimate reuse across grains.
+            visits = len(first | last) + (len(grains) - 2) * len(first ^ last) // 2
+            if visits < len(reader):
+                continue
+            # Publish a fit-local panel only after every frame has decoded successfully.
+            shared = _AdapterImageSeries(panel, reader._source)
+            shared._images = list(reader._source.iter_frames())
+            omega._adapter = shared
+            logger.info('Sharing %d NPZ frames for %s before fork', len(reader), panel)
+        except Exception:
+            # A probe can encounter a frame the fit never needs. Keep the on-demand reader.
+            logger.debug('Using on-demand reads for %s', panel, exc_info=True)
+
+
 def _sample(frame: Frame, pixels: tuple, dense: bool) -> Frame:
     """Keep the registered frame-cache adapter's paired indexing and dense output."""
     if not pixels:
@@ -334,32 +420,29 @@ def _open_group(filename: str, path: str, budget: int) -> imageseries.ImageSerie
     return imageseries.open(group, 'frame-cache', style='fch5')
 
 
-def lazy_images(series: Series, budget: int = 0) -> Series:
+def lazy_images(series: Series, budget: int = 0, *, workers: int = 1) -> Series:
     """Replace the pixel reader of built-in views, preserving their omega and preprocessing."""
-    from .experiment import _AdapterImageSeries
-
     source: Any = series
     if isinstance(series, OmegaImageSeries):
         if type(series) is not OmegaImageSeries:
             return series
-        source = lazy_images(series._adapter, budget)
+        source = lazy_images(series._adapter, budget, workers=workers)
         if source is series._adapter:
             return series
         omega = copy(series)
         omega._adapter = source
         return omega
     roi = reopen = None
+    reader = LazyImages
     sparse = type(source) in (NpzImages, _AdapterImageSeries, RoiImageSeries)
-    if sparse and source._images is not None:
-        return series
     if type(source) is RoiImageSeries:
-        roi = source._slices
-        source = source._parent
+        if source._images is not None:
+            return series
+        roi, source = source._slices, source._parent
     if type(source) is _AdapterImageSeries:
         if source._images is not None:
             return series
-        reopen = getattr(source, '_open', None)
-        source = source._series
+        reopen, source = getattr(source, '_open', None), source._series
     while type(source) in (imageseries.ImageSeries, OmegaImageSeries):
         source = source._adapter
     if type(source) is NpzImages and source._images is not None:
@@ -368,7 +451,20 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
         source = lazy_images(source)
     if type(source) is ProcessedImageSeries:
         processed = copy(source)
-        processed._imser = lazy_images(source._imser)
+        parent = source._imser
+        while type(parent) is OmegaImageSeries:
+            parent = parent._adapter
+        region_adapters = (ArrayImageSeriesAdapter, FrameCacheImageSeriesAdapter,
+                           HDF5ImageSeriesAdapter)
+        if (not sparse and not source.oplist and type(parent) is imageseries.ImageSeries
+                and type(parent._adapter) in region_adapters):
+            reader = _SelectedFrames
+            # Cache the sparse source frames. Dense sources can read spots directly.
+            cache_sparse = (type(parent._adapter) is FrameCacheImageSeriesAdapter
+                            and _supports_csr(parent.dtype))
+            processed._imser = lazy_images(parent, budget if cache_sparse else 0, workers=workers)
+        else:
+            processed._imser = lazy_images(source._imser)
         # A method bound to the original series would also pickle its open file.
         processed._opdict = source._opdict.copy()
         for key, op in source._opdict.items():
@@ -382,4 +478,4 @@ def lazy_images(series: Series, budget: int = 0) -> Series:
             with source._fch5_group_cm() as group:
                 if group.file.mode == 'r' and group.file.driver in ('sec2', 'stdio', 'windows'):
                     reopen = partial(_open_group, group.file.filename, group.name, budget)
-    return LazyImages(source, budget, sparse=sparse, roi=roi, reopen=reopen)
+    return reader(source, budget, sparse=sparse, roi=roi, reopen=reopen, workers=workers)

@@ -10,5 +10,6 @@ Contents:
    cake-data
    calibration-fit-report
    fit-grains-images
+   frame-energy
    transforms
    GrainData

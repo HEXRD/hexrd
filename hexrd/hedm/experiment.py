@@ -7,6 +7,7 @@ with the settings for find-orientations and fit-grains.
 import enum
 import os
 import threading
+from collections.abc import Callable
 from functools import cached_property, lru_cache, partial
 from typing import Any, Literal, Optional
 
@@ -53,19 +54,20 @@ def _read_fch5_frame(args):
 class _AdapterImageSeries(ImageSeries):
     """Expose registered image-series formats as sparse frames for map building."""
 
-    def __init__(self, panel, filename, fmt, args, max_workers=1):
+    def __init__(self, panel, filename, fmt=None, args=None, max_workers=1):
         from hexrd.core import imageseries
         from hexrd.core.imageseries.load.imagefiles import ImageFilesImageSeriesAdapter
         from hexrd.core.imageseries.load.rawimage import RawImageSeriesAdapter
-
-        self._initialize(panel, imageseries.open(filename, fmt, **args), max_workers)
-        # Keep the resolved files and raw acquisition metadata in workers.
-        if type(self._series._adapter) not in (ImageFilesImageSeriesAdapter, RawImageSeriesAdapter):
-            self._open = partial(imageseries.open, filename, fmt, **args)
-
-    def _initialize(self, panel, series, max_workers):
         from hexrd.core.imageseries.omega import OmegaImageSeries
 
+        if fmt is None:
+            series = filename  # Already open.
+        else:
+            open_series = partial(imageseries.open, filename, fmt, **(args or {}))
+            series = open_series()
+            # Preserve the resolved file list and acquisition metadata in workers.
+            if type(series._adapter) not in (ImageFilesImageSeriesAdapter, RawImageSeriesAdapter):
+                self._open = open_series
         while type(series) is OmegaImageSeries:
             series = series._adapter
         self._series = series
@@ -412,7 +414,7 @@ class FitGrainsTolerance:
 @dataclass(frozen=True, config={'allow_inf_nan': False})
 class ImageCache:
     """Detector read mode and total cache budget in MiB across fit workers and panels."""
-    mode: Literal['lazy', 'eager'] = 'lazy'
+    mode: Literal['auto', 'lazy', 'eager'] = 'auto'
     max_size_mb: NonNegativeFloat = 8192.0
 
 
@@ -427,13 +429,18 @@ class FitGrains:
     tth_max: bool | float
     reset_exclusions: bool
     exclusion_parameters: dict
+    beam_energy_iterations: int = Field(default=1, ge=0, strict=True)
+    beam_energy_file: str | None = None
     image_cache: ImageCache = Field(default_factory=ImageCache)
 
     @classmethod
-    def from_dict(cls, d: dict, path) -> 'FitGrains':
+    def from_dict(cls, d: dict, path: Callable[[str], str]) -> 'FitGrains':
         estimate = d.get('estimate')
         if estimate is not None and not os.path.isabs(estimate):
             estimate = path(estimate)
+        energy_file = d.get('beam_energy_file')
+        if energy_file is not None and not os.path.isabs(energy_file):
+            energy_file = path(energy_file)
         names = ('dmin', 'dmax', 'tthmin', 'tthmax', 'sfacmin', 'sfacmax',
                  'pintmin', 'pintmax')
         exclusions = {name: d.get(name) for name in names}
@@ -443,7 +450,9 @@ class FitGrains:
                    FitGrainsTolerance.from_dict(d.get('tolerance', {})),
                    _pair(d.get('refit')), d.get('tth_max', True),
                    d.get('reset_exclusions', True), exclusions,
-                   ImageCache(**(d.get('image_cache') or {})))
+                   beam_energy_iterations=d.get('beam_energy_iterations', 1),
+                   beam_energy_file=energy_file,
+                   image_cache=ImageCache(**(d.get('image_cache') or {})))
 
 
 class HedmExperiment(Experiment):
@@ -512,9 +521,8 @@ class HedmExperiment(Experiment):
         for panel, series in image_series.items():
             if panel not in experiment.detectors:
                 raise ValueError(f'unknown detector panel: {panel}')
-            view = _AdapterImageSeries.__new__(_AdapterImageSeries)
-            view._initialize(panel, series, experiment.max_workers)
-            experiment.image_series_list.append(view)
+            experiment.image_series_list.append(
+                _AdapterImageSeries(panel, series, max_workers=experiment.max_workers))
         groups = {'ci': 2, 'c2h': 5, 'd2h': 8, 'c4h': 11, 'd4h': 15,
                   'c3i': 17, 's6': 17, 'd3d': 20, 'd3d_31m': 20,
                   'c6h': 23, 'd6h': 27, 'th': 29, 'oh': 32}
