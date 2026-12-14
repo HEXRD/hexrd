@@ -962,12 +962,19 @@ class AbstractWPPF(ABC):
         return sum_area
 
     @property
-    def DOC(self):
+    def tds_area(self) -> float:
+        """Integrated thermal diffuse scattering, which is neither Bragg
+        nor amorphous intensity"""
+        return 0.0
+
+    @property
+    def DOC(self) -> float:
+        """Bragg intensity over the sum of Bragg and amorphous intensities"""
         if self.amorphous_model is None:
             return 1.0
 
         amorphous_area = self.amorphous_model.integrated_area
-        return 1.0 - amorphous_area / self.total_area
+        return 1.0 - amorphous_area / (self.total_area - self.tds_area)
 
     @property
     def tthfull(self):
@@ -2553,6 +2560,20 @@ class Rietveld(AbstractWPPF):
     def tds_model(self, v: TDS | None):
         self._tds_model = v
         self.update_tds_model_smoothing()
+
+    @property
+    def tds_area(self) -> float:
+        if self.tds_model is None:
+            return 0.0
+
+        tds = np.zeros(self.tth_list.shape)
+        for p in self.phases:
+            for k in self.phases.wavelength:
+                if self._has_tds_model(p, k):
+                    tds += self.calculate_scaled_tds_signal(p, k)
+
+        mask = np.isnan(tds)
+        return np.trapezoid(tds[~mask], self.tth_list[~mask])
 
     def calculate_scaled_tds_signal(
         self, phase_name: str, wavelength_name: str

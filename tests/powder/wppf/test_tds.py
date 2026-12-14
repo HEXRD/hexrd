@@ -10,6 +10,7 @@ from hexrd.wppf.tds import TDS, TDS_material, cagliotti_uvw_to_smoothing
 from hexrd.valunits import _nm, _kev, _angstrom
 from hexrd.constants import keVToAngstrom, sigma_to_fwhm
 from hexrd.wppf import Rietveld
+from hexrd.wppf.amorphous import Amorphous
 
 
 @pytest.fixture
@@ -233,3 +234,43 @@ def test_cagliotti_smoothing_is_sigma() -> None:
     tth = np.arange(15, 60, 0.01)
     w = (10 * sigma_to_fwhm) ** 2
     assert cagliotti_uvw_to_smoothing([0, 0, w], tth) == 10
+
+
+def test_doc_excludes_tds(
+    tds_material_file: Path, tds_expt_spectrum: np.ndarray
+) -> None:
+    # The degree of crystallinity is Bragg / (Bragg + amorphous), so the
+    # thermal diffuse scattering must count in neither
+    m = Material(
+        name="Ti_beta",
+        material_file=tds_material_file,
+        kev=_kev(10.2505),
+        dmin=_nm(0.05),
+    )
+    amorphous = Amorphous(
+        tds_expt_spectrum[:, 0],
+        model_type="split_gaussian",
+        center={"c1": 35.0},
+        fwhm={"c1": np.array([6.0, 6.0])},
+        scale={"c1": 1.0},
+    )
+    R = Rietveld(
+        expt_spectrum=tds_expt_spectrum,
+        wavelength={"XFEL": [_angstrom(keVToAngstrom(10.2505)), 1.0]},
+        bkgmethod={"chebyshev": 1},
+        peakshape="pvtch",
+        phases=[m],
+        amorphous_model=amorphous,
+    )
+    R.tds_model = TDS(model_type="warren", phases=R.phases, tth=R.tth_list)
+    R.computespectrum()
+
+    x = R.tth_list
+    bragg = np.trapezoid(R.phase_spectrum["Ti_beta"]["XFEL"].y, x)
+    tds = np.trapezoid(R.calculate_scaled_tds_signal("Ti_beta", "XFEL"), x)
+    assert tds > 0.1 * bragg
+
+    # Equal Bragg and amorphous areas
+    amorphous.scale = {"c1": bragg / amorphous.integrated_area}
+    R.computespectrum()
+    assert R.DOC == pytest.approx(0.5, rel=1e-6)
