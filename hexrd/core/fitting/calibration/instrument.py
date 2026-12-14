@@ -1,5 +1,5 @@
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 import lmfit
 import numpy as np
@@ -190,8 +190,53 @@ class InstrumentCalibrator:
         # Set them back to zero.
         self.relative_constraints.reset()
 
-    def run_calibration(self, odict):
+    def run_calibration(self, odict: dict[str, Any]) -> lmfit.minimizer.MinimizerResult:
+        """Fit, skipping HEDM picks with no omega solution at the start."""
+        from hexrd.hedm.fitting.calibration.grain import GrainCalibrator
+
+        originals = [
+            (cal, cal.data_dict)
+            for cal in self.calibrators
+            if isinstance(cal, GrainCalibrator)
+        ]
+        original_params = self.params
+        try:
+            self.update_all_from_params(self.params)
+            for cal, data in originals:
+                pick_xys = {}
+                for key, mask in cal.feasible_mask().items():
+                    picks = np.array(data['pick_xys'][key], dtype=float)
+                    skipped = ~mask & ~np.isnan(picks[:, 0])
+                    if skipped.any():
+                        hkls = np.asarray(data['hkls'][key])[skipped]
+                        logger.warning(
+                            'Skipping %d spot(s) of grain %s on %s: no omega '
+                            'solution at the starting parameters. HKLs %s; '
+                            '%d spots remain on this detector for this call.',
+                            skipped.sum(),
+                            cal.index,
+                            key,
+                            np.unique(hkls, axis=0).tolist(),
+                            mask.sum(),
+                        )
+                    picks[~mask] = np.nan
+                    pick_xys[key] = picks
+                cal.data_dict = {**data, 'pick_xys': pick_xys}
+            return self._run_calibration(odict)
+        except Exception:
+            self.params = original_params
+            self.update_all_from_params(original_params)
+            raise
+        finally:
+            for cal, data in originals:
+                cal.data_dict = data
+
+    def _run_calibration(
+        self, odict: dict[str, Any]
+    ) -> lmfit.minimizer.MinimizerResult:
         resd0 = self.residual()
+        if not resd0.size:
+            raise RuntimeError('No usable calibration spots remain.')
         nrm_ssr_0 = _normalized_ssqr(resd0)
 
         result = self.minimize(odict=odict)
