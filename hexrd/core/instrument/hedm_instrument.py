@@ -1903,6 +1903,8 @@ class HEDMInstrument(object):
                 beam_energy_iterations=beam_energy_iterations,
             )
 
+        from hexrd.hedm._images import LazyImages
+
         if filename is not None and not isinstance(filename, str):
             raise TypeError("filename must be a string type")
 
@@ -1994,6 +1996,11 @@ class HEDMInstrument(object):
                 output_dir.mkdir(parents=True, exist_ok=True)
                 writer_text = PatchDataWriter(output_dir / str(filename))
 
+            reader = omega_image_series._adapter if type(omega_image_series) is OmegaImageSeries else None
+            foreground = reader._foreground if type(reader) is LazyImages else None
+            if foreground is not None and (interp != 'nearest' or return_spot_list or write_hdf5
+                    or foreground.threshold != threshold or foreground.shape != panel.shape):
+                foreground = None
             nrows, ncols = panel.shape
             panel_buffer = panel_buffer_as_2d_array(panel)
             for patch_id, (vtx_angs, _, _, areas, xy_eval, ijs) in enumerate(patches):
@@ -2021,7 +2028,7 @@ class HEDMInstrument(object):
                 )
 
                 omega_edges = omega_image_series.omega[frame_indices[0]][0]
-                patch_data_raw = np.stack(
+                patch_data_raw = foreground.sample(frame_indices, ijs) if foreground is not None else np.stack(
                     [omega_image_series[i, ijs[0], ijs[1]] for i in frame_indices],
                     axis=0,
                 )

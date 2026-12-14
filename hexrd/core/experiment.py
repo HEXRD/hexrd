@@ -16,13 +16,13 @@ from dataclasses import field
 from typing import Optional, TYPE_CHECKING
 
 import numpy as np
+from scipy.sparse import csr_array
 from pydantic.dataclasses import dataclass
 import yaml
 
 _YamlLoader = getattr(yaml, 'CSafeLoader', yaml.SafeLoader)
 
 if TYPE_CHECKING:
-    from scipy.sparse import csr_array
     from hexrd.core.imageseries.imageseriesabc import RegionType
 
 from hexrd.core.material.material_data import Material
@@ -189,8 +189,6 @@ def _frame_csr(data, row, col, shape, dtype) -> csr_array:
     result is identical to what the (data, (row, col)) constructor canonicalizes
     to. Falls back to that constructor otherwise.
     """
-    from scipy.sparse import csr_array
-
     flat = np.ravel_multi_index((row, col), shape)
     if flat.size == 0 or np.all(np.diff(flat) > 0):
         indptr = np.searchsorted(row, np.arange(shape[0] + 1))
@@ -245,7 +243,15 @@ def _npz_frame(archive: _NpzReader, index: int, shape: tuple[int, int],
     return frame
 
 
-def _dense(frame: csr_array | np.ndarray) -> np.ndarray:
+def _dense(frame: csr_array | np.ndarray, pixels: tuple | None = None) -> np.ndarray:
+    if pixels is not None:
+        if type(frame) is csr_array and frame.dtype.kind in 'biu' and len(pixels) == 2:
+            row, col = pixels
+            if (type(row) is np.ndarray and type(col) is np.ndarray and row.ndim == 2
+                    and row.shape == col.shape and row.dtype.kind in 'iu' and col.dtype.kind in 'iu'):
+                # SciPy returns a dense vector for paired 1-D indices, avoiding a temporary CSR.
+                return _dense(frame[row.ravel(), col.ravel()]).reshape(row.shape)
+        frame = frame[pixels]
     return frame.toarray() if hasattr(frame, 'toarray') else np.asarray(frame)
 
 
@@ -395,7 +401,7 @@ class ImageSeries:
 
     def __getitem__(self, key):
         if isinstance(key, tuple):
-            return _dense(self.images[key[0]][key[1:]])
+            return _dense(self.images[key[0]], key[1:])
         return self.images[key]
 
     def get_region(self, index: int, region: RegionType) -> np.ndarray:
@@ -471,7 +477,7 @@ class RoiImageSeries:
 
     def __getitem__(self, key):
         if isinstance(key, tuple):
-            return _dense(self.images[key[0]][key[1:]])
+            return _dense(self.images[key[0]], key[1:])
         return self.images[key]
 
     def get_region(self, index: int, region: RegionType) -> np.ndarray:

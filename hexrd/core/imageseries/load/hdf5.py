@@ -145,6 +145,12 @@ class HDF5ImageSeriesAdapter(ImageSeriesAdapter):
         return self._meta
 
     @property
+    def spatial_chunks(self) -> tuple[int, int] | None:
+        """Spatial chunk dimensions for images stored in multiple chunks per frame."""
+        chunks = self.__image_dataset.chunks
+        return chunks[-2:] if chunks and any(n < size for n, size in zip(chunks[-2:], self.shape)) else None
+
+    @property
     def dtype(self):
         return self.__image_dataset.dtype
 

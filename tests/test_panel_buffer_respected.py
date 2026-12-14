@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -117,7 +118,9 @@ def test_extract_polar_maps_respects_panel_buffer(tmp_path, refactored) -> None:
     assert np.isnan(maps()).all()
 
 
-def test_pull_spots_respects_panel_buffer() -> None:
+def test_pull_spots_respects_panel_buffer(monkeypatch, tmp_path) -> None:
+    from hexrd.hedm._images import lazy_images
+
     instr, det_key, panel, plane_data = make_instrument()
     grain = np.r_[np.zeros(6), [1, 1, 1, 0, 0, 0]]
     sim = instr.simulate_rotation_series(plane_data, [grain])
@@ -132,14 +135,17 @@ def test_pull_spots_respects_panel_buffer() -> None:
     buffer = np.ones(panel.shape, dtype=bool)
     buffer[i + 2, j + 1] = False
 
-    def pull(threshold: float, check_only: bool = False) -> tuple[list[bool], dict]:
+    series = make_omega_imageseries(frames, omega_start, 4)
+
+    def pull(threshold: float, check_only: bool = False, **options) -> tuple[list[bool], dict]:
         return instr.pull_spots(
             plane_data,
             grain,
-            {det_key: make_omega_imageseries(frames, omega_start, 4)},
+            {det_key: series},
             threshold=threshold,
             ome_tol=8,
             check_only=check_only,
+            **options,
             ome_period=np.radians([omega_start, omega_start + 360]),
         )
 
@@ -153,9 +159,23 @@ def test_pull_spots_respects_panel_buffer() -> None:
             assert {row[4] for row in output[det_key] if row[0] >= 0} == {SIGNAL_VALUE}
         assert not any(pull(2 * SIGNAL_VALUE, check_only)[0])
 
+    # Full records, interpolation and a different threshold still need the raw pixels.
+    series = lazy_images(series)
+    sample = Mock(side_effect=lambda ids, pixels: np.stack([series[i, *pixels] for i in ids]))
+    series._adapter._foreground = SimpleNamespace(threshold=10, shape=panel.shape, sample=sample)
+    assert any(pull(10)[0]) and sample.called
+    sample.reset_mock()
+    monkeypatch.setattr('hexrd.core.instrument.hedm_instrument.GrainDataWriter_h5', Mock())
+    for options in ({'return_spot_list': True}, {'interp': 'bilinear'}, {'check_only': True},
+                    {'filename': 'spots.h5', 'output_format': 'hdf5', 'dirname': tmp_path}):
+        pull(10, **options)
+    pull(11)
+    sample.assert_not_called()
+
     # Zeroing a gap must not turn it into signal above a negative threshold.
     frames = np.full(frames.shape, -10, dtype=np.int16)
     frames[:, i + 2, j + 1] = SIGNAL_VALUE
+    series = make_omega_imageseries(frames, omega_start, 4)
     for check_only in (False, True):
         panel.panel_buffer = None
         assert any(pull(-1, check_only)[0])
