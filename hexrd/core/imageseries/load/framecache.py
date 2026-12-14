@@ -356,6 +356,24 @@ def _load_framecache_fch5(
         )
 
 
+def _fch5_frame_bounds(group: h5py.Group, nframes: int) -> np.ndarray:
+    """Validate all frame ranges before HDF5 can silently clip a pixel read."""
+    bounds = group['frame_ids'][()]
+    integral = bounds.dtype.kind in 'iu'
+    if bounds.dtype.kind == 'f':
+        integral = bool(np.all(np.isfinite(bounds) & (bounds == np.trunc(bounds))))
+    if bounds.size != 2 * nframes or not integral:
+        raise ValueError('FCH5 frame_ids must contain two integer offsets per frame')
+    bounds = bounds.reshape(-1, 2)
+    starts, stops = bounds.T
+    indices, data = group['indices'], group['data']
+    if indices.shape[1:] != (2,) or data.shape[1:] != (1,):
+        raise ValueError('FCH5 requires two coordinates and one intensity per pixel')
+    if np.any(starts < 0) or np.any(stops < starts) or np.any(stops > min(len(indices), len(data))):
+        raise ValueError('FCH5 frame_ids point outside the stored pixels')
+    return bounds.astype(np.intp, copy=False)
+
+
 def _read_framecache_fch5_group(
     file: h5py.Group,
     num_frames: int,
@@ -366,13 +384,14 @@ def _read_framecache_fch5_group(
     """Read a frame cache from an open h5py group (file root or sub-group)."""
     framelist = [None] * num_frames
 
-    frame_id = file["frame_ids"]
+    bounds = _fch5_frame_bounds(file, num_frames)
     data = file["data"]
     indices = file["indices"]
 
     def read_list_arrays_method_thread(i: int) -> None:
-        frame_data = data[frame_id[2 * i] : frame_id[2 * i + 1]]
-        frame_indices = indices[frame_id[2 * i] : frame_id[2 * i + 1]]
+        start, stop = bounds[i]
+        frame_data = data[start:stop]
+        frame_indices = indices[start:stop]
         row = frame_indices[:, 0]
         col = frame_indices[:, 1]
         mat_data = frame_data[:, 0]

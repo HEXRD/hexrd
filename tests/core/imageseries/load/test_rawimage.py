@@ -1,3 +1,5 @@
+import os
+
 import pytest
 from unittest.mock import MagicMock, patch, mock_open
 import numpy as np
@@ -44,7 +46,7 @@ def test_init_basic(mock_getsize, mock_file, mock_yaml_content):
     assert adapter.dtype == np.dtype('<H')
     assert adapter.skipbytes == 100
 
-    mock_file.assert_called_with('data.bin', 'r')
+    mock_file.assert_called_with(os.path.abspath('data.bin'), 'rb')
 
 
 @patch('builtins.open', new_callable=mock_open)

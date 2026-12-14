@@ -866,15 +866,17 @@ def test_streamed_pixels_match_frames_without_loading_images(tmp_path, unsorted)
         assert values.dtype == np.float64
 
 
+@pytest.mark.parametrize('dtype', ['uint16', '>u2'])
 @pytest.mark.parametrize('value,threshold,expected', [
     (40000, 0., 80000), (40000, 70000., 80000), (5, 8., 10),
 ])
-def test_streaming_preserves_duplicate_uint16_weights(tmp_path, value, threshold, expected):
+def test_streaming_preserves_duplicate_uint16_weights(tmp_path, value, threshold, expected, dtype):
+    import pickle
     from hexrd.hedm.find_orientations import _bin_pixels
 
     path = tmp_path / 'duplicates.npz'
     np.savez_compressed(
-        path, shape=np.array([1, 1]), dtype=np.array(b'uint16'), nframes=np.array(1),
+        path, shape=np.array([1, 1]), dtype=np.array(dtype.encode()), nframes=np.array(1),
         omega=np.array([[0., 1.]]), **{
             '0_data': np.array([value, value], dtype=np.uint16),
             '0_row': np.array([0, 0]), '0_col': np.array([0, 0])})
@@ -884,6 +886,11 @@ def test_streaming_preserves_duplicate_uint16_weights(tmp_path, value, threshold
         _bin_pixels(offsets, ids, values, rows, np.array([1]), np.array([0]), threshold, result)
     assert result[0, 0, 0] == expected
     assert series._images is None
+    assert series.images[0][0, 0] == expected % 65536
+    loaded = pickle.loads(pickle.dumps(series))
+    assert next(loaded.pixel_chunks([0]))[1].item() == expected
+    loaded.images[0][0, 0] = 14
+    assert next(loaded.pixel_chunks([0]))[1].item() == 14
 
 
 @pytest.mark.parametrize('dtype', [np.float32, np.float64, np.bool_])
@@ -1018,7 +1025,11 @@ def test_npz_reader_preserves_codecs_and_checksums(tmp_path, codec):
     path = tmp_path / 'archive.npz'
     with zipfile.ZipFile(path, 'w', compression=codec) as archive:
         archive.writestr('data.npy', stream.getvalue())
-    with _NpzReader(path) as reader:
+    with _NpzReader(path, metadata_only=True) as reader:
+        if os.name == 'posix' and codec in (zipfile.ZIP_BZIP2, zipfile.ZIP_LZMA):
+            replacement = tmp_path / 'replacement.npz'
+            np.savez(replacement, data=expected + 1)
+            replacement.replace(path)
         restored = reader['data']
     np.testing.assert_array_equal(restored, expected)
     if codec == zipfile.ZIP_STORED:
