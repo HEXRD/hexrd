@@ -408,7 +408,12 @@ class AbstractWPPF(ABC):
                     self._spectrum_expt = []
                     for s in expt_spec_list:
                         self._spectrum_expt.append(
-                            Spectrum(x=s[:, 0], y=s[:, 1], name="expt_spectrum")
+                            Spectrum(
+                                x=s[:, 0],
+                                y=s[:, 1],
+                                name="expt_spectrum",
+                                sigma=_sigma_column(s),
+                            )
                         )
 
                 else:
@@ -424,6 +429,7 @@ class AbstractWPPF(ABC):
                             x=expt_spectrum[:, 0],
                             y=expt_spectrum[:, 1],
                             name="expt_spectrum",
+                            sigma=_sigma_column(expt_spectrum),
                         )
                     ]
 
@@ -522,8 +528,15 @@ class AbstractWPPF(ABC):
 
             self._weights = []
             for s, (i0, i1) in zip(self._spectrum_expt, self.global_index):
-                mask = s.y <= 0.0
                 ww = np.zeros(s.y.shape)
+                if s.sigma is not None:
+                    # the weights are 1/variance of the given uncertainties
+                    known = s.sigma > 0
+                    ww[known] = 1.0 / s.sigma[known] ** 2
+                    self._weights.append(ww)
+                    continue
+
+                mask = s.y <= 0.0
                 """also initialize statistical weights
                 for the error calculation. the weights are 1/variance, and
                 a mean over N pixels has variance I/N, so the weight is N/I"""
@@ -2938,6 +2951,11 @@ class Rietveld(AbstractWPPF):
                 raise RuntimeError(f'No texture data extracted for "{mat_key}"')
 
         return results[4]
+
+
+def _sigma_column(spectrum: np.ndarray) -> np.ndarray | None:
+    """The uncertainties in the third column of a spectrum, if any"""
+    return spectrum[:, 2] if spectrum.shape[1] > 2 else None
 
 
 def separate_regions(masked_spec_array):

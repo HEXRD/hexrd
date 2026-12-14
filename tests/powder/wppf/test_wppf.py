@@ -687,3 +687,22 @@ def test_init_applies_shkl_params(
         obj._update_shkl(obj.params)
         obj.computespectrum()
         np.testing.assert_allclose(y_init, obj.spectrum_sim.y)
+
+
+def test_wppf_xye_uncertainties(
+    tmp_path: Path, expt_spectrum: np.ndarray, ceo2_material: Material
+) -> None:
+    # The third column of an xye file is the uncertainty of each point,
+    # and the fit weights are 1 / sigma^2
+    tth, intensity = expt_spectrum[:, 0], expt_spectrum[:, 1]
+    sigma = 0.1 * np.sqrt(np.abs(intensity)) + 1.0
+    path = tmp_path / 'pattern.xye'
+    np.savetxt(path, np.column_stack([tth, intensity, sigma]))
+
+    lebail = LeBail(
+        expt_spectrum=str(path),
+        phases=[ceo2_material],
+        wavelength={'synchrotron': [_angstroms(0.15358835358711712), 1.0]},
+        bkgmethod={'chebyshev': 3},
+    )
+    np.testing.assert_allclose(lebail.weights.y, 1 / sigma**2)

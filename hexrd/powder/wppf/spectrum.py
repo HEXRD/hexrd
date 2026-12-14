@@ -24,7 +24,13 @@ class Spectrum:
     ==================================================================================
     """
 
-    def __init__(self, x=None, y=None, name=''):
+    def __init__(
+        self,
+        x: np.ndarray | None = None,
+        y: np.ndarray | None = None,
+        name: str = '',
+        sigma: np.ndarray | None = None,
+    ):
         if x is None:
             self._x = np.linspace(10.0, 100.0, 500)
         else:
@@ -34,21 +40,27 @@ class Spectrum:
         else:
             self._y = y
         self.name = name
+        # standard uncertainties of y, if known
+        self.sigma = sigma
         self.offset = 0
         self._scaling = 1
         self.smoothing = 0
         self.bkg_Spectrum = None
 
     @staticmethod
-    def from_file(filename, skip_rows=0):
+    def from_file(filename: str, skip_rows: int = 0) -> 'Spectrum':
         try:
             if filename.endswith('.chi'):
                 skip_rows = 4
             data = np.loadtxt(filename, skiprows=skip_rows)
             x = data.T[0]
             y = data.T[1]
+            # The third column of an xye file is the uncertainty of y
+            sigma = None
+            if filename.endswith('.xye') and data.shape[1] > 2:
+                sigma = data.T[2]
             name = os.path.basename(filename).split('.')[:-1][0]
-            return Spectrum(x, y, name)
+            return Spectrum(x, y, name, sigma=sigma)
 
         except ValueError:
             logger.warning('Wrong data format for spectrum file! - ' + filename)
