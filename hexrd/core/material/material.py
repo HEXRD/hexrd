@@ -104,6 +104,122 @@ def _parse_cif_type_symbol(s: str) -> tuple[str, str]:
     return elem, charge
 
 
+# CIF names for the six components of the displacement tensor, in the
+# order hexrd stores them: 11, 22, 33, 12, 13, 23
+_CIF_UIJ = ('11', '22', '33', '12', '13', '23')
+
+
+def _cif_float(s: str) -> float:
+    """Parse a CIF number, dropping any standard uncertainty
+
+    Unknown or inapplicable values ('?' or '.') give nan.
+    """
+    try:
+        return float(s.split('(')[0])
+    except ValueError:
+        return np.nan
+
+
+def _uiso_to_uij(uiso: float, cell: list[float]) -> np.ndarray:
+    """Give the U_ij (CIF convention) of an isotropic displacement
+
+    `cell` is a, b, c (angstroms) and alpha, beta, gamma (degrees).
+    """
+    a, b, c = cell[:3]
+    ca, cb, cg = np.cos(np.radians(cell[3:]))
+    g = np.array(
+        [
+            [a * a, a * b * cg, a * c * cb],
+            [a * b * cg, b * b, b * c * ca],
+            [a * c * cb, b * c * ca, c * c],
+        ]
+    )
+    gstar = np.linalg.inv(g)
+    astar = np.sqrt(np.diag(gstar))
+    t = uiso * gstar / np.outer(astar, astar)
+    return np.array([t[0, 0], t[1, 1], t[2, 2], t[0, 1], t[0, 2], t[1, 2]])
+
+
+def _read_cif_displacements(
+    cifdata: CifBlock, cell: list[float], default_u: float
+) -> np.ndarray:
+    """Read the displacement parameters (angstroms^2) of each site
+
+    Isotropic values come from _atom_site_U_iso_or_equiv or
+    _atom_site_B_iso_or_equiv, anisotropic ones from the
+    _atom_site_aniso_U_ij or _atom_site_aniso_B_ij loop. Returns an
+    (n,) array, or (n, 6) if any site is anisotropic.
+    """
+    n = len(cifdata['_atom_site_fract_x'])
+    if '_atom_site_label' in cifdata:
+        labels = list(cifdata['_atom_site_label'])
+    else:
+        labels = [f'site {i + 1}' for i in range(n)]
+    b_to_u = 1.0 / (8.0 * np.pi**2)
+
+    uiso = np.full(len(labels), np.nan)
+    for key, f in (
+        ('_atom_site_U_iso_or_equiv', 1.0),
+        ('_atom_site_B_iso_or_equiv', b_to_u),
+    ):
+        if key in cifdata:
+            values = f * np.array([_cif_float(v) for v in cifdata[key]])
+            uiso = np.where(np.isnan(uiso), values, uiso)
+
+    uij = {}
+    for kind, f in (('U', 1.0), ('B', b_to_u)):
+        keys = [f'_atom_site_aniso_{kind}_{ij}' for ij in _CIF_UIJ]
+        if '_atom_site_aniso_label' not in cifdata or keys[0] not in cifdata:
+            continue
+        # Off-diagonal terms may be left out when they are zero
+        columns = [
+            [_cif_float(v) for v in cifdata[k]] if k in cifdata else None
+            for k in keys
+        ]
+        for i, label in enumerate(cifdata['_atom_site_aniso_label']):
+            if label not in uij:
+                uij[label] = np.array(
+                    [0.0 if col is None else f * col[i] for col in columns]
+                )
+
+    missing = [
+        label
+        for label, u in zip(labels, uiso)
+        if np.isnan(u) and label not in uij
+    ]
+    if missing:
+        known = {
+            '_atom_site_u_iso_or_equiv',
+            '_atom_site_b_iso_or_equiv',
+            '_atom_site_aniso_label',
+            *(f'_atom_site_aniso_{k}_{ij}' for k in 'ub' for ij in _CIF_UIJ),
+        }
+        unsupported = sorted(
+            k
+            for k in cifdata.keys()
+            if re.match(r'_atom_site_(aniso_)?(u|b|beta)_', k.lower())
+            and k.lower() not in known
+        )
+        msg = (
+            f'displacement parameters missing for {", ".join(missing)}. '
+            f'setting them to U = {default_u} A^2.'
+        )
+        if unsupported:
+            msg += f' unsupported items: {", ".join(unsupported)}'
+        warn(msg)
+        uiso[np.isnan(uiso)] = default_u
+
+    if not uij:
+        return uiso
+
+    return np.array(
+        [
+            uij[label] if label in uij else _uiso_to_uij(u, cell)
+            for label, u in zip(labels, uiso)
+        ]
+    )
+
+
 #
 # ---------------------------------------------------CLASS:  Material
 #
@@ -625,6 +741,8 @@ class Material(object):
             '_symmetry_space_group_name_h-m',
             '_symmetry_space_group_name_hall',
             '_symmetry_Int_Tables_number',
+            '_space_group_name_H-M_alt',
+            '_space_group_name_Hall',
         ]
 
         sgdata = False
@@ -640,15 +758,15 @@ class Material(object):
         sgnum = 0
         if skey is sgkey[0]:
             sgnum = int(cifdata[sgkey[0]])
-        elif skey is sgkey[1]:
-            HM = cifdata[sgkey[1]]
+        elif skey in (sgkey[1], sgkey[4]):
+            HM = cifdata[skey]
             HM = HM.replace(" ", "")
             HM = HM.replace("_", "")
             sgnum = HM_to_sgnum[HM]
-        elif skey is sgkey[2]:
-            hall = cifdata[sgkey[2]]
+        elif skey in (sgkey[2], sgkey[5]):
+            hall = cifdata[skey]
             hall = hall.replace(" ", "")
-            sgnum = Hall_to_sgnum[HM]
+            sgnum = Hall_to_sgnum[hall]
         elif skey is sgkey[3]:
             sgnum = int(cifdata[sgkey[3]])
 
@@ -670,6 +788,7 @@ class Material(object):
             else:
                 lparms.append(float(cifdata[key]))
 
+        cell = list(lparms)
         for i in range(6):
             if i < 3:
                 lparms[i] = _angstroms(lparms[i])
@@ -687,11 +806,7 @@ class Material(object):
             '_atom_site_fract_z',
         ]
 
-        occ_U = [
-            '_atom_site_occupancy',
-            '_atom_site_u_iso_or_equiv',
-            '_atom_site_U_iso_or_equiv',
-        ]
+        occ_U = ['_atom_site_occupancy']
 
         sitedata = True
         for key in fracsitekey:
@@ -732,7 +847,6 @@ class Material(object):
         """
 
         pocc = occ_U[0] in cifdata.keys()
-        pU = (occ_U[1] in cifdata.keys()) or (occ_U[2] in cifdata.keys())
 
         if not pocc:
             warn('occupation fraction not present. setting it to 1')
@@ -758,40 +872,7 @@ class Material(object):
 
             atompos.append(np.asarray(occstr).astype(np.float64))
 
-        if not pU:
-            msg = (
-                "'Debye-Waller factors not present. "
-                "setting to same values for all atoms.'"
-            )
-            warn(msg)
-            U = self.DFLT_U[0] * np.ones(atompos[0].shape)
-            self._U = U
-        else:
-            if occ_U[1] in cifdata.keys():
-                k = occ_U[1]
-            else:
-                k = occ_U[2]
-
-            slist = cifdata[k]
-            U = []
-            for p in slist:
-                n = p.find('(')
-
-                if n != -1:
-                    U.append(p[:n])
-                else:
-                    U.append(p)
-
-            chkstr = np.asarray([isinstance(x, str) for x in U])
-
-            for ii, x in enumerate(chkstr):
-                if x:
-                    try:
-                        U[ii] = float(U[ii])
-                    except ValueError:
-                        U[ii] = self.DFLT_U[0]
-
-            self._U = np.asarray(U)
+        self._U = _read_cif_displacements(cifdata, cell, self.DFLT_U[0])
         '''
         format everything in the right shape etc.
         '''
