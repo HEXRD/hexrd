@@ -555,11 +555,12 @@ def fit_grains(
 
         if constants.mp_context.get_start_method() == 'fork':
             if (cache is not None and cache.mode == 'auto' and panel_budget
-                    and len(grains_table) >= 2 * nproc and check_if_canceled_func is None
+                    and len(grains_table) >= 2 and check_if_canceled_func is None
                     and type(instr) is instrument.HEDMInstrument):
-                from ._images import share_npz_frames
+                from ._images import share_fit_frames
 
-                share_npz_frames(dict(params, imgser_dict=readers), grains_table, panel_budget)
+                share_fit_frames(dict(params, imgser_dict=readers), grains_table, panel_budget,
+                                 allow_foreground=energy_file is None and len(grains_table) >= 2 * nproc)
             # For frame cache, we need to load in all of the data up-front
             # so it can use fork multiprocessing to share with the other
             # processes. Otherwise, every process will load in the data on

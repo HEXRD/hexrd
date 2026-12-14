@@ -1,6 +1,7 @@
 """Lazy HEDM readers must preserve detector pixels and bound reads and caching."""
 import pickle
 from collections import defaultdict
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TypeVar
@@ -16,7 +17,7 @@ from hexrd.core import constants, experiment, imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm import fitgrains
-from hexrd.hedm._images import lazy_images, share_npz_frames
+from hexrd.hedm._images import lazy_images, share_fit_frames
 from hexrd.hedm.experiment import _AdapterImageSeries, FitGrains
 
 T = TypeVar('T')
@@ -46,14 +47,62 @@ def cache_file(tmp_path: Path) -> Path:
     return path
 
 
-@pytest.mark.parametrize('view', ['registered', 'panel', 'roi'])
-def test_fch5_pixels_match_eager(cache_file: Path, view: str) -> None:
+@pytest.mark.skipif(constants.mp_context.get_start_method() != 'fork', reason='shared fit uses fork')
+@pytest.mark.parametrize('dtype, tail', [('uint64', [8, 2**63 + 1]), ('float64', [-np.inf, np.nan])])
+def test_shared_foreground_respects_threshold_and_dtype(tmp_path: Path, dtype: str, tail: list) -> None:
+    path = tmp_path / 'spots.fch5'
+    # Unsorted duplicates exceed the threshold only after accumulation. The last frame is empty.
+    coords = np.array([[17, 17], [0, 0], [17, 17], [0, 2], [0, 1], [1, 0]])
+    values = np.array([3, 2, 3, 5, *tail], dtype=dtype)
+    write_fch5(path, (np.uint8(18), np.uint8(18)), coords, values, [0, 4, 4, 6, 6, 6])
+    panel = _AdapterImageSeries('p', str(path), 'frame-cache', {'style': 'fch5'})
+    omega = lazy_images(OmegaImageSeries(panel), 32768, workers=2)
+    angles = [np.radians([[0, 0, angle]]) for angle in (.5, 2.5)]
+    instrument = Mock()
+    instrument.simulate_rotation_series.return_value = {'p': (None, None, angles)}
+    fit = dict(imgser_dict={'p': omega}, instrument=instrument, plane_data=None, eta_ranges=(), ome_period=())
+
+    def share(grains: int, budget: int = 65536, threshold: int = 5, **options) -> None:
+        share_fit_frames(dict(fit, threshold=threshold), np.zeros((grains, 15)), budget, **options)
+
+    share(20, allow_foreground=False)
+    share(7)
+    instrument.simulate_rotation_series.assert_not_called()
+    share(8)
+    instrument.simulate_rotation_series.assert_called_once()
+    with patch('concurrent.futures.ProcessPoolExecutor') as pool:
+        share(20)  # Insufficient predicted reuse for two decoders.
+        share(48, budget=800)  # Only one decoder fits.
+        share(48, threshold=-1)
+        pool.assert_not_called()
+    with patch.object(ProcessPoolExecutor, 'map', autospec=True, side_effect=ProcessPoolExecutor.map) as batches:
+        for budget in (1024, 2600):  # Actual bytes or projected scan size exceed the limit.
+            share(48, budget)
+            batches.assert_called_once()
+            assert omega._adapter._foreground is None
+            batches.reset_mock()
+    share(48)
+    index = omega._adapter._foreground
+    pixels = tuple(np.indices(omega.shape))
+    raw = np.stack([panel[k, *pixels] for k in (2, 0, 1)])
+    expected = np.where((raw > 5) | ~np.isfinite(raw), raw, 0)
+    sampled = index.sample([2, 0, 1], pixels)
+    assert sampled.shape == expected.shape and sampled.dtype == expected.dtype
+    assert sampled.tobytes() == expected.tobytes()
+    np.testing.assert_array_equal(omega[0, *pixels], raw[1], strict=True)
+
+
+@pytest.mark.parametrize('view, budget', [
+    ('registered', 0), ('roi', 0), ('panel', 0), ('panel', 4096),
+])
+def test_fch5_pixels_match_eager(cache_file: Path, view: str, budget: int) -> None:
     source = imageseries.open(str(cache_file), 'frame-cache', style='fch5')
     panel = _AdapterImageSeries('p', source)
     series = {'registered': source, 'panel': panel, 'roi': RoiImageSeries('crop', panel, [1, 1], (3, 4))}
     eager = OmegaImageSeries(series[view])
-    lazy = lazy_images(eager)
+    lazy = lazy_images(eager, budget)
     rows, cols = np.array([[0, 1, -1]]), np.array([[2, 1, -1]])
+    grid = tuple(np.indices(lazy.shape))
     for i in range(len(eager)):
         expected, actual = eager[i], lazy[i]
         if issparse(expected):
@@ -63,6 +112,7 @@ def test_fch5_pixels_match_eager(cache_file: Path, view: str) -> None:
         np.testing.assert_array_equal(actual, expected, strict=True)
         assert actual.tobytes() == expected.tobytes()  # Includes the sign of zero.
         assert lazy[i, rows, cols].tobytes() == eager[i, rows, cols].tobytes()
+        assert lazy[i, *grid].tobytes() == eager[i, *grid].tobytes()
         for row_range in ((0, 1), (1, 2), (0, 0)):
             bounds = (row_range, (0, lazy.shape[1]))
             assert lazy.get_region(i, bounds).tobytes() == eager.get_region(i, bounds).tobytes()
@@ -201,6 +251,26 @@ def detector_series(directory: Path, fmt: str, frames: np.ndarray) -> NpzImages 
     return imageseries.open(str(path), 'frame-cache')
 
 
+def test_fch5_reuses_only_contained_spots(tmp_path: Path, hdf5_reads: dict) -> None:
+    frames = np.arange(3 * 64 * 64, dtype=np.int16).reshape(3, 64, 64)
+    # One 32-by-40 spot fits alongside HDF5 chunks and row tables.
+    reader = lazy_images(detector_series(tmp_path, 'fch5', frames), 10 * 1024)
+    for frame, row, col, height, width, reads in [
+        (0, 1, 1, 32, 40, 1),
+        (0, 2, 2, 1, 2, 1),
+        (0, 31, 23, 32, 40, 2),
+        (1, 31, 23, 32, 40, 3),
+        (0, 31, 23, 32, 40, 4),
+    ]:
+        rr, cc = np.mgrid[row:row + height, col:col + width]
+        actual = reader[frame, rr, cc]
+        np.testing.assert_array_equal(actual, frames[frame, rr, cc], strict=True)
+        actual.fill(0)
+        assert len(hdf5_reads['/data']) == reads
+    restored = worker_copy(reader)
+    np.testing.assert_array_equal(restored[frame, rr, cc], frames[frame, rr, cc])
+
+
 def test_energy_file_preserves_lazy_npz_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     source = detector_series(tmp_path, 'npz', PIXELS)
     energies = np.array([60., 61., 62.])
@@ -236,12 +306,13 @@ def test_npz_worker_frame_limit(tmp_path: Path, fmt: str, workers: int, reads: i
         assert decode.call_count == reads
 
 
-@pytest.mark.parametrize('last_angle, budget, broken, share', [
-    (2.5, 65536, False, True), (0.5, 65536, False, False),
-    (2.5, 128, False, False), (2.5, 65536, True, False),
+@pytest.mark.parametrize('grain_count, last_angle, budget, broken, share', [
+    (4, 2.5, 65536, False, True), (4, 0.5, 65536, False, False),
+    (4, 2.5, 128, False, False), (4, 2.5, 65536, True, False),
+    (2, [0.5, 2.5], 65536, False, True),  # One worker per grain. Both read frame zero.
 ])
 def test_fork_shares_only_reused_npz_within_budget(
-    tmp_path: Path, last_angle: float, budget: int, broken: bool, share: bool,
+    tmp_path: Path, grain_count: int, last_angle: float | list[float], budget: int, broken: bool, share: bool,
 ) -> None:
     frames = PIXELS.astype('u2')
     source = detector_series(tmp_path, 'npz', frames)
@@ -250,14 +321,14 @@ def test_fork_shares_only_reused_npz_within_budget(
     scan.image_series_list = [source]
     omega = lazy_images(scan.image_series['p'], budget // 2, workers=2)
     assert isinstance(omega, OmegaImageSeries)
-    predictions = [np.array([[0., 0., np.radians(a)]]) for a in (0.5, last_angle)]
+    predictions = [np.column_stack((np.zeros((np.size(a), 2)), np.radians(a))) for a in (0.5, last_angle)]
     predict = Mock(return_value={'p': (None, None, predictions)})
     if broken:
         source._arrs._complete()
         del source._arrs._members['1_data.npy']
     fit = dict(imgser_dict={'p': omega}, instrument=SimpleNamespace(simulate_rotation_series=predict),
                plane_data=None, eta_ranges=(), ome_period=())
-    share_npz_frames(fit, np.zeros((4, 15)), budget)
+    share_fit_frames(fit, np.zeros((grain_count, 15)), budget)
     assert predict.called == (budget == 65536)
     assert source._images is None  # Sharing is local to this fit.
     with patch.object(source, '_read_npz_frame', wraps=source._read_npz_frame) as decode:
@@ -282,6 +353,8 @@ def test_window_preserves_detector_dtype(tmp_path: Path, fmt: str, dtype: str) -
     source = detector_series(tmp_path, fmt, frames)
     reader = worker_copy(lazy_images(OmegaImageSeries(source)))
     np.testing.assert_array_equal(reader.get_region(0, ((0, 2), (0, 3))), frames[0, :2, :3], strict=True)
+    rows, cols = np.array([[2, 0], [-1, 1]]), np.array([[3, 1], [3, 0]])
+    np.testing.assert_array_equal(reader[0, rows, cols], frames[0, rows, cols], strict=True)
     np.testing.assert_array_equal(reader.omega, OMEGA)
     if fmt == 'yaml':
         np.testing.assert_array_equal(source[0], frames[0], strict=True)
@@ -343,6 +416,24 @@ def test_worker_preserves_acquisition_after_descriptor_removed(tmp_path: Path, f
     reader = worker_copy(lazy_images(OmegaImageSeries(panel)))
     np.testing.assert_array_equal(reader[0, :, :], frames[0], strict=True)
     np.testing.assert_array_equal(reader.omega, OMEGA)
+
+
+@pytest.mark.parametrize('tiled', [True, False])
+def test_hdf5_cached_frame_precedes_spot_read(tmp_path: Path, hdf5_reads: dict, tiled: bool) -> None:
+    path = tmp_path / 'detector.h5'
+    with h5py.File(path, 'w') as f:
+        f.create_dataset('entry/images', data=PIXELS, chunks=(1, 2, 2) if tiled else (1, 3, 4))
+        f['entry'].attrs['omega'] = OMEGA
+    reader = lazy_images(_AdapterImageSeries('p', str(path), 'hdf5', {'path': 'entry'}), 4096)
+    rows, cols = np.indices((2, 2)) + 1
+    np.testing.assert_array_equal(reader[0, rows, cols], PIXELS[0, rows, cols])
+    reader[0][1, 1] = 100
+    assert reader[0, rows, cols][0, 0] == 100
+    # A dispersed request uses the whole-frame cache, including for subsequent small spots.
+    corners = (np.array([[0, 2]]), np.array([[0, 3]]))
+    np.testing.assert_array_equal(reader[1, *corners], PIXELS[1][corners])
+    np.testing.assert_array_equal(reader[1, rows, cols], PIXELS[1, rows, cols])
+    assert hdf5_reads['/entry/images'] == ([(0, slice(1, 3), slice(1, 3)), 0, 1] if tiled else [0, 1])
 
 
 @pytest.mark.parametrize('ndim, dtype', [(2, '>u2'), (3, 'u2')])
