@@ -4,6 +4,11 @@ from abc import ABC, abstractmethod
 class Calibrator(ABC):
     """Base class for calibrators for use by InstrumentCalibrator"""
 
+    # Standard uncertainty of each residual component, in the residual's
+    # units (radians of 2theta for powder, mm for Laue). InstrumentCalibrator
+    # divides each residual by it, so that calibrators can be weighted.
+    uncertainty: float = 1.0
+
     @property
     @abstractmethod
     def type(self):

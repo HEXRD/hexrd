@@ -140,6 +140,12 @@ def test_calibration(calibration_dir, test_data_dir):
         tvecs, grain_params, diamond_a_vals, expected.item()
     )
 
+    # Weight the powder (radians) and Laue (mm) residuals by uncertainties
+    for c in calibrators:
+        c.uncertainty = 1e-4 if isinstance(c, PowderCalibrator) else 0.05
+    weighted = np.hstack([c.residual() / c.uncertainty for c in calibrators])
+    np.testing.assert_allclose(calibrator.residual(), weighted)
+
 
 def assert_errors_are_better(tvecs, grain_params, diamond_a_vals, expected):
     """

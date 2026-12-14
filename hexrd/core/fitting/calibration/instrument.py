@@ -108,8 +108,8 @@ class InstrumentCalibrator:
         self.update_all_from_params(params)
         return self.residual()
 
-    def residual(self):
-        return np.hstack([x.residual() for x in self.calibrators])
+    def residual(self) -> np.ndarray:
+        return np.hstack([x.residual() / x.uncertainty for x in self.calibrators])
 
     def minimize(self, method='least_squares', odict=None):
         if odict is None:
