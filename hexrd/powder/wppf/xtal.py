@@ -126,6 +126,11 @@ def _calcxrsf(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return weighted and raw squared structure-factor magnitudes.
 
+    The raw value is the mean of |F(hkl)|^2 and |F(-h-k-l)|^2. Both
+    members of a Friedel pair are in the Laue multiplicity, and their
+    intensities differ in non-centrosymmetric crystals when anomalous
+    scattering is appreciable.
+
     betaij is either a 1-D array of isotropic U values in angstrom squared,
     or per-atom coefficients with shape (atom_ntype, max(numat), 6), ordered
     as beta_xx, beta_yy, beta_zz, 2*beta_xy, 2*beta_xz, 2*beta_yz.
@@ -139,6 +144,7 @@ def _calcxrsf(
         glen = np.dot(g, np.dot(rmt, g))
         s = 0.25 * glen * 1e-2
         sf = complex(0.0, 0.0)
+        sf_friedel = complex(0.0, 0.0)
         formfact = _calcxrayformfactor(
             wavelength,
             s,
@@ -180,8 +186,9 @@ def _calcxrsf(
                 r = asym_pos_arr[kk, jj]
                 phase = 2.0 * np.pi * (h * r[0] + k * r[1] + ell * r[2])
                 sf += ff * T * complex(np.cos(phase), -np.sin(phase))
+                sf_friedel += ff * T * complex(np.cos(phase), np.sin(phase))
 
-        struct_factors_raw[ii] = np.abs(sf) ** 2
+        struct_factors_raw[ii] = 0.5 * (np.abs(sf) ** 2 + np.abs(sf_friedel) ** 2)
         struct_factors[ii] = w_int * mm * struct_factors_raw[ii]
 
     # ma = struct_factors.max()

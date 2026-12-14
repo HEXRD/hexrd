@@ -256,3 +256,23 @@ def test_calc_orbit_returns_aligned_rotations(tetragonal_material: Material) -> 
     )
     assert count == 4
     np.testing.assert_array_equal(rotations[0], [np.eye(3)])
+
+
+def test_powder_line_has_both_friedel_mates() -> None:
+    # ZnO (P6_3mc) at Cu K-alpha: anomalous scattering from Zn makes
+    # |F(hkl)| and |F(-h-k-l)| differ, and both are in the powder line
+    zno = Material(dmin=_nm(0.1), kev=_kev(8.04778))
+    zno.sgnum = 186
+    zno.latticeParameters = [3.2498, 3.2498, 5.2066, 90, 90, 120]
+    zno._set_atomdata(
+        [30, 8],
+        [[1 / 3, 2 / 3, 0, 1], [1 / 3, 2 / 3, 0.3817, 1]],
+        [0.007, 0.008],
+        ['0', '0'],
+    )
+    target = Material_Rietveld(material_obj=zno)
+    hkls = np.array([[1, 0, 0], [0, 0, 2], [1, 0, 1]])
+    raw = _calculate_raw(target, np.vstack([hkls, -hkls]))
+
+    np.testing.assert_array_equal(target.multiplicity[:3], [6, 2, 12])
+    np.testing.assert_allclose(raw[:3], raw[3:], rtol=1e-6)
