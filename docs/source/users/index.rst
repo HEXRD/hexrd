@@ -9,6 +9,7 @@ Contents:
 
    cake-data
    calibration-fit-report
+   eta-mask
    fit-grains-images
    frame-energy
    transforms
