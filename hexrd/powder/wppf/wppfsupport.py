@@ -386,8 +386,33 @@ def _generate_default_parameters_amorphous_model(params, amorphous_model):
             )
 
 
+def _generate_default_parameters_incoherent_model(params, incoherent_model):
+    '''
+    add the scale factors of the experimental incoherent models
+    '''
+    if incoherent_model is None:
+        return
+
+    for p, models in incoherent_model.incoherent_models.items():
+        # every wavelength of a phase has the same model type and scale
+        inc_mat = next(iter(models.values()), None)
+        if inc_mat is not None and inc_mat.model_type == 'experimental':
+            params.add(
+                f'{p}_incoherent_scale',
+                value=inc_mat.scale,
+                min=0,
+                max=np.inf,
+                vary=False,
+            )
+
+
 def _generate_default_parameters_LeBail(
-    mat, peakshape, bkgmethod, init_val=None, amorphous_model=None
+    mat,
+    peakshape,
+    bkgmethod,
+    init_val=None,
+    amorphous_model=None,
+    incoherent_model=None,
 ):
     """
     @author:  Saransh Singh, Lawrence Livermore National Lab
@@ -438,6 +463,7 @@ def _generate_default_parameters_LeBail(
         _add_stacking_fault_parameters(params, m)
 
     _generate_default_parameters_amorphous_model(params, amorphous_model)
+    _generate_default_parameters_incoherent_model(params, incoherent_model)
 
     return params
 
@@ -512,7 +538,13 @@ def _add_texture_model_parameters(texture_model, params):
 
 
 def _generate_default_parameters_Rietveld(
-    mat, peakshape, bkgmethod, init_val=None, amorphous_model=None, texture_model=None
+    mat,
+    peakshape,
+    bkgmethod,
+    init_val=None,
+    amorphous_model=None,
+    texture_model=None,
+    incoherent_model=None,
 ):
     """
     @author:  Saransh Singh, Lawrence Livermore National Lab
@@ -523,7 +555,12 @@ def _generate_default_parameters_Rietveld(
     mat = _sanitize_material_names(mat)
 
     params = _generate_default_parameters_LeBail(
-        mat, peakshape, bkgmethod, init_val, amorphous_model=amorphous_model
+        mat,
+        peakshape,
+        bkgmethod,
+        init_val,
+        amorphous_model=amorphous_model,
+        incoherent_model=incoherent_model,
     )
 
     params.add(name="scale", value=1.0, min=0.0, max=np.inf, vary=False)

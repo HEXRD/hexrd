@@ -26,6 +26,7 @@ from hexrd.core.material import Material
 from hexrd.core.transforms.xfcapi import angles_to_gvec
 from hexrd.core.valunits import _nm, valWUnit
 from hexrd.powder.wppf import wppfsupport
+from hexrd.powder.wppf.incoherent import Incoherent
 from hexrd.powder.wppf.peakfunctions import (
     _anisotropic_peak_broadening,
     calc_Iobs_pvexponential,
@@ -74,6 +75,17 @@ def _unique_profiles(
     inv = inv.ravel()
     Isum = np.bincount(inv, weights=intensity[:n])
     return tth[idx], dsp[idx], hkls[idx], xs[idx], Isum, inv
+
+
+def _normalized_wavelength_weight(
+    phases: Phases_LeBail | Phases_Rietveld, wavelength_name: str
+) -> float:
+    # The wavelength weights are normalized to sum to one, so that the
+    # incoherent intensity summed over the wavelengths is not changed by
+    # them. For the experimental model, the measured intensity is already
+    # the total over all wavelengths of the beam, in observed intensity units.
+    total = sum(v[1] for v in phases.wavelength.values())
+    return phases.wavelength[wavelength_name][1] / total
 
 
 class AbstractWPPF(ABC):
@@ -660,8 +672,21 @@ class AbstractWPPF(ABC):
         if self.amorphous_model is not None:
             self._set_amorphous_params_vals_to_class(params)
 
+        self._set_incoherent_params_vals_to_class(params)
+
         # In case U, V, or W were modified...
         self.on_smoothing_modified()
+
+    def _set_incoherent_params_vals_to_class(self, params: lmfit.Parameters):
+        if self.incoherent_model is None:
+            return
+
+        # scale factors of the experimental incoherent models
+        for p, models in self.incoherent_model.incoherent_models.items():
+            nn = f'{p}_incoherent_scale'
+            if nn in params:
+                for inc_mat in models.values():
+                    inc_mat.scale = params[nn].value
 
     def _set_amorphous_params_vals_to_class(self, params: lmfit.Parameters):
         if self.amorphous_model is None:
@@ -1019,6 +1044,12 @@ class LeBail(AbstractWPPF):
                         User has option to pass in dictionary of structure
                         factors. must ensure that the size of structure factor
                         matches the possible reflections (added 01/22/2021 SS)
+        incoherent_model: optional Incoherent object. Only the
+                          "experimental" model type is supported, since the
+                          LeBail method has no scale factor or phase fraction
+                          to put a computed incoherent intensity on the scale
+                          of the data. A "computed" model raises
+                          NotImplementedError.
     ============================================================================
     """
 
@@ -1037,10 +1068,12 @@ class LeBail(AbstractWPPF):
         amorphous_model=None,
         reset_background_params=True,
         num_averaged_pixels=None,
+        incoherent_model=None,
     ):
         self.peakshape = peakshape
         self.bkgmethod = bkgmethod
         self.intensity_init = intensity_init
+        self.incoherent_model = incoherent_model
 
         self.num_averaged_pixels = num_averaged_pixels
 
@@ -1081,6 +1114,7 @@ class LeBail(AbstractWPPF):
             self.peakshape,
             self.bkgmethod,
             amorphous_model=self.amorphous_model,
+            incoherent_model=self.incoherent_model,
         )
 
     def _add_phase_params(self, params: lmfit.Parameters):
@@ -1341,6 +1375,9 @@ class LeBail(AbstractWPPF):
                 self.phase_spectrum[p][k] = Spectrum(x=x, y=y_phase)
                 y += y_phase
 
+                if self._has_incoherent_model(p, k):
+                    y += self.calculate_scaled_incoherent_signal(p, k)
+
         if self.amorphous_model is not None:
             y += self.amorphous_model.amorphous_lineout
 
@@ -1354,6 +1391,43 @@ class LeBail(AbstractWPPF):
             self.num_vary,
         )
         return errvec
+
+    @property
+    def incoherent_model(self) -> Incoherent | None:
+        return self._incoherent_model
+
+    @incoherent_model.setter
+    def incoherent_model(self, v: Incoherent | None):
+        # LeBail has no scale factor or phase fraction, so only measured
+        # incoherent data, which is already in observed intensity units,
+        # can be added to the pattern
+        if v is not None:
+            for p, models in v.incoherent_models.items():
+                for k, inc_mat in models.items():
+                    if inc_mat.model_type != 'experimental':
+                        msg = (
+                            f'incoherent model type "{inc_mat.model_type}" '
+                            f'(phase {p}) is not implemented for LeBail. '
+                            'Only the "experimental" model type is supported.'
+                        )
+                        raise NotImplementedError(msg)
+        self._incoherent_model = v
+
+    def _has_incoherent_model(self, phase: str, wlen_name: str) -> bool:
+        # Check if an incoherent model exists for this phase and wavelength
+        if self.incoherent_model is None:
+            return False
+
+        return wlen_name in self.incoherent_model.incoherent_models.get(phase, {})
+
+    def calculate_scaled_incoherent_signal(
+        self, phase_name: str, wavelength_name: str
+    ) -> np.ndarray:
+        # only the experimental model is allowed for LeBail (checked in the
+        # incoherent_model setter)
+        inc_mat = self.incoherent_model.incoherent_models[phase_name][wavelength_name]
+        weight = _normalized_wavelength_weight(self.phases, wavelength_name)
+        return weight * inc_mat.incoherent_lineout
 
     def CalcIobs(self):
         """
@@ -1700,6 +1774,7 @@ class Rietveld(AbstractWPPF):
         reset_background_params=True,
         texture_model=None,
         tds_model=None,
+        incoherent_model=None,
         eta_min=-180,
         eta_max=180,
         eta_step=5.0,
@@ -1714,6 +1789,7 @@ class Rietveld(AbstractWPPF):
         self.spectrum_expt = expt_spectrum
         self.amorphous_model = amorphous_model
         self.tds_model = tds_model
+        self.incoherent_model: Incoherent | None = incoherent_model
 
         # extent of 2D data in the azimuth
         # important for texture analysis
@@ -1760,6 +1836,7 @@ class Rietveld(AbstractWPPF):
             init_val=self.cheb_init_coef,
             amorphous_model=self.amorphous_model,
             texture_model=self.texture_model,
+            incoherent_model=self.incoherent_model,
         )
 
     @AbstractWPPF.params.setter
@@ -2217,6 +2294,9 @@ class Rietveld(AbstractWPPF):
                 if self._has_tds_model(p, k):
                     y += self.calculate_scaled_tds_signal(p, k)
 
+                if self._has_incoherent_model(p, k):
+                    y += self.calculate_scaled_incoherent_signal(p, k)
+
         if self.amorphous_model is not None:
             y += self.amorphous_model.amorphous_lineout
 
@@ -2307,6 +2387,9 @@ class Rietveld(AbstractWPPF):
                     if self._has_tds_model(p, k):
                         y += self.calculate_scaled_tds_signal(p, k)
 
+                    if self._has_incoherent_model(p, k):
+                        y += self.calculate_scaled_incoherent_signal(p, k)
+
             y += self.background.y
             if self.amorphous_model is not None:
                 y += self.amorphous_model.amorphous_lineout
@@ -2369,6 +2452,9 @@ class Rietveld(AbstractWPPF):
 
                         if self._has_tds_model(p, k):
                             y += self.calculate_scaled_tds_signal(p, k)
+
+                        if self._has_incoherent_model(p, k):
+                            y += self.calculate_scaled_incoherent_signal(p, k)
 
                 y += self.background.y
                 if self.amorphous_model is not None:
@@ -2575,6 +2661,34 @@ class Rietveld(AbstractWPPF):
 
         return self.scale * weight * pf * lp * tds_signal
 
+    def _has_incoherent_model(self, phase: str, wlen_name: str) -> bool:
+        # Check if an incoherent model exists for this phase and wavelength
+        if self.incoherent_model is None:
+            return False
+
+        return wlen_name in self.incoherent_model.incoherent_models.get(phase, {})
+
+    def calculate_scaled_incoherent_signal(
+        self, phase_name: str, wavelength_name: str
+    ) -> np.ndarray:
+        # incoherent_lineout is on the same footing as the TDS lineout, so it
+        # gets the same Rietveld scale, phase fraction, 1/V^2, wavelength
+        # weight and polarization factor to put it on the Bragg scale. The
+        # incoherent model should be built from self.phases, so refined
+        # lattice parameters and occupancies are picked up.
+        p = phase_name
+        k = wavelength_name
+
+        inc_mat = self.incoherent_model.incoherent_models[p][k]
+        weight = _normalized_wavelength_weight(self.phases, k)
+        if inc_mat.model_type == 'experimental':
+            return weight * inc_mat.incoherent_lineout
+
+        lp = self.polfactor_full_inc
+        pf = self.phases[p][k].pf / self.phases[p][k].vol ** 2
+
+        return self.scale * weight * pf * lp * inc_mat.incoherent_lineout
+
     @property
     def phases(self):
         return self._phases
@@ -2760,6 +2874,12 @@ class Rietveld(AbstractWPPF):
     @property
     def polfactor_full(self):
         t = np.radians(self.tds_model.tth)
+        ctth = np.cos(t)
+        return 1 + self.Ph * ctth**2
+
+    @property
+    def polfactor_full_inc(self):
+        t = np.radians(self.incoherent_model.tth)
         ctth = np.cos(t)
         return 1 + self.Ph * ctth**2
 
