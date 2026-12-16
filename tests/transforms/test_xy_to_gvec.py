@@ -195,3 +195,21 @@ def test_incorrect_tvec_c(experiment):
             experiment.tvec_s,
             np.r_[0.0, 1.0],
         )
+
+
+def test_low_level_legacy_map_uses_forward_direction() -> None:
+    from hexrd.core.distortion import get_mapping
+
+    mapping = get_mapping('Dexela_2923_quad', [0.1, 1.01, 0.02, -0.2, 0.01, 0.99])
+    raw = np.array([[0.2, 0.3], [-0.4, 0.2]])
+    args = (
+        np.eye(3),
+        np.eye(3),
+        np.array([0.0, 0.0, -100.0]),
+        np.zeros(3),
+        np.zeros(3),
+    )
+    expected = xy_to_gvec(mapping.apply(raw), *args)
+    actual = xy_to_gvec(raw, *args, distortion=mapping)
+    for observed, reference in zip(actual, expected):
+        np.testing.assert_allclose(observed, reference, atol=1e-12, rtol=0)
