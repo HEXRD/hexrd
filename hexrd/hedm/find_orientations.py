@@ -4,7 +4,7 @@ import logging
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from contextvars import copy_context
-from typing import Callable, Optional
+from typing import TYPE_CHECKING, Callable, Optional
 
 import numpy as np
 from pydantic.dataclasses import dataclass
@@ -13,7 +13,7 @@ from hexrd.core import constants as const
 from hexrd.core import distortion as distortion_pkg
 from hexrd.core import matrixutil as mutil
 from hexrd.core import rotations
-from hexrd.core.experiment import RoiImageSeries
+from hexrd.core.experiment import Detector as ExperimentDetector, RoiImageSeries
 from hexrd.hedm.experiment import (
     ClusteringAlgorithm, HedmExperiment, SeedSearchMethod,
 )
@@ -24,6 +24,9 @@ from hexrd.core.utils.npz import fingerprint, load_array_cache, save_array_cache
 from hexrd.hedm._progress import (
     activity, check_cancelled, diagnostic, progress_bar, report_hkls, report_peaks, stage,
 )
+
+if TYPE_CHECKING:
+    from hexrd.core.instrument import Detector
 
 logger = logging.getLogger(__name__)
 
@@ -435,7 +438,12 @@ def _iter_panel_bins(experiment, active, two_theta_ranges, eta_edges):
         if panels is None:
             return (*_cached_panel_bin_data(
                 experiment, series.panel, two_theta_ranges, eta_edges), None)
-        plan, coverage = _histogram_plan(panels[series.panel], two_theta_ranges, eta_edges)
+        plan, coverage = _histogram_plan(
+            panels[series.panel],
+            two_theta_ranges,
+            eta_edges,
+            experiment.oscillation_stage.translation,
+        )
         return None, None, coverage, plan
 
     if experiment.max_workers == 1:
@@ -472,11 +480,16 @@ def _pixel_chunks(frames, row_of_frame, max_pixels: int = 8_000_000):
 _bin_pixels = native._binPixels
 
 
-def _histogram_plan(panel, two_theta_ranges, eta_edges):
+def _histogram_plan(
+    panel: 'Detector',
+    two_theta_ranges: np.ndarray,
+    eta_edges: np.ndarray,
+    origin: np.ndarray = const.zeros_3,
+) -> tuple[list[list[tuple[np.ndarray, np.ndarray]]], np.ndarray]:
     """Precompute NumPy's weighted-histogram blocks, including zero-weight pixels."""
     from hexrd.core.utils.panel_buffer import panel_buffer_as_2d_array
 
-    tth, eta = (angles.ravel() for angles in panel.pixel_angles())
+    tth, eta = (angles.ravel() for angles in panel.pixel_angles(origin=origin))
     buffer = panel_buffer_as_2d_array(panel).ravel()
     plans = []
     coverage = np.zeros((len(two_theta_ranges), len(eta_edges) - 1), dtype=bool)
@@ -633,7 +646,11 @@ def _eta_bin_edges(step: float) -> np.ndarray:
     return rotations.mapAngle(np.radians(step * np.linspace(0.0, n, num=n + 1)) - np.pi)
 
 
-def _panel_pixel_angles(detector, beam_vector):
+def _panel_pixel_angles(
+    detector: ExperimentDetector,
+    beam_vector: np.ndarray,
+    origin: np.ndarray = const.zeros_3,
+) -> tuple[np.ndarray, np.ndarray]:
     """Return flat two-theta and eta arrays in radians, including distortion."""
     rmat_b = np.eye(3)
     grid_i, grid_j = detector.pixel_coordinates
@@ -650,18 +667,27 @@ def _panel_pixel_angles(detector, beam_vector):
         ac(detector.transform.rotation_matrix),
         ac(rmat_b),
         ac(detector.transform.translation).ravel(),
-        np.zeros(3), np.zeros(3),
-        ac(beam_vector), ac(rmat_b[:, 0]))
+        ac(origin),
+        np.zeros(3),
+        ac(beam_vector),
+        ac(rmat_b[:, 0]),
+    )
     return ptth, peta
 
 
-def _panel_bin_data(detector, beam_vector, two_theta_ranges, eta_edges):
+def _panel_bin_data(
+    detector: ExperimentDetector,
+    beam_vector: np.ndarray,
+    two_theta_ranges: np.ndarray,
+    eta_edges: np.ndarray,
+    origin: np.ndarray = const.zeros_3,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return per-pixel eta bins, packed ring masks, and per-ring eta coverage.
 
     Ring ranges and eta edges are in radians.
     """
 
-    ptth, peta = _panel_pixel_angles(detector, beam_vector)
+    ptth, peta = _panel_pixel_angles(detector, beam_vector, origin)
     n_eta = len(eta_edges) - 1
     # Histogram bins are left-closed, with the final bin also right-closed.
     eta_bin = np.minimum(
@@ -686,6 +712,13 @@ def _cached_panel_bin_data(experiment, panel, two_theta_ranges, eta_edges):
                Path(transforms_c_api.__file__), Path(transforms.__file__),
                Path(inverse_distortion.__file__), Path(panel_buffer.__file__)]
     sources.extend(sorted(Path(distortion_pkg.__file__).parent.glob('*.py')))
+    geometry = (
+        experiment.beam.vector,
+        two_theta_ranges,
+        eta_edges,
+        experiment.oscillation_stage.translation,
+    )
+    settings = asdict(detector)
     name = detector.distortion.function_name
     mapping_type = distortion_pkg.Registry.distortion_registry.get(name)
     if name and (mapping_type is not None or
@@ -697,19 +730,15 @@ def _cached_panel_bin_data(experiment, panel, two_theta_ranges, eta_edges):
         try:
             sources.append(Path(inspect.getfile(mapping_type)))
         except TypeError:
-            return _panel_bin_data(detector, experiment.beam.vector,
-                                   two_theta_ranges, eta_edges)
-    key = fingerprint(asdict(detector),
-                      arrays=(experiment.beam.vector, two_theta_ranges, eta_edges),
-                      files=sources, packages=('numpy',))
+            return _panel_bin_data(detector, *geometry)
+    key = fingerprint(settings, arrays=geometry, files=sources, packages=('numpy',))
     name = hashlib.sha256(panel.encode()).hexdigest()[:16]
     path = Path(_cache_dir(experiment)) / f'panel-{name}.npz'
     saved = load_array_cache(path, key)
     if saved is not None and {'eta_bin', 'ring_masks', 'coverage'} <= saved.keys():
         return saved['eta_bin'], saved['ring_masks'], saved['coverage']
 
-    eta_bin, masks, coverage = _panel_bin_data(
-        detector, experiment.beam.vector, two_theta_ranges, eta_edges)
+    eta_bin, masks, coverage = _panel_bin_data(detector, *geometry)
     eta_bin = eta_bin.astype(np.int32)
     save_array_cache(path, key, compressed=True, eta_bin=eta_bin,
                      ring_masks=masks, coverage=coverage)

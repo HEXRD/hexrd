@@ -815,14 +815,54 @@ def test_unavailable_fingerprint_disables_cache(tmp_path):
     assert load_array_cache(path, key) is None
 
 
+def test_eta_omega_angles_and_corrections_use_sample_origin() -> None:
+    from hexrd.core.instrument import HEDMInstrument, PlanarDetector
+    from hexrd.hedm.find_orientations import _histogram_plan, _panel_pixel_angles
+    from hexrd.core.instrument.hedm_instrument import max_tth
+    from hexrd.core.material import crystallography
+
+    panel = PlanarDetector(rows=7, cols=8, pixel_size=(0.2, 0.2), tvec=[0, 0, -1000])
+    panel.saturation_level = 65535
+    instrument = HEDMInstrument()
+    instrument.detectors.clear()
+    instrument.detectors['mapped'] = panel
+    origin = np.array([0.3, -0.1, 500.0])
+    instrument.tvec = origin
+    tth, eta = panel.pixel_angles(origin=origin)
+    detector = Detector.from_dict('mapped', panel.config_dict()['detector'])
+    actual = _panel_pixel_angles(detector, instrument.beam_vector, origin)
+    np.testing.assert_allclose(actual, (tth.ravel(), eta.ravel()), atol=1e-12, rtol=0)
+    np.testing.assert_allclose(max_tth(instrument), tth.max())
+    np.testing.assert_allclose(
+        panel.lorentz_factor(origin=origin), crystallography.lorentz_factor(tth)
+    )
+    np.testing.assert_allclose(
+        panel.polarization_factor(0.5, 0.5, origin=origin),
+        crystallography.polarization_factor(
+            tth, unpolarized=False, eta=eta, f_hor=0.5, f_vert=0.5
+        ),
+    )
+    edges = np.linspace(-np.pi, np.pi, 37)
+    ranges = np.array([[0.0002, 0.0007]])
+    plan, _ = _histogram_plan(panel, ranges, edges, origin)
+    selected = np.sort(np.concatenate([ids for ids, cuts in plan[0]]))
+    np.testing.assert_array_equal(
+        selected, np.flatnonzero((tth >= ranges[0, 0]) & (tth <= ranges[0, 1]))
+    )
+
+
 def test_geometry_cache_invalidates_inputs(tmp_path, monkeypatch):
     import hexrd.hedm.find_orientations as fo
 
     detector = Detector.from_dict('p', {
         'pixels': {'rows': 3, 'columns': 4, 'size': [0.2, 0.2]},
         'transform': {'translation': [0., 0, -100.]}})
-    experiment = SimpleNamespace(detectors={'p': detector}, analysis_dir=str(tmp_path),
-                                 beam=SimpleNamespace(vector=np.array([0., 0, -1.])))
+    experiment = SimpleNamespace(
+        detectors={'p': detector},
+        analysis_dir=str(tmp_path),
+        oscillation_stage=SimpleNamespace(translation=np.zeros(3)),
+        beam=SimpleNamespace(vector=np.array([0.0, 0, -1.0])),
+    )
     calls = []
 
     def build(*args):
@@ -841,6 +881,9 @@ def test_geometry_cache_invalidates_inputs(tmp_path, monkeypatch):
     assert len(calls) == 2
     _cached_panel_bin_data(experiment, 'p', ranges + 0.01, edges)
     assert len(calls) == 3
+    experiment.oscillation_stage.translation[2] = 500
+    _cached_panel_bin_data(experiment, 'p', ranges + 0.01, edges)
+    assert len(calls) == 4
 
 
 @pytest.mark.parametrize('unsorted', [False, True])

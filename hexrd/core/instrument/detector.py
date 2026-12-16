@@ -632,7 +632,7 @@ class Detector:
             scatterd photons in keV
         '''
         energy = np.asarray(energy)
-        tth, _ = self.pixel_angles()
+        tth, _ = self.pixel_angles(origin=origin)
         ang_fact = 1 - np.cos(tth)
         beta = energy / ct.cRestmasskeV
         return energy / (1 + beta * ang_fact)
@@ -722,7 +722,13 @@ class Detector:
 
         return inc_s * t_s + inc_w * t_w, t_s, t_w
 
-    def polarization_factor(self, f_hor, f_vert, unpolarized=False):
+    def polarization_factor(
+        self,
+        f_hor: float,
+        f_vert: float,
+        unpolarized: bool = False,
+        origin: np.ndarray = ct.zeros_3,
+    ) -> np.ndarray:
         """
         Calculated the polarization factor for every pixel.
 
@@ -733,6 +739,9 @@ class Detector:
              this is close to 1.
         f_vert : TYPE
             the fraction of vertical polarization, which is ~0 for XFELs.
+
+        origin : np.ndarray
+            Diffraction origin in lab-frame millimetres.
 
         Raises
         ------
@@ -761,7 +770,7 @@ class Detector:
             )
             raise RuntimeError(msg)
 
-        tth, eta = self.pixel_angles()
+        tth, eta = self.pixel_angles(origin=origin)
         kwargs = {
             'tth': tth,
             'eta': eta,
@@ -772,13 +781,14 @@ class Detector:
 
         return _polarization_factor(**kwargs)
 
-    def lorentz_factor(self):
+    def lorentz_factor(self, origin: np.ndarray = ct.zeros_3) -> np.ndarray:
         """
         calculate the lorentz factor for every pixel
 
         Parameters
         ----------
-        None
+        origin : np.ndarray
+            Diffraction origin in lab-frame millimetres.
 
         Raises
         ------
@@ -791,7 +801,7 @@ class Detector:
             with each element containg the lorentz factor of the
             corresponding pixel
         """
-        tth, eta = self.pixel_angles()
+        tth, eta = self.pixel_angles(origin=origin)
         return _lorentz_factor(tth)
 
     def config_dict(

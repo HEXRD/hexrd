@@ -422,8 +422,10 @@ def max_tth(instr):
     """
     tth_max = 0.0
     for det in instr.detectors.values():
-        ptth, peta = det.pixel_angles()
-        tth_max = max(np.max(ptth), tth_max)
+        ptth, peta = det.pixel_angles(origin=instr.tvec)
+        finite = ptth[np.isfinite(ptth)]
+        if finite.size:
+            tth_max = max(np.max(finite), tth_max)
     return tth_max
 
 
@@ -1226,7 +1228,7 @@ class HEDMInstrument(object):
             panel = self.detectors[det_key]
 
             # pixel angular coords for the detector panel
-            ptth, peta = panel.pixel_angles()
+            ptth, peta = panel.pixel_angles(origin=self.tvec)
 
             # pixels excluded by the panel buffer do not contribute
             panel_buffer = panel_buffer_as_2d_array(panel)
