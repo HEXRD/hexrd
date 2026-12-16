@@ -1,6 +1,8 @@
 import pytest
 from unittest.mock import MagicMock, patch
 import numpy as np
+from hexrd.core.distortion import get_mapping
+from hexrd.core.instrument import PlanarDetector
 from hexrd.hedm.fitting.grains import fitGrain, objFuncFitGrain, matchOmegas
 
 # --- Fixtures ---
@@ -122,10 +124,13 @@ def test_objFunc_evaluation(mock_g2xy, mock_ext, mock_match, mode, env):
     data = env['refl_arr'] if mode == "arr_resid" else env['refl_list']
 
     if mode == "distortion":
-        env['inst'].detectors['det1'].distortion = MagicMock()
-        env['inst'].detectors['det1'].distortion.apply.return_value = np.array(
-            [[5.0, 5.0]]
+        panel = PlanarDetector(
+            rows=2,
+            cols=2,
+            distortion=get_mapping('Dexela_2923_quad', [0, 1, 0, 0, 0, 1]),
         )
+        panel.distortion.apply = MagicMock(return_value=np.array([[5.0, 5.0]]))
+        env['inst'].detectors['det1'] = panel
 
     kwargs = {'simOnly': mode.startswith("sim")}
     if mode == "sim_dict" or mode == "scalar_chi":

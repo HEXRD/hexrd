@@ -98,7 +98,17 @@ def _project_on_detector_plane(
 
     # apply distortion if specified
     if distortion is not None:
-        det_xy = distortion.apply_inverse(det_xy)
+        if distortion.requires_origin:
+            # Polar projections share one sample origin. Avoid allocating
+            # three coordinates per ray when there is no grain offset.
+            origins_lab = np.asarray(tVec_s).reshape(3)
+            if np.any(tVec_c):
+                offsets = np.einsum('nij,j->ni', rMat_ss, np.asarray(tVec_c).reshape(3))
+                origins_lab = origins_lab + offsets[valid_mask]
+            origins_local = (origins_lab - np.asarray(tVec_d).reshape(3)) @ rMat_d
+            det_xy = distortion.apply_inverse(det_xy, origin=origins_local)
+        else:
+            det_xy = distortion.apply_inverse(det_xy)
 
     return det_xy, rMat_ss, valid_mask
 

@@ -14,6 +14,7 @@ from numpy.typing import NDArray
 from hexrd.core import constants as ct
 from hexrd.core import matrixutil as mutil
 from hexrd.core.distortion import Registry
+from hexrd.core.distortion.distortionabc import DistortionABC
 from hexrd.core.instrument.constants import (
     COATING_DEFAULT,
     FILTER_DEFAULTS,
@@ -45,7 +46,7 @@ from hexrd.core.transforms.xfcapi import (
     oscill_angles_of_hkls,
 )
 from hexrd.core.utils.decorators import memoize
-from hexrd.core.utils.panel_buffer import panel_buffer_from_str
+from hexrd.core.utils import panel_buffer as buffer_utils
 from hexrd.hed.xrdutil import _project_on_detector_plane
 from hexrd.hedm import xrdutil
 
@@ -302,7 +303,7 @@ class Detector:
 
         self._evec = np.array(evec, dtype=float).flatten()
 
-        self._distortion = distortion
+        self.distortion = distortion
 
         self.max_workers = max_workers
 
@@ -531,7 +532,7 @@ class Detector:
         return self._distortion
 
     @distortion.setter
-    def distortion(self, x):
+    def distortion(self, x: DistortionABC | None) -> None:
         if x is not None:
             registry = distortion_registry.distortion_registry
             check_arg = np.zeros(len(registry), dtype=bool)
@@ -541,7 +542,39 @@ class Detector:
             if not np.any(check_arg):
                 raise TypeError('Input distortion is not in registry')
 
+        if x is not None and hasattr(x, 'bind'):
+            x.bind(self)
         self._distortion = x
+
+    def diffraction_origins(
+        self, rmat_s: np.ndarray, tvec_s: np.ndarray, tvec_c: np.ndarray
+    ) -> np.ndarray:
+        """Return one or more diffraction origins in the lab frame."""
+        rmat_s = np.asarray(rmat_s, dtype=float)
+        tvec_s = np.asarray(tvec_s, dtype=float).reshape(3)
+        tvec_c = np.asarray(tvec_c, dtype=float).reshape(3)
+        if rmat_s.ndim == 2:
+            return tvec_s + rmat_s @ tvec_c
+        return tvec_s + np.einsum('nij,j->ni', rmat_s, tvec_c)
+
+    def apply_distortion(
+        self,
+        xy: np.ndarray,
+        *,
+        inverse: bool = False,
+        origin: np.ndarray | None = None,
+    ) -> np.ndarray:
+        """Apply a distortion, supplying detector-local origins when needed."""
+        if self.distortion is None:
+            return xy
+        method = self.distortion.apply_inverse if inverse else self.distortion.apply
+        if not self.distortion.requires_origin:
+            return method(xy)
+        if origin is None:
+            raise ValueError(f'{self.distortion.maptype} requires a diffraction origin')
+        origin = np.asarray(origin, dtype=float)
+        origin_local = (origin - self.tvec) @ self.rmat
+        return method(xy, origin=origin_local)
 
     @property
     def rmat(self):
@@ -889,9 +922,10 @@ class Detector:
 
         # distortion
         if self.distortion is not None:
-            dparams = self.distortion.params
+            dparams = self.distortion.config_parameters()
             if style.lower() == 'yaml':
-                dparams = dparams.tolist()
+                if hasattr(dparams, 'tolist'):
+                    dparams = dparams.tolist()
             dist_d = dict(function_name=self.distortion.maptype, parameters=dparams)
             det_dict['distortion'] = dist_d
 
@@ -956,7 +990,13 @@ class Detector:
 
         return config_dict
 
-    def cartToPixel(self, xy_det, pixels=False, apply_distortion=False):
+    def cartToPixel(
+        self,
+        xy_det: np.ndarray,
+        pixels: bool = False,
+        apply_distortion: bool = False,
+        origin: np.ndarray | None = None,
+    ) -> np.ndarray:
         """
         Coverts cartesian coordinates to pixel coordinates
 
@@ -982,7 +1022,7 @@ class Detector:
         """
         xy_det = np.atleast_2d(xy_det)
         if apply_distortion and self.distortion is not None:
-            xy_det = self.distortion.apply(xy_det)
+            xy_det = self.apply_distortion(xy_det, origin=origin)
 
         npts = len(xy_det)
 
@@ -1059,47 +1099,49 @@ class Detector:
         )
         return ang_ps
 
-    def clip_to_panel(self, xy, buffer_edges=True):
-        """
-        if self.roi is not None, uses it by default
-
-        TODO: check if need shape kwarg
-        TODO: optimize ROI search better than list comprehension below
-        TODO: panel_buffer can be a 2-d boolean mask, but needs testing
-
-        """
+    def clip_to_panel(
+        self, xy: np.ndarray, buffer_edges: bool = True
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Clip raw coordinates, optionally applying user and resource buffers."""
         xy = np.atleast_2d(xy)
-
-        xlim = 0.5 * self.col_dim
-        ylim = 0.5 * self.row_dim
-        if buffer_edges and self.panel_buffer is not None:
-            panel_buffer = self.panel_buffer
-            if isinstance(panel_buffer, str):
-                # Convert it to a known panel buffer
-                panel_buffer = panel_buffer_from_str(panel_buffer, self)
-
-            if panel_buffer.ndim == 2:
-                pix = self.cartToPixel(xy, pixels=True)
-
-                roff = np.logical_or(pix[:, 0] < 0, pix[:, 0] >= self.rows)
-                coff = np.logical_or(pix[:, 1] < 0, pix[:, 1] >= self.cols)
-
-                idx = np.logical_or(roff, coff)
-
-                on_panel = np.full(pix.shape[0], False)
-                valid_pix = pix[~idx, :]
-                on_panel[~idx] = panel_buffer[valid_pix[:, 0], valid_pix[:, 1]]
+        xlim, ylim = 0.5 * self.col_dim, 0.5 * self.row_dim
+        buffer = self.panel_buffer
+        valid = self.distortion.valid_pixels if self.distortion is not None else None
+        if buffer_edges and isinstance(buffer, str):
+            buffer = buffer_utils.panel_buffer_from_str(buffer, self)
+        if buffer_edges and buffer is not None:
+            buffer = np.asarray(buffer)
+        if buffer_edges and (
+            valid is not None or (buffer is not None and buffer.ndim == 2)
+        ):
+            # Sample each mask at the requested pixels. Building the combined
+            # full-frame mask per ring is costly and buffers can change in place.
+            finite = np.isfinite(xy[:, 0]) & np.isfinite(xy[:, 1])
+            all_finite = finite.all()
+            points = xy if all_finite else xy[finite]
+            i, j = self.cartToPixel(points, pixels=True).T
+            nr, nc = self.shape
+            if buffer is not None and buffer.ndim == 1:
+                bi = max(0, round(buffer[1] / self.pixel_size_row))
+                bj = max(0, round(buffer[0] / self.pixel_size_col))
             else:
-                xlim -= panel_buffer[0]
-                ylim -= panel_buffer[1]
-                on_panel_x = np.logical_and(xy[:, 0] >= -xlim, xy[:, 0] <= xlim)
-                on_panel_y = np.logical_and(xy[:, 1] >= -ylim, xy[:, 1] <= ylim)
-                on_panel = np.logical_and(on_panel_x, on_panel_y)
-        elif not buffer_edges or self.panel_buffer is None:
-            on_panel_x = np.logical_and(xy[:, 0] >= -xlim, xy[:, 0] <= xlim)
-            on_panel_y = np.logical_and(xy[:, 1] >= -ylim, xy[:, 1] <= ylim)
-            on_panel = np.logical_and(on_panel_x, on_panel_y)
-        return xy[on_panel, :], on_panel
+                bi = bj = 0
+            inside = (i >= bi) & (i < nr - bi) & (j >= bj) & (j < nc - bj)
+            if valid is not None:
+                inside[inside] &= valid[i[inside], j[inside]]
+            if buffer is not None and buffer.ndim == 2:
+                inside[inside] &= buffer[i[inside], j[inside]].astype(bool)
+            if all_finite:
+                on_panel = inside
+            else:
+                on_panel = np.zeros(len(xy), dtype=bool)
+                on_panel[finite] = inside
+        else:
+            if buffer_edges and buffer is not None:
+                xlim -= buffer[0]
+                ylim -= buffer[1]
+            on_panel = (np.abs(xy[:, 0]) <= xlim) & (np.abs(xy[:, 1]) <= ylim)
+        return xy[on_panel], on_panel
 
     def interpolate_nearest(self, xy, img, pad_with_nans=True):
         """
@@ -1140,6 +1182,9 @@ class Detector:
         """
         Interpolate an image array at the specified cartesian points.
 
+        Samples touching a masked source pixel use the off-panel fill value.
+        Border widths in mm are applied to the sample location.
+
         Parameters
         ----------
         xy : array_like, (n, 2)
@@ -1164,15 +1209,48 @@ class Detector:
         fill_value = np.nan if pad_with_nans else 0
         int_xy = np.full(len(xy), fill_value, dtype=float)
 
-        # clip away points too close to or off the detector edges
-        xy_clip, on_panel = self.clip_to_panel(xy, buffer_edges=True)
-
-        # Generate the interpolation dict
-        interp_dict = self._generate_bilinear_interp_dict(xy_clip)
-
-        # Set the output and return
-        int_xy[on_panel] = _interpolate_bilinear(img, **interp_dict)
+        indices, interp = self._bilinear_samples(xy)
+        int_xy[indices] = _interpolate_bilinear(img, **interp)
         return int_xy
+
+    def _bilinear_samples(
+        self, xy: np.ndarray, *, mask_border_pixels: bool = False
+    ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        """Keep only samples whose four source pixels are all usable."""
+        clipped, on_panel = self.clip_to_panel(xy)
+        indices = np.flatnonzero(on_panel)
+        interp = self._generate_bilinear_interp_dict(clipped)
+        buffer = self.panel_buffer
+        if isinstance(buffer, str):
+            buffer = buffer_utils.panel_buffer_from_str(buffer, self)
+        elif buffer is not None:
+            buffer = np.asarray(buffer)
+            # Direct sampling uses continuous borders. PolarView and cake
+            # use those same borders as an additional discrete pixel mask.
+            if buffer.ndim == 1 and not mask_border_pixels:
+                buffer = None
+        valid = self.distortion.valid_pixels if self.distortion is not None else None
+        if buffer is None and valid is None:
+            return indices, interp
+
+        i0, i1 = interp['i_floor_img'], interp['i_ceil_img']
+        j0, j1 = interp['j_floor_img'], interp['j_ceil_img']
+        keep = np.ones(len(indices), dtype=bool)
+        if buffer is not None and buffer.ndim == 1:
+            # Check borders without allocating a full image for a small patch.
+            bi = round(buffer[1] / self.pixel_size_row)
+            bj = round(buffer[0] / self.pixel_size_col)
+            keep &= (i0 >= bi) & (i1 < self.rows - bi)
+            keep &= (j0 >= bj) & (j1 < self.cols - bj)
+            buffer = None
+        for mask in (buffer, valid):
+            if mask is not None:
+                for i in (i0, i1):
+                    for j in (j0, j1):
+                        keep &= mask[i, j].astype(bool, copy=False)
+        if keep.all():
+            return indices, interp
+        return indices[keep], {key: values[keep] for key, values in interp.items()}
 
     def _generate_bilinear_interp_dict(
         self,
@@ -1517,7 +1595,7 @@ class Detector:
                 )
             else:
                 patch_valid_angs = these_angs[patch_is_on, :2]
-                patch_valid_xys = patch_xys[:, -1, :].squeeze()
+                patch_valid_xys = patch_xys[:, -1, :]
 
             # form output arrays
             valid_ang.append(patch_valid_angs)
@@ -1529,41 +1607,23 @@ class Detector:
         else:
             return valid_ang, valid_xy, tth_ranges
 
-    def map_to_plane(self, pts, rmat, tvec):
-        """
-        Map detctor points to specified plane.
-
-        Parameters
-        ----------
-        pts : TYPE
-            DESCRIPTION.
-        rmat : TYPE
-            DESCRIPTION.
-        tvec : TYPE
-            DESCRIPTION.
-
-        Returns
-        -------
-        TYPE
-            DESCRIPTION.
-
-        Notes
-        -----
-        by convention:
-
-        n * (u*pts_l - tvec) = 0
-
-        [pts]_l = rmat*[pts]_m + tvec
-
-        """
-        # arg munging
+    def map_to_plane(
+        self,
+        pts: np.ndarray,
+        rmat: np.ndarray,
+        tvec: np.ndarray,
+        *,
+        origin: np.ndarray = ct.zeros_3,
+    ) -> np.ndarray:
+        """Project nominal detector XY onto another plane from a lab origin."""
+        origin = np.asarray(origin).reshape(3, 1)
         pts = np.atleast_2d(pts)
         npts = len(pts)
 
         # map plane normal & translation vector, LAB FRAME
         nvec_map_lab = rmat[:, 2].reshape(3, 1)
-        tvec_map_lab = np.atleast_2d(tvec).reshape(3, 1)
-        tvec_d_lab = np.atleast_2d(self.tvec).reshape(3, 1)
+        tvec_map_lab = np.asarray(tvec).reshape(3, 1) - origin
+        tvec_d_lab = self.tvec.reshape(3, 1) - origin
 
         # put pts as 3-d in panel CS and transform to 3-d lab coords
         pts_det = np.hstack([pts, np.zeros((npts, 1))])

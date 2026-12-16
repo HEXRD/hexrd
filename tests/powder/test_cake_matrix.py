@@ -132,8 +132,6 @@ def test_buffered_export_is_independent_of_chunk_size(
     reference = PolarView(
         (0, 3), instrument, eta_min=-180, eta_max=180, pixel_size=(0.2, 10)
     ).warp_image({'z': frame[2:34, 3:35], 'a': frame[2:34, 35:67]})
-    # Where interpolation touches a NaN, only the second panel contributes 1.
-    reference.data[np.isnan(reference.data)] = 1
     assert_same_cake(actual, reference)
     np.testing.assert_array_equal(matrix.instrument.detectors['z'].panel_buffer, buffer)
     np.testing.assert_array_equal(panel.panel_buffer, buffer)

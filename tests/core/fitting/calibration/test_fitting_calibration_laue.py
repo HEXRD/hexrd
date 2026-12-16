@@ -1,3 +1,5 @@
+from hexrd.core.distortion import get_mapping
+from hexrd.core.instrument import PlanarDetector
 import pytest
 from unittest.mock import MagicMock, patch
 import numpy as np
@@ -19,14 +21,15 @@ def laue_calibrator():
     mock_instr.tvec = np.zeros(3)
     mock_instr.beam_vector = np.array([0, 0, 1])
 
-    det = MagicMock()
-    det.rows, det.cols = 200, 200
-    det.pixel_area = 0.01
-    det.rmat, det.tvec = np.eye(3), np.zeros(3)
-    det.distortion = None
-    det.clip_to_panel.return_value = (None, np.array([True]))
-    det.config_dict.return_value = {'mock': 'config'}
-    det.angularPixelSize.return_value = 0.1
+    det = PlanarDetector(
+        rows=200,
+        cols=200,
+        pixel_size=(0.1, 0.1),
+        tvec=np.zeros(3),
+    )
+    det.clip_to_panel = MagicMock(return_value=(None, np.array([True])))
+    det.config_dict = MagicMock(return_value={'mock': 'config'})
+    det.angularPixelSize = MagicMock(return_value=0.1)
     mock_instr.detectors = {'det1': det}
 
     mock_mat = MagicMock()
@@ -152,9 +155,9 @@ def test_autopick_points(
         np.array([config.get("clip", True)]),
     )
     if config.get("dist"):
-        det.distortion = MagicMock()
-        det.distortion.apply_inverse.return_value = np.array(
-            config.get("res_pt")
+        det.distortion = get_mapping('Dexela_2923_quad', [0, 1, 0, 0, 0, 1])
+        det.distortion.apply_inverse = MagicMock(
+            return_value=np.array(config.get("res_pt"))
         )
 
     res = laue_calibrator.autopick_points(

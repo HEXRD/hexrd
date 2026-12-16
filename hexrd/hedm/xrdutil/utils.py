@@ -27,6 +27,7 @@
 # ============================================================
 
 
+from collections.abc import Iterator
 from typing import Callable, Literal, Optional, Union, Any, Sequence, overload
 from hexrd.core.material.crystallography import PlaneData
 from hexrd.core.distortion.distortionabc import DistortionABC
@@ -712,7 +713,8 @@ def angularPixelSize(
     * assumes xy_det in UNWARPED configuration
     """
     xy_det = np.atleast_2d(xy_det)
-    if distortion is not None:  # !!! check this logic
+    origin_aware = distortion is not None and distortion.requires_origin
+    if distortion is not None and not origin_aware:
         xy_det = distortion.apply(xy_det)
     if beamVec is None:
         beamVec = constants.beam_vec
@@ -733,6 +735,16 @@ def angularPixelSize(
     xy_expanded = _expand_pixels(
         xy_det, xy_pixelPitch[0], xy_pixelPitch[1], xy_expanded
     )
+
+    if origin_aware:
+        origin_lab = np.asarray(tVec_s).reshape(3) + rMat_s @ np.asarray(
+            tVec_c
+        ).reshape(3)
+        origin_local = (origin_lab - np.asarray(tVec_d).reshape(3)) @ rMat_d
+        # Map each raw corner: translating only the center loses local scale/tilt.
+        xy_expanded = distortion.apply_to_pixel_corners(
+            xy_expanded, np.repeat(xy_det, 4, axis=0), origin=origin_local
+        )
 
     rmat_b = xfcapi.make_beam_rmat(beamVec, etaVec)
 
@@ -761,8 +773,12 @@ def make_reflection_patches(
     npdiv: int = 1,
     quiet: bool = False,  # TODO: Remove this parameter - it isn't used
     compute_areas_func: Callable = gutil.compute_areas,
-):
+    distortion: DistortionABC | None = None,
+) -> Iterator[tuple]:
     """Make angular patches on a detector.
+
+    Pass a live ``distortion`` to reuse large resources. Otherwise the
+    distortion is reconstructed from ``instr_cfg``.
 
     panel_dims are [(xmin, ymin), (xmax, ymax)] in mm
 
@@ -809,9 +825,8 @@ def make_reflection_patches(
     row_edges = np.arange(frame_nrows + 1)[::-1] * pixel_size[1] + panel_dims[0][1]
     col_edges = np.arange(frame_ncols + 1) * pixel_size[0] + panel_dims[0][0]
 
-    # handle distortion
-    distortion = None
-    if distortion_key in instr_cfg['detector']:
+    # Reuse an already loaded resource when a live detector is available.
+    if distortion is None and distortion_key in instr_cfg['detector']:
         distortion_cfg = instr_cfg['detector'][distortion_key]
         if distortion_cfg is not None:
             try:

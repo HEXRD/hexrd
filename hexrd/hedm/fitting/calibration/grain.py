@@ -172,8 +172,11 @@ def sxcal_obj_func(
             xy_unwarped[det_key].append(xyo[:, :2])
             meas_omes[det_key].append(xyo[:, 2])
             if panel.distortion is not None:  # do unwarping
-                xy_unwarped[det_key][ig] = panel.distortion.apply(
-                    xy_unwarped[det_key][ig]
+                tvec_c = grain[3:6]
+                rmat_s_meas = xfcapi.make_sample_rmat(chi, xyo[:, 2])
+                origins = panel.diffraction_origins(rmat_s_meas, tvec_s, tvec_c)
+                xy_unwarped[det_key][ig] = panel.apply_distortion(
+                    xy_unwarped[det_key][ig], origin=origins
                 )
 
             # transform G-vectors:

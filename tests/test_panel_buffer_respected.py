@@ -64,8 +64,12 @@ def test_refactored_panel_buffers_match_instrument(buffer_kind, monkeypatch) -> 
     np.testing.assert_array_equal(detector.buffer_mask, panel_buffer_as_2d_array(panel))
     xy = np.vstack([panel.pixelToCart(np.array([[i, j] for i in range(-1, 6)
                                                for j in range(-1, 7)])),
-                    [np.nan, np.nan]])
-    np.testing.assert_array_equal(_clip_to_panel(detector, xy), panel.clip_to_panel(xy)[1])
+                    [np.nan, np.nan], [np.inf, 0.0], [0.0, -np.inf]])
+    on_panel = panel.clip_to_panel(xy)[1]
+    selected = _clip_to_panel(detector, xy)
+    assert not on_panel[-3:].any()
+    assert not selected[-3:].any()
+    np.testing.assert_array_equal(selected, on_panel)
 
 
 @pytest.mark.parametrize('refactored', [False, True])
@@ -181,3 +185,43 @@ def test_pull_spots_respects_panel_buffer(monkeypatch, tmp_path) -> None:
         assert any(pull(-1, check_only)[0])
         panel.panel_buffer = buffer
         assert not any(pull(-1, check_only)[0])
+
+
+def test_pull_spots_preserves_resource_mask_after_buffer_assignment() -> None:
+    from hexrd.core.distortion.pixel_map_3d import PixelMap3D
+
+    instr, det_key, panel, plane_data = make_instrument()
+    grain = np.r_[np.zeros(6), [1, 1, 1, 0, 0, 0]]
+    _, _, angles, raw, _ = [
+        item[0] for item in instr.simulate_rotation_series(plane_data, [grain])[det_key]
+    ]
+    i, j = panel.cartToPixel(raw[:1], pixels=True)[0]
+    omega_start = np.degrees(angles[0, 2]) - 8
+    frames = np.zeros((4, *panel.shape), dtype=np.uint32)
+    frames[:, i, j] = SIGNAL_VALUE
+    frames[:, i + 2, j + 1] = GAP_VALUE
+    # NaN intersections become sentinel indices; clipping must not sample this.
+    frames[:, 0, 0] = GAP_VALUE
+    valid = np.ones(panel.shape, dtype=bool)
+    valid[i + 2, j + 1] = False
+    y, x = panel.pixel_coords
+    panel.distortion = PixelMap3D.from_positions(
+        np.stack((x, y, np.zeros_like(x)), axis=2), valid_pixels=valid
+    )
+    panel.panel_buffer = np.ones(panel.shape, dtype=bool)
+    series = {det_key: make_omega_imageseries(frames, omega_start, 4)}
+    for check_only in (False, True):
+        for threshold, expected in ((10, True), (2 * SIGNAL_VALUE, False)):
+            detected, output = instr.pull_spots(
+                plane_data,
+                grain,
+                series,
+                threshold=threshold,
+                ome_tol=8,
+                check_only=check_only,
+                ome_period=np.radians([omega_start, omega_start + 360]),
+            )
+            assert any(detected) == expected
+            if not check_only and expected:
+                intensities = {row[4] for row in output[det_key] if row[0] >= 0}
+                assert intensities == {SIGNAL_VALUE}

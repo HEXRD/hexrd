@@ -140,7 +140,8 @@ def simulate_laue_pattern_on_panel(
 
             # warp measured points
             if detector.distortion is not None:
-                dpts = detector.distortion.apply_inverse(dpts)
+                origin = detector.diffraction_origins(rmat_s, tvec_s, tvec_c)
+                dpts = detector.apply_distortion(dpts, inverse=True, origin=origin)
 
             # plane spacings and energies
             dsp = 1.0 / mutil.rowNorm(gvec_s_str[:, canIntersect].T)

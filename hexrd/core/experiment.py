@@ -52,11 +52,14 @@ class ActiveMaterial:
 @dataclass(config={'arbitrary_types_allowed': True})
 class Distortion:
     function_name: str
-    parameters: np.ndarray
+    parameters: np.ndarray | dict
 
     @classmethod
-    def from_dict(cls, d):
-        return cls(d.get('function_name', ''), np.array(d.get('parameters', [])))
+    def from_dict(cls, d: dict) -> 'Distortion':
+        parameters = d.get('parameters', [])
+        if not isinstance(parameters, dict):
+            parameters = np.array(parameters)
+        return cls(d.get('function_name', ''), parameters)
 
 
 @dataclass(config={'arbitrary_types_allowed': True})
@@ -525,6 +528,23 @@ def _h5_to_dict(group) -> dict:
 
 
 def _load_instrument(path: str) -> dict:
+    """Load instrument settings and resolve resources beside their source file."""
+    from pathlib import Path
+
+    config = _read_instrument(path)
+    for detector in config['detectors'].values():
+        distortion = detector.get('distortion') or {}
+        if distortion.get('function_name') == 'pixel_map_3d':
+            parameters = distortion['parameters']
+            resource = parameters.get('map_file')
+            if resource:
+                parameters['map_file'] = str(
+                    Path(path).absolute().parent / Path(resource).expanduser()
+                )
+    return config
+
+
+def _read_instrument(path: str) -> dict:
     """An instrument definition from a yaml file or a .hexrd HDF5 archive."""
     with open(path, 'rb') as f:
         # HDF5 signatures can follow a user block at powers of two >= 512.

@@ -652,15 +652,33 @@ def _panel_pixel_angles(
     origin: np.ndarray = const.zeros_3,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Return flat two-theta and eta arrays in radians, including distortion."""
+    distortion = detector.distortion
+    mapping = (
+        distortion_pkg.get_mapping(distortion.function_name, distortion.parameters)
+        if distortion.function_name
+        else None
+    )
+    if mapping is not None and mapping.requires_origin:
+        from hexrd.core.instrument import PlanarDetector
+
+        panel = PlanarDetector(
+            rows=detector.pixels.rows,
+            cols=detector.pixels.columns,
+            pixel_size=detector.pixels.size,
+            tilt=detector.transform.tilt,
+            tvec=detector.transform.translation,
+            bvec=beam_vector,
+            distortion=mapping,
+        )
+        # Reuse binding, origin conversion, and the direct pixel-center path.
+        return tuple(angles.ravel() for angles in panel.pixel_angles(origin=origin))
     rmat_b = np.eye(3)
     grid_i, grid_j = detector.pixel_coordinates
     xy = np.empty((grid_i.size, 2))
     xy[:, 0] = grid_j.ravel()
     xy[:, 1] = grid_i.ravel()
-    distortion = detector.distortion
-    if distortion.function_name:
-        xy = distortion_pkg.get_mapping(
-            distortion.function_name, distortion.parameters).apply(xy)
+    if mapping is not None:
+        xy = mapping.apply(xy)
     ac = np.ascontiguousarray
     (ptth, peta), _ = transforms_c_api.detectorXYToGvec(
         ac(xy),
@@ -720,6 +738,15 @@ def _cached_panel_bin_data(experiment, panel, two_theta_ranges, eta_edges):
     )
     settings = asdict(detector)
     name = detector.distortion.function_name
+    if name == 'pixel_map_3d':
+        resource = detector.distortion.parameters.get('map_file')
+        if resource:
+            # Include replacement and metadata changes without rereading
+            # hundreds of MB of pixel positions on each cache lookup.
+            stat = Path(resource).stat()
+            settings['map_file_stat'] = (
+                stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+            )
     mapping_type = distortion_pkg.Registry.distortion_registry.get(name)
     if name and (mapping_type is not None or
                  name.lower().removesuffix('_newton') not in distortion_pkg._builtin_modules):
@@ -1147,7 +1174,7 @@ def _sample_rmats(chi: float, omes: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(rx @ ry)
 
 
-def _clip_to_panel(detector, xy: np.ndarray) -> np.ndarray:
+def _clip_to_panel(detector: ExperimentDetector, xy: np.ndarray) -> np.ndarray:
     """Select xy coordinates inside the buffered detector area, in millimeters."""
     half_x = 0.5 * detector.pixels.columns * detector.pixels.size[1]
     half_y = 0.5 * detector.pixels.rows * detector.pixels.size[0]
@@ -1155,11 +1182,13 @@ def _clip_to_panel(detector, xy: np.ndarray) -> np.ndarray:
             detector.buffer is not None and detector.buffer.ndim == 2):
         rows, cols = detector.pixels.rows, detector.pixels.columns
         dy, dx = detector.pixels.size
-        with np.errstate(invalid='ignore'):
-            ij = np.round(np.column_stack(((half_y - xy[:, 1]) / dy - 0.5,
-                                          (half_x + xy[:, 0]) / dx - 0.5))).astype(int)
-        valid = ((ij >= 0) & (ij < [rows, cols])).all(axis=1)
-        valid[valid] = detector.buffer_mask[ij[valid, 0], ij[valid, 1]]
+        finite = np.isfinite(xy).all(axis=1)
+        x, y = xy[finite].T
+        i = np.round((half_y - y) / dy - 0.5).astype(int)
+        j = np.round((half_x + x) / dx - 0.5).astype(int)
+        inside = (i >= 0) & (i < rows) & (j >= 0) & (j < cols)
+        valid = np.zeros(len(xy), dtype=bool)
+        valid[np.flatnonzero(finite)[inside]] = detector.buffer_mask[i[inside], j[inside]]
         return valid
     buf_x, buf_y = detector.buffer if detector.buffer is not None else (0.0, 0.0)
     with np.errstate(invalid='ignore'):

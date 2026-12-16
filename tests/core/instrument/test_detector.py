@@ -3,6 +3,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import numpy as np
 from hexrd.core import constants as ct
+from hexrd.core.distortion.distortionabc import DistortionABC
 from hexrd.core.instrument.detector import (
     Detector,
     _fix_indices,
@@ -142,7 +143,7 @@ def physics_pkg():
 
 @pytest.fixture
 def mock_distortion_registry():
-    class RegisteredDistortion:
+    class RegisteredDistortion(DistortionABC):
         maptype = "registered"
         params = np.array([0.0])
 
@@ -410,13 +411,21 @@ def test_interpolate_nearest(base_detector):
     assert val_out[0] == 0.0
 
 
-def test_interpolate_bilinear(base_detector):
+def test_interpolate_bilinear(base_detector: ConcreteDetector) -> None:
     d = base_detector
     img = np.ones((d.rows, d.cols))
 
     xy = np.array([[0.0, 0.0]])
     val = d.interpolate_bilinear(xy, img)
     assert val[0] == 1.0
+
+    # The nearest pixel is valid, but one neighbor is a saturated gap.
+    d.panel_buffer = np.ones(d.shape, dtype=bool)
+    d.panel_buffer[2, 3] = False
+    img[2, 3] = 2**32 - 1
+    xy = d.pixelToCart([[2.1, 2.2], [1.1, 1.2]])
+    np.testing.assert_equal(d.interpolate_bilinear(xy, img), [np.nan, 1.0])
+    np.testing.assert_equal(d.interpolate_bilinear(xy, img, False), [0.0, 1.0])
 
 
 # --- Physics Calculations ---
@@ -461,13 +470,17 @@ def test_calc_physics_package_transmission(base_detector, physics_pkg):
 # --- Simulation ---
 
 
-def test_map_to_plane(base_detector):
+def test_map_to_plane(base_detector: ConcreteDetector) -> None:
     pts = np.array([[0.0, 0.0]])
     rmat_p = np.eye(3)
     tvec_p = np.array([0, 0, 0])
 
     res = base_detector.map_to_plane(pts, rmat_p, tvec_p)
     assert res.shape == (1, 2)
+    base_detector.tvec = np.array([0.0, 0.0, -100.0])
+    origin = np.array([2.0, 4.0, 20.0])
+    res = base_detector.map_to_plane(pts, rmat_p, [0.0, 0.0, -40.0], origin=origin)
+    np.testing.assert_allclose(res, [[1.0, 2.0]])
 
 
 # --- Utilities ---

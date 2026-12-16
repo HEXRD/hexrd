@@ -38,7 +38,8 @@ class PlanarDetector(Detector):
         if tvec_c is None:
             tvec_c = ct.zeros_3
         if apply_distortion and self.distortion is not None:
-            xy_data = self.distortion.apply(xy_data)
+            origin = self.diffraction_origins(rmat_s, tvec_s, tvec_c)
+            xy_data = self.apply_distortion(xy_data, origin=origin)
         rmat_b = make_beam_rmat(self.bvec, self.evec)
         angs, g_vec = xy_to_gvec(
             xy_data,
@@ -90,13 +91,32 @@ class PlanarDetector(Detector):
             beam_vec=self.bvec,
         )
         if apply_distortion and self.distortion is not None:
-            xy_det = self.distortion.apply_inverse(xy_det)
+            origin = self.diffraction_origins(rmat_s, tvec_s, tvec_c)
+            xy_det = self.apply_distortion(xy_det, inverse=True, origin=origin)
         return xy_det
 
     def cart_to_dvecs(self, xy_data):
-        npts = len(xy_data)
-        crds = np.hstack([xy_data, np.zeros((npts, 1))])
+        if (
+            self.distortion is not None
+            and self.distortion.requires_origin
+            and hasattr(self.distortion, 'positions_at')
+        ):
+            crds = self.distortion.positions_at(xy_data)
+        else:
+            npts = len(xy_data)
+            crds = np.hstack([xy_data, np.zeros((npts, 1))])
         return np.dot(crds, self.rmat.T) + self.tvec
+
+    @property
+    def _angle_pixel_coords(self) -> tuple[np.ndarray, np.ndarray] | None:
+        # Gradients and angles must reuse the same per-tile center projection.
+        if (
+            self.distortion is not None
+            and self.distortion.requires_origin
+            and hasattr(self.distortion, 'apply_to_pixel_centers')
+        ):
+            return None
+        return self.pixel_coords
 
     def pixel_angles(self, origin=ct.zeros_3, bvec: np.ndarray | None = None):
         if bvec is None:
@@ -104,7 +124,7 @@ class PlanarDetector(Detector):
 
         return _pixel_angles(
             origin,
-            self.pixel_coords,
+            self._angle_pixel_coords,
             self.distortion,
             self.rmat,
             self.tvec,
@@ -117,7 +137,7 @@ class PlanarDetector(Detector):
     def pixel_tth_gradient(self, origin=ct.zeros_3):
         return _pixel_tth_gradient(
             origin,
-            self.pixel_coords,
+            self._angle_pixel_coords,
             self.distortion,
             self.rmat,
             self.tvec,
@@ -130,7 +150,7 @@ class PlanarDetector(Detector):
     def pixel_eta_gradient(self, origin=ct.zeros_3):
         return _pixel_eta_gradient(
             origin,
-            self.pixel_coords,
+            self._angle_pixel_coords,
             self.distortion,
             self.rmat,
             self.tvec,
@@ -230,11 +250,18 @@ class PlanarDetector(Detector):
 def _pixel_angles(origin, pixel_coords, distortion, rmat, tvec, bvec, evec, rows, cols):
     assert len(origin) == 3, "origin must have 3 elements"
 
-    pix_i, pix_j = pixel_coords
-    xy = np.ascontiguousarray(np.vstack([pix_j.flatten(), pix_i.flatten()]).T)
-
-    if distortion is not None:
-        xy = distortion.apply(xy)
+    if pixel_coords is None:
+        origin_local = (np.asarray(origin) - tvec) @ rmat
+        xy = distortion.apply_to_pixel_centers(origin=origin_local)
+    else:
+        pix_i, pix_j = pixel_coords
+        xy = np.ascontiguousarray(np.vstack([pix_j.flatten(), pix_i.flatten()]).T)
+        if distortion is not None:
+            if distortion.requires_origin:
+                origin_local = (np.asarray(origin) - tvec) @ rmat
+                xy = distortion.apply(xy, origin=origin_local)
+            else:
+                xy = distortion.apply(xy)
     rmat_b = make_beam_rmat(bvec, evec)
     angs, g_vec = xy_to_gvec(
         xy, rmat, ct.identity_3x3, tvec, ct.zeros_3, origin, rmat_b=rmat_b

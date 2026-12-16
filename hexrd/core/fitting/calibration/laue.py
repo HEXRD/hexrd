@@ -222,6 +222,7 @@ class LaueCalibrator(AbstractGrainCalibrator):
                 eta_tol=eta_tol,
                 npdiv=npdiv,
                 quiet=True,
+                distortion=det.distortion,
             )
 
             reflInfoList = []
@@ -388,8 +389,12 @@ class LaueCalibrator(AbstractGrainCalibrator):
                     )
                     meas_xy[iRefl, :] = new_xy
                     if det.distortion is not None:
-                        meas_xy[iRefl, :] = det.distortion.apply_inverse(
-                            meas_xy[iRefl, :]
+                        meas_xy[iRefl, :] = det.apply_distortion(
+                            new_xy,
+                            inverse=True,
+                            origin=det.diffraction_origins(
+                                rmat_s, self.instr.tvec, tvec_c
+                            ),
                         )
                     meas_angs[iRefl, :] = com_angs
                 else:

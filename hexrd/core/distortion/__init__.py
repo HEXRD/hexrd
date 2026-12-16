@@ -6,7 +6,14 @@ from importlib import import_module
 
 # import all modules to generate registry
 from .registry import Registry
-_builtin_modules = ('identity', 'nyi', 'ge_41rt', 'dexela_2923', 'dexela_2923_quad')
+_builtin_modules = (
+    'identity',
+    'nyi',
+    'ge_41rt',
+    'dexela_2923',
+    'dexela_2923_quad',
+    'pixel_map_3d',
+)
 
 
 def _load_builtins():

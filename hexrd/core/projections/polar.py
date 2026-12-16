@@ -6,7 +6,6 @@ import numpy as np
 from hexrd.core import constants
 from hexrd.core.instrument.detector import _interpolate_bilinear_in_place
 from hexrd.core.material.crystallography import PlaneData
-from hexrd.core.utils.panel_buffer import panel_buffer_as_2d_array
 from hexrd.hed.xrdutil.utils import (
     _project_on_detector_cylinder,
     _project_on_detector_plane,
@@ -324,11 +323,6 @@ class PolarView:
         else:
             # Otherwise, we must generate it every time
             mapping = self._generate_coordinate_mapping()
-            # FIXME: this performs a bilinear interpolation
-            # each time. Maybe it doesn't matter that much
-            # since the interpolation is very fast now, but
-            # it'd be nice if we could figure out another
-            # way to do it.
             nan_mask = self._generate_nan_mask(mapping)
 
         return self._warp_image_from_coordinate_map(
@@ -383,12 +377,8 @@ class PolarView:
             valid_xys, rmats_s, on_plane = _project_on_detector(*args, **kwargs)
             xypts[on_plane, :] = valid_xys
 
-            _, on_panel = panel.clip_to_panel(xypts, buffer_edges=True)
-            on_panel_idx = np.where(on_panel)[0]
-            xy_clip = xypts[on_panel_idx]
-
-            bilinear_interp_dict = panel._generate_bilinear_interp_dict(
-                xy_clip,
+            on_panel_idx, bilinear_interp_dict = panel._bilinear_samples(
+                xypts, mask_border_pixels=True
             )
 
             mapping[detector_id] = {
@@ -403,38 +393,11 @@ class PolarView:
         self,
         coordinate_map: dict[str, PanelCoordinateMapping],
     ) -> np.ndarray:
-        """Generate the nan mask
-
-        This saves time during repeated calls to warp_image(),
-        since the nan mask should stay the same and not change.
-        """
-        mapping = coordinate_map
-        # Generate the nan mask that we will use
-        nan_mask = np.ones(self.shape, dtype=bool).flatten()
-        for detector_id, panel in self.detectors.items():
-            on_panel_idx = mapping[detector_id]['on_panel_idx']
-            xypts = mapping[detector_id]['xypts']
-            interp_dict = mapping[detector_id]['bilinear_interp_dict']
-
-            # To reproduce old behavior, perform a bilinear
-            # interpolation so that if any point has neighboring
-            # pixels that are nan, that point will also be excluded.
-            dummy_img = np.zeros(panel.shape)
-            buffer = panel_buffer_as_2d_array(panel)
-            dummy_img[~buffer] = np.nan
-
-            output = np.full(len(xypts), np.nan)
-            output[on_panel_idx] = 0
-            _interpolate_bilinear_in_place(
-                dummy_img,
-                **interp_dict,
-                on_panel_idx=on_panel_idx,
-                output_img=output,
-            )
-
-            nan_mask[~np.isnan(output)] = False
-
-        return nan_mask.reshape(self.shape)
+        """Exclude output bins with no unbuffered interpolation footprint."""
+        nan_mask = np.ones(self.shape, dtype=bool)
+        for mapping in coordinate_map.values():
+            nan_mask.flat[mapping['on_panel_idx']] = False
+        return nan_mask
 
     def _warp_image_from_coordinate_map(
         self,

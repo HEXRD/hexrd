@@ -833,6 +833,9 @@ def test_eta_omega_angles_and_corrections_use_sample_origin() -> None:
     actual = _panel_pixel_angles(detector, instrument.beam_vector, origin)
     np.testing.assert_allclose(actual, (tth.ravel(), eta.ravel()), atol=1e-12, rtol=0)
     np.testing.assert_allclose(max_tth(instrument), tth.max())
+    panel.panel_buffer = tth < tth.max()
+    np.testing.assert_allclose(max_tth(instrument), tth[panel.panel_buffer].max())
+    panel.panel_buffer = None
     np.testing.assert_allclose(
         panel.lorentz_factor(origin=origin), crystallography.lorentz_factor(tth)
     )
@@ -884,6 +887,16 @@ def test_geometry_cache_invalidates_inputs(tmp_path, monkeypatch):
     experiment.oscillation_stage.translation[2] = 500
     _cached_panel_bin_data(experiment, 'p', ranges + 0.01, edges)
     assert len(calls) == 4
+    # Replacing a resource at the same path must invalidate geometry too.
+    resource = tmp_path / 'map.npz'
+    resource.write_bytes(b'first resource')
+    detector.distortion.function_name = 'pixel_map_3d'
+    detector.distortion.parameters = {'map_file': str(resource)}
+    _cached_panel_bin_data(experiment, 'p', ranges, edges)
+    assert len(calls) == 5
+    resource.write_bytes(b'regenerated resource')
+    _cached_panel_bin_data(experiment, 'p', ranges, edges)
+    assert len(calls) == 6
 
 
 @pytest.mark.parametrize('unsorted', [False, True])

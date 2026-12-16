@@ -31,7 +31,7 @@ Created on Fri Dec  9 13:05:27 2016
 @author: bernier2
 """
 from collections.abc import Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import copy
 import logging
 from collections import defaultdict
@@ -88,7 +88,12 @@ from hexrd.core.valunits import valWUnit
 from hexrd.powder.wppf import LeBail
 
 from .cylindrical_detector import CylindricalDetector
-from .detector import beam_energy_DFLT, Detector, max_workers_DFLT
+from .detector import (
+    beam_energy_DFLT,
+    Detector,
+    max_workers_DFLT,
+    _interpolate_bilinear,
+)
 from .planar_detector import PlanarDetector
 
 from skimage.draw import polygon
@@ -422,10 +427,11 @@ def max_tth(instr):
     """
     tth_max = 0.0
     for det in instr.detectors.values():
-        ptth, peta = det.pixel_angles(origin=instr.tvec)
-        finite = ptth[np.isfinite(ptth)]
-        if finite.size:
-            tth_max = max(np.max(finite), tth_max)
+        ptth, _ = det.pixel_angles(origin=instr.tvec)
+        valid = np.isfinite(ptth)
+        if det.panel_buffer is not None:
+            valid &= panel_buffer_as_2d_array(det)
+        tth_max = np.max(ptth, where=valid, initial=tth_max)
     return tth_max
 
 
@@ -548,7 +554,7 @@ class PixelConfig(TypedDict):
 
 class DistortionConfig(TypedDict):
     function_name: str
-    parameters: Sequence[float] | NDArray[np.float64]
+    parameters: Sequence[float] | NDArray[np.float64] | Mapping[str, object]
 
 
 class DetectorLayerConfig(TypedDict, total=False):
@@ -604,7 +610,9 @@ class HEDMInstrument(object):
 
     def __init__(
         self,
-        instrument_config: InstrumentConfig | h5py.File | h5py.Group | None = None,
+        instrument_config: (
+            InstrumentConfig | h5py.File | h5py.Group | str | Path | None
+        ) = None,
         image_series: object | None = None,
         eta_vector: Sequence[float] | NDArray[np.float64] | None = None,
         instrument_name: str | None = None,
@@ -612,6 +620,7 @@ class HEDMInstrument(object):
         max_workers: int | None = max_workers_DFLT,
         physics_package: object | None = None,
         active_beam_name: str | None = None,
+        config_dir: str | Path | None = None,
     ) -> None:
         self._id = instrument_name_DFLT
 
@@ -630,19 +639,34 @@ class HEDMInstrument(object):
         self._chi = chi_DFLT
         self._detectors: dict[str, PlanarDetector | CylindricalDetector] = {}
 
-        if instrument_config is not None:
+        # Normalize both owned files and caller-owned groups while the file
+        # remains open. Only handles opened here belong to the ExitStack.
+        with ExitStack() as stack:
+            if isinstance(instrument_config, (str, Path)):
+                config_path = Path(instrument_config).expanduser().absolute()
+                if config_dir is None:
+                    config_dir = config_path.parent
+                if h5py.is_hdf5(config_path):
+                    instrument_config = stack.enter_context(h5py.File(config_path, 'r'))
+                else:
+                    with config_path.open() as stream:
+                        instrument_config = yaml.safe_load(stream)
             if isinstance(instrument_config, h5py.File):
                 instrument_config = instrument_config['instrument']
             if isinstance(instrument_config, h5py.Group):
+                if config_dir is None:
+                    config_dir = Path(instrument_config.file.filename).absolute().parent
                 if active_beam_name is None:
                     self._active_beam_name = instrument_config.attrs.get('active_beam')
                 tmp: dict[str, object] = {}
                 unwrap_h5_to_dict(instrument_config, tmp)
                 instrument_config = cast(InstrumentConfig, tmp)
-            elif not isinstance(instrument_config, dict):
+        if instrument_config is not None:
+            if not isinstance(instrument_config, dict):
                 raise RuntimeError(
-                    "instrument_config must be an HDF5 file, instrument group, "
-                    "or dictionary. You gave a %s" % type(instrument_config)
+                    "instrument_config must be a file path, HDF5 file, "
+                    "instrument group, or dictionary. "
+                    f"You gave a {type(instrument_config)}"
                 )
             assert instrument_config is not None
             if instrument_name is None:
@@ -741,6 +765,13 @@ class HEDMInstrument(object):
                         try:
                             func_name = distortion_cfg['function_name']
                             dparams = distortion_cfg['parameters']
+                            if func_name == 'pixel_map_3d' and config_dir is not None:
+                                dparams = dict(dparams)
+                                resource = dparams.get('map_file')
+                                if resource:
+                                    dparams['map_file'] = str(
+                                        Path(config_dir) / Path(resource).expanduser()
+                                    )
                             distortion = distortion_pkg.get_mapping(func_name, dparams)
                         except KeyError:
                             raise RuntimeError("problem with distortion specification")
@@ -1096,6 +1127,13 @@ class HEDMInstrument(object):
 
         # handle output file if requested
         if file is not None:
+            filename = file.filename if isinstance(file, h5py.File) else file
+            directory = Path(filename).absolute().parent
+            for det_name, config in det_dict.items():
+                distortion = config.get('distortion')
+                if distortion and distortion['function_name'] == 'pixel_map_3d':
+                    mapping = self.detectors[det_name].distortion
+                    distortion['parameters'] = mapping.export_parameters(directory)
             if style.lower() == 'yaml':
                 with open(file, 'w') as f:
                     yaml.dump(par_dict, stream=f, Dumper=NumpyToNativeDumper)
@@ -1111,7 +1149,7 @@ class HEDMInstrument(object):
                         instr_grp.attrs['active_beam'] = self.active_beam_name
 
                 # hdf5
-                if isinstance(file, str):
+                if isinstance(file, (str, Path)):
                     with h5py.File(file, 'w') as f:
                         _write_group(f)
                 elif isinstance(file, h5py.File):
@@ -2038,6 +2076,9 @@ class HEDMInstrument(object):
                 # zero out pixels excluded by the panel buffer so they
                 # cannot register as signal or contribute to intensities
                 valid_pixels = panel_buffer[ijs[0], ijs[1]]
+                # Missing intersections become sentinel indices, then get
+                # clipped above. They must not sample the detector corner.
+                valid_pixels &= np.isfinite(xy_eval).all(axis=0)
                 patch_data_raw[:, ~valid_pixels] = 0
 
                 contains_signal = np.any(patch_data_raw[:, valid_pixels] > threshold)
@@ -2260,6 +2301,7 @@ class HEDMInstrument(object):
             rmat_c=rMat_c,
             tvec_c=tvec_c,
             npdiv=npdiv,
+            distortion=panel.distortion,
         )
         return patches
 
@@ -2289,7 +2331,10 @@ class HEDMInstrument(object):
         )
 
         if panel.distortion is not None:
-            meas_xy = panel.distortion.apply_inverse(np.atleast_2d(meas_xy)).flatten()
+            origin = panel.diffraction_origins(rMat_s, self.tvec, tVec_c)
+            meas_xy = panel.apply_distortion(
+                np.atleast_2d(meas_xy), inverse=True, origin=origin
+            ).flatten()
         return meas_xy
 
     def update_memoization_sizes(self):
@@ -2743,6 +2788,7 @@ def _extract_detector_line_positions(
         delta_tth=tth_tol,
         delta_eta=eta_tol,
         eta_list=eta_centers,
+        tvec_s=np.asarray(instr_cfg['oscillation_stage']['translation']),
         tth_distortion=tth_distr_cls,
     )
 
@@ -2857,11 +2903,14 @@ def _extract_ring_line_positions(
     patches = xrdutil.make_reflection_patches(
         instr_cfg,
         angs,
-        panel.angularPixelSize(xys),
+        panel.angularPixelSize(
+            xys, tVec_s=np.asarray(instr_cfg['oscillation_stage']['translation'])
+        ),
         tth_tol=tth_tol,
         eta_tol=eta_tol,
         npdiv=npdiv,
         quiet=True,
+        distortion=panel.distortion,
     )
 
     # loop over patches
@@ -2883,9 +2932,13 @@ def _extract_ring_line_positions(
         # need to reshape eval pts for interpolation
         xy_eval = np.vstack([xys_eval[0].flatten(), xys_eval[1].flatten()]).T
 
-        _, on_panel = panel.clip_to_panel(xy_eval)
-
-        if np.any(~on_panel):
+        if do_interpolation:
+            # Skip incomplete patches before fitting and reuse the weights
+            # across frames. A buffered neighbor invalidates the whole sample.
+            indices, interp = panel._bilinear_samples(xy_eval)
+            if len(indices) != len(xy_eval):
+                continue
+        elif not panel.clip_to_panel(xy_eval)[1].all():
             continue
 
         if collapse_tth:
@@ -2911,13 +2964,8 @@ def _extract_ring_line_positions(
             # catch interpolation type
             image = images[j_p]
             if do_interpolation:
-                p_img = (
-                    panel.interpolate_bilinear(
-                        xy_eval,
-                        image,
-                    ).reshape(prows, pcols)
-                    * area_fac
-                )
+                p_img = _interpolate_bilinear(image, **interp).reshape(prows, pcols)
+                p_img *= area_fac
             else:
                 p_img = image[ijs[0], ijs[1]] * area_fac
 

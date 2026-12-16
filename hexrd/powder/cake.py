@@ -15,7 +15,6 @@ from scipy.sparse import csr_matrix
 
 from hexrd.core.instrument import HEDMInstrument
 from hexrd.core.projections.polar import PolarView
-from hexrd.core.utils.panel_buffer import panel_buffer_as_2d_array
 
 # Saved matrix format and compression settings
 FORMAT = 'HEXRD cake matrix'
@@ -256,7 +255,6 @@ def _csr_chunk(
     view: PolarView,
     eta_rows: slice,
     columns: Mapping[str, tuple[int, int]],
-    valid_pixels: Mapping[str, np.ndarray],
     used_pixels: Mapping[str, np.ndarray],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Return the columns, weights, and row counts for a slice of eta rows"""
@@ -275,18 +273,13 @@ def _csr_chunk(
             ]
         )
 
-        # Exclude all four weights if any source pixel is buffered
-        keep = valid_pixels[name].ravel()[panel_sources].all(axis=1)
-        panel_sources = panel_sources[keep]
         used_pixels[name][panel_sources.ravel()] = True
 
         start, stride = columns[name]
         i, j = np.divmod(panel_sources, panel.cols)
-        rows.append(mapping[name]['on_panel_idx'][keep])
+        rows.append(mapping[name]['on_panel_idx'])
         sources.append(start + i * stride + j)
-        weights.append(
-            np.column_stack([interp[k] for k in ('cc', 'fc', 'cf', 'ff')])[keep]
-        )
+        weights.append(np.column_stack([interp[k] for k in ('cc', 'fc', 'cf', 'ff')]))
 
     rows = np.concatenate(rows)
     order = np.argsort(rows, kind='stable')
@@ -351,7 +344,6 @@ def export_cake_matrix(
     input_size = int(np.prod(input_shape))
     index_dtype = np.int32 if max(input_size, output_size) < 2**31 else np.int64
 
-    valid = {name: panel_buffer_as_2d_array(p) for name, p in panels.items()}
     used = {name: np.zeros(p.rows * p.cols, dtype=bool) for name, p in panels.items()}
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -381,7 +373,7 @@ def export_cake_matrix(
             for first in range(0, view.neta, eta_chunk_rows):
                 last = min(first + eta_chunk_rows, view.neta)
                 sources, weights, counts = _csr_chunk(
-                    view, slice(first, last), columns, valid, used
+                    view, slice(first, last), columns, used
                 )
 
                 nnz = len(data)

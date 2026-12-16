@@ -16,10 +16,10 @@ def panel_buffer_as_2d_array(panel: Detector) -> np.ndarray:
     # Take whatever the panel buffer is and convert it to a 2D array
     if panel.panel_buffer is None:
         # Just make a panel buffer with all True values
-        return np.ones(panel.shape, dtype=bool)
+        panel_buffer = np.ones(panel.shape, dtype=bool)
     elif isinstance(panel.panel_buffer, str):
-        # Load the known panel buffer and return
-        return panel_buffer_from_str(panel.panel_buffer, panel)
+        # Load the known panel buffer
+        panel_buffer = panel_buffer_from_str(panel.panel_buffer, panel)
     elif panel.panel_buffer.shape == (2,):
         # The two floats are specifying the borders in mm for x and y.
         # Convert to pixel borders. Swap x and y so we have i, j in pixels.
@@ -39,12 +39,16 @@ def panel_buffer_as_2d_array(panel: Detector) -> np.ndarray:
             borders[0] : panel.shape[0] - borders[0],
             borders[1] : panel.shape[1] - borders[1],
         ] = True
-        return panel_buffer
     elif panel.panel_buffer.ndim == 2:
         # Callers use boolean mask operations, including inversion with ~
-        return np.asarray(panel.panel_buffer, dtype=bool)
+        panel_buffer = np.asarray(panel.panel_buffer, dtype=bool)
+    else:
+        raise NotImplementedError(panel.panel_buffer.ndim)
 
-    raise NotImplementedError(panel.panel_buffer.ndim)
+    distortion = getattr(panel, 'distortion', None)
+    if distortion is not None and distortion.valid_pixels is not None:
+        panel_buffer = panel_buffer & distortion.valid_pixels
+    return panel_buffer
 
 
 def panel_buffer_from_str(name: str, panel: Detector) -> np.ndarray:

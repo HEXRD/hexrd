@@ -291,7 +291,9 @@ def objFuncFitGrain(
         # distortion handling
         if panel.distortion is not None:
             meas_omes = meas_xyo[:, 2]
-            xy_unwarped = panel.distortion.apply(meas_xyo[:, :2])
+            rmat_s_meas = xfcapi.make_sample_rmat(chi, meas_omes)
+            origins = panel.diffraction_origins(rmat_s_meas, tVec_s, tVec_c)
+            xy_unwarped = panel.apply_distortion(meas_xyo[:, :2], origin=origins)
             meas_xyo = np.vstack([xy_unwarped.T, meas_omes]).T
 
         # append to meas_omes

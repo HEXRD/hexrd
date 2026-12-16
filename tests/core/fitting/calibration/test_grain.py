@@ -2,6 +2,8 @@ import pytest
 from unittest.mock import MagicMock, patch
 import numpy as np
 
+from hexrd.core.distortion import get_mapping
+from hexrd.core.instrument import PlanarDetector
 from hexrd.hedm.fitting.calibration.grain import (
     GrainCalibrator,
     sxcal_obj_func,
@@ -226,9 +228,15 @@ def test_sxcal_obj_func_infeasible_warning(
 def test_sxcal_obj_func_with_distortion(
     mock_mutil, mock_xrd, mock_gutil, mock_xfc, mock_instr
 ):
-    distortion_mock = MagicMock()
-    distortion_mock.apply.side_effect = lambda xy: xy + 1.0
-    mock_instr.detectors['det1'].distortion = distortion_mock
+    distortion = get_mapping('Dexela_2923_quad', [0, 1, 0, 0, 0, 1])
+    distortion.apply = MagicMock(side_effect=lambda xy: xy + 1.0)
+    mock_instr.detectors['det1'] = PlanarDetector(
+        rows=2,
+        cols=2,
+        tvec=np.zeros(3),
+        distortion=distortion,
+    )
+    mock_xfc.make_sample_rmat.return_value = np.eye(3)
 
     mock_xfc.make_rmat_of_expmap.return_value = np.eye(3)
     mock_mutil.vecMVToSymm.return_value = np.eye(3)
@@ -253,7 +261,5 @@ def test_sxcal_obj_func_with_distortion(
             sim_only=False,
         )
 
-    distortion_mock.apply.assert_called()
-    np.testing.assert_array_equal(
-        distortion_mock.apply.call_args[0][0], [[10, 10]]
-    )
+    distortion.apply.assert_called()
+    np.testing.assert_array_equal(distortion.apply.call_args[0][0], [[10, 10]])

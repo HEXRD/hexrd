@@ -332,6 +332,18 @@ def xy_to_gvec(
     # implemented
     assert not output_ref, 'output_ref not implemented'
 
+    if distortion is not None and distortion.requires_origin:
+        tvec_s_flat = np.asarray(tvec_s).reshape(3)
+        tvec_c_flat = np.asarray(tvec_c).reshape(3)
+        if np.asarray(rmat_s).ndim == 2:
+            origin_lab = tvec_s_flat + rmat_s @ tvec_c_flat
+        else:
+            origin_lab = tvec_s_flat + np.einsum('nij,j->ni', rmat_s, tvec_c_flat)
+        origin_local = (np.asarray(origin_lab) - np.asarray(tvec_d).reshape(3)) @ rmat_d
+        # Resource-backed maps use raw -> ideal before angle conversion.
+        xy_d = distortion.apply(xy_d, origin=origin_local)
+        distortion = None
+
     if distortion is not None:
         xy_d = distortion.apply_inverse(xy_d)
 
