@@ -3,6 +3,19 @@
 `pixel_map_3d` stores physical pixel centers in a planar detector's local
 frame. Refining the detector pose moves all tiles together.
 
+## Build a mapped instrument
+
+The calibrated tiles must cover the nominal panel exactly, without overlap.
+
+```bash
+python scripts/build_pixel_map.py nominal.hexrd composite.hexrd \
+  --map map.npz --instrument mapped.hexrd
+```
+
+The exporter checks every pixel against a grid of tile corners. If the
+error exceeds `1e-8` mm, reduce `--node-stride`. A stride of 1 keeps every
+center. Use `--distortions-from` to import static corrections from matching tiles.
+
 ## Use the map
 
 ```python
