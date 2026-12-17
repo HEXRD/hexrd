@@ -68,16 +68,23 @@ def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple |
     height = int(shape[0])
     edges = np.arange(height + 1, dtype=np.min_scalar_type(height))
     panel_rows = edges[:-1] if roi is None else edges[:-1][roi[0]]
-    table_bytes = len(edges) * np.dtype(np.intp).itemsize
+    # Store offsets within a frame. Only the file position needs the full index width.
+    offset_dtype = np.min_scalar_type(int((bounds[:, 1] - bounds[:, 0]).max(initial=0)))
+    table_bytes = len(edges) * offset_dtype.itemsize
+    use_windows = (sparse and roi is None and isinstance(source._fname, (str, os.PathLike))
+                   and _supports_csr(dtype) and indices.dtype.kind in 'iu')
+    # HDF5 gets half the budget. Keep at least a quarter of the remainder for spots.
+    row_budget = budget * 3 // 8 if use_windows else budget // 2
+    tables = min(len(source), row_budget // table_bytes)
 
-    @lru_cache(maxsize=budget // 2 // table_bytes)
+    @lru_cache(maxsize=tables)
     def offsets(start: int, stop: int) -> np.ndarray | None:
         rows = indices[start:stop, 0]
         if rows.dtype.kind not in 'iu' or np.any(rows[1:] < rows[:-1]):
             return None
         if rows.size and (rows[0] < 0 or rows[-1] >= height):
             return None
-        return start + np.searchsorted(rows, edges)
+        return np.searchsorted(rows, edges).astype(offset_dtype)
 
     def read(start: int, stop: int) -> Frame:
         row, col = indices[start:stop].T
@@ -94,7 +101,8 @@ def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple |
             return read(start, start)
         table = offsets(start, stop)
         if table is not None:
-            lo, hi = table[rows.min()], table[rows.max() + 1]
+            lo = start + int(table[rows.min()])
+            hi = start + int(table[rows.max() + 1])
             if hi - lo < stop - start:
                 patch = read(lo, hi)
                 # SciPy can reorder duplicate sums when sorting the whole frame.
@@ -105,10 +113,7 @@ def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple |
     def sample(i: int, pixels: tuple) -> Frame:
         return _sample(prepare(frame(i, pixels), not pixels), pixels, not sparse)
 
-    # Reserve space for HDF5 chunks and one row-offset table per frame.
-    available = max(0, budget // 2 - len(source) * table_bytes)
-    if (not sparse or roi or not isinstance(source._fname, (str, os.PathLike))
-            or not _supports_csr(dtype) or indices.dtype.kind not in 'iu'):
+    if not use_windows:
         return sample
 
     def crop(i: int, rows: slice, cols: slice) -> np.ndarray:
@@ -116,11 +121,11 @@ def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple |
         table = offsets(start, stop)
         if table is not None:
             pointers = table[rows.start:rows.stop + 1]
-            lo, hi = pointers[0], pointers[-1]
+            lo, hi = start + int(pointers[0]), start + int(pointers[-1])
             columns = indices[lo:hi, 1]
             if not columns.size or (columns.min() >= 0 and columns.max() < shape[1]):
                 strip = csr_array(
-                    (values[lo:hi, 0], columns, pointers - lo),
+                    (values[lo:hi, 0], columns, pointers - pointers[0]),
                     shape=(rows.stop - rows.start, shape[1]), dtype=dtype,
                 )
                 strip.sum_duplicates()
@@ -128,6 +133,7 @@ def _fch5_reader(source: FrameCacheImageSeriesAdapter, budget: int, roi: tuple |
                     return strip[:, cols].toarray()
         return _dense(prepare(read(start, stop), False)[rows, cols])
 
+    available = budget // 2 - tables * table_bytes
     return _spot_windows(sample, crop, shape, dtype.itemsize, available)
 
 
@@ -444,6 +450,13 @@ def _share_foreground(reader: LazyImages, threshold: float, budget: int, visits:
                     logger.info('FCH5 foreground too large for sharing; keeping on-demand reads')
                     return
                 frames.append((ids, values))
+            if first == 0 and workers < len(bounds):
+                # Estimate how many pixels a single parent must receive per batch.
+                hits = sum(ids.size - 1 for ids, _ in frames)  # Exclude each search sentinel.
+                if hits > prod(shape):
+                    logger.info('Dense FCH5 foreground (%d pixels in %d frames); keeping on-demand reads',
+                                hits, workers)
+                    return
     reader._foreground = _Foreground(threshold, shape, frames)
     reader._budget = (budget - used) // reader._cache_workers
     logger.info('Sharing FCH5 foreground for %d frames (%.0f MiB)', len(frames), used / 1024**2)

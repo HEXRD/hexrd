@@ -17,7 +17,7 @@ from hexrd.core import constants, experiment, imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
 from hexrd.core.imageseries.omega import OmegaImageSeries
 from hexrd.hedm import fitgrains
-from hexrd.hedm._images import lazy_images, share_fit_frames
+from hexrd.hedm._images import _share_foreground, lazy_images, share_fit_frames
 from hexrd.hedm.experiment import _AdapterImageSeries, FitGrains
 
 T = TypeVar('T')
@@ -138,13 +138,13 @@ def hdf5_reads(monkeypatch: pytest.MonkeyPatch) -> dict[str, list]:
     return reads
 
 
-@pytest.mark.parametrize('budget', [0, 80])
-def test_fch5_bounds_disk_reads_and_row_cache(cache_file: Path, hdf5_reads: dict, budget: int) -> None:
+@pytest.mark.parametrize('budget, reads', [(0, 3), (10, 2), (80, 1)])
+def test_fch5_bounds_disk_reads_and_row_cache(cache_file: Path, hdf5_reads: dict, budget: int, reads: int) -> None:
     lazy = lazy_images(imageseries.open(str(cache_file), 'frame-cache', style='fch5'), budget)
     assert not hdf5_reads['/indices'] and not hdf5_reads['/data']
-    for index in (0, 0, 1, 0):  # One row table fits in 80 bytes. Frame 1 evicts frame 0.
+    for index in (0, 0, 1, 0):  # Five one-byte row offsets per frame.
         assert lazy.get_region(index, ((0, 1), (2, 3))).item() == (0 if index == 1 else 5)
-    assert hdf5_reads['/indices'].count((slice(0, 21), 0)) == (2 if budget else 3)
+    assert hdf5_reads['/indices'].count((slice(0, 21), 0)) == reads
     assert hdf5_reads['/data'] == [(slice(0, 1), 0)] * 2 + [(slice(21, 24), 0), (slice(0, 1), 0)]
 
 
@@ -269,6 +269,39 @@ def test_fch5_reuses_only_contained_spots(tmp_path: Path, hdf5_reads: dict) -> N
         assert len(hdf5_reads['/data']) == reads
     restored = worker_copy(reader)
     np.testing.assert_array_equal(restored[frame, rr, cc], frames[frame, rr, cc])
+
+
+def test_fch5_window_with_large_file_offsets_and_tight_budget(tmp_path: Path, hdf5_reads: dict) -> None:
+    path = tmp_path / 'large.fch5'
+    start = 2**32 + 1
+    with h5py.File(path, 'w') as f:
+        f.attrs['HEXRD_FRAMECACHE_VERSION'] = 1
+        f['shape'], f['nframes'], f['dtype'] = (2048, 4), 3, b'uint16'
+        f['metadata/omega'], f['frame_ids'] = OMEGA, [0, 0, start, start + 2, 0, 0]
+        f.create_dataset('indices', (start + 2, 2), chunks=(16, 2), dtype='u2')[start:] = [[0, 0], [8, 2]]
+        f.create_dataset('data', (start + 2, 1), chunks=(16, 1), dtype='u2')[start:] = [[7], [9]]
+    panel = _AdapterImageSeries('p', str(path), 'frame-cache', {'style': 'fch5'})
+    # Half the budget fits exactly two row tables. A spot must still fit.
+    reader = lazy_images(panel, 4 * 2049)
+    assert reader[1, 8, 2] == 9
+    for _ in range(2):
+        assert reader[1, np.array([[8]]), np.array([[2]])].item() == 9
+    assert hdf5_reads['/data'] == [(slice(start + 1, start + 2), 0)] * 2
+    assert hdf5_reads['/indices'].count((slice(start, start + 2), 0)) == 1
+
+
+@pytest.mark.skipif(constants.mp_context.get_start_method() != 'fork', reason='shared fit uses fork')
+def test_dense_foreground_stops_after_first_batch(tmp_path: Path) -> None:
+    frames = np.arange(3 * 256, dtype='u2').reshape(3, 16, 16)
+    reader = lazy_images(detector_series(tmp_path, 'fch5', frames), 32768, workers=2)
+    with patch.object(ProcessPoolExecutor, 'map', autospec=True, side_effect=ProcessPoolExecutor.map) as batches:
+        _share_foreground(reader, threshold=0, budget=65536, visits=48)
+        batches.assert_called_once()
+    assert reader._foreground is None
+    np.testing.assert_array_equal(reader[2, *np.indices(reader.shape)], frames[2], strict=True)
+    # Exactly one frame of hits in the first batch still qualifies for sharing.
+    _share_foreground(reader, threshold=255, budget=65536, visits=48)
+    assert reader._foreground is not None
 
 
 def test_energy_file_preserves_lazy_npz_reads(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
