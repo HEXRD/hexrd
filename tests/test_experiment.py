@@ -513,6 +513,31 @@ def test_experiment_parses_synthetic_config(synthetic_config):
     assert fo.clustering.completeness == 0.5
 
 
+def test_fit_grains_eta_mask_overrides_find_orientations(
+    synthetic_config: Path,
+) -> None:
+    from dataclasses import replace
+
+    documents = list(yaml.safe_load_all(synthetic_config.read_text()))
+    documents[0]['find_orientations']['eta'] = {'mask': 10}
+
+    def load(fit_grains: dict) -> HedmExperiment:
+        documents[0]['fit_grains'] = fit_grains
+        synthetic_config.write_text(yaml.safe_dump_all(documents))
+        return HedmExperiment(str(synthetic_config))
+
+    # Without its own eta mask, fit-grains uses the find-orientations one
+    exp = load({})
+    assert np.allclose(np.degrees(exp.eta_ranges), [[-80, 80], [100, 260]])
+
+    exp = load({'eta_mask': 2})
+    assert np.allclose(np.degrees(exp.eta_ranges), [[-88, 88], [92, 268]])
+    # It also overrides find-orientations settings assigned in code
+    exp.find_orientations = replace(exp.find_orientations,
+                                    eta=Eta.from_dict({'mask': 20}))
+    assert np.allclose(np.degrees(exp.eta_ranges), [[-88, 88], [92, 268]])
+
+
 def test_experiment_study_overlay(synthetic_config):
     base = HedmExperiment(str(synthetic_config))
     assert len(base.studies) == 1
