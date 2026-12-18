@@ -280,9 +280,8 @@ def test_fch5_window_with_large_file_offsets_and_tight_budget(tmp_path: Path, hd
         f['metadata/omega'], f['frame_ids'] = OMEGA, [0, 0, start, start + 2, 0, 0]
         f.create_dataset('indices', (start + 2, 2), chunks=(16, 2), dtype='u2')[start:] = [[0, 0], [8, 2]]
         f.create_dataset('data', (start + 2, 1), chunks=(16, 1), dtype='u2')[start:] = [[7], [9]]
-    panel = _AdapterImageSeries('p', str(path), 'frame-cache', {'style': 'fch5'})
     # Half the budget fits exactly two row tables. A spot must still fit.
-    reader = lazy_images(panel, 4 * 2049)
+    reader = lazy_images(_AdapterImageSeries('p', str(path), 'frame-cache', {'style': 'fch5'}), 4 * 2049)
     assert reader[1, 8, 2] == 9
     for _ in range(2):
         assert reader[1, np.array([[8]]), np.array([[2]])].item() == 9
@@ -382,20 +381,18 @@ def test_single_grain_reuses_npz_across_passes(tmp_path: Path, mode: str) -> Non
     source = detector_series(tmp_path, 'npz', PIXELS)
     config = FitGrains.from_dict(dict(image_cache=dict(mode=mode, max_size_mb=0),
                                      threshold=5, tolerance=dict(omega=[3, 3])), str)
-    angles = np.radians([[0, 0, .5]])
-    predict = Mock(return_value={'p': (None, None, [angles, angles])})
+    instrument = fitgrains.instrument.HEDMInstrument()
+    predictions = {'p': (None, None, [np.radians([[0, 0, .5]])] * 2)}
     scan = SimpleNamespace(image_series={'p': OmegaImageSeries(source)}, max_workers=1,
-                           fit_grains=config, instrument=SimpleNamespace(simulate_rotation_series=predict),
-                           eta_ranges=[], analysis_dir=tmp_path)
-    material = SimpleNamespace(_material=SimpleNamespace(planeData=None))
+                           fit_grains=config, instrument=instrument, eta_ranges=[], analysis_dir=tmp_path)
 
     def sample(_grain: np.ndarray) -> np.ndarray:
         index = fitgrains.paramMP['imgser_dict']['p']._adapter._foreground
         return index.sample([0, 0], tuple(np.indices(source.shape)))
 
-    with patch.object(fitgrains.instrument, 'HEDMInstrument', SimpleNamespace), \
+    with patch.object(instrument, 'simulate_rotation_series', return_value=predictions), \
             patch.object(fitgrains, 'fit_grain_FF_reduced', sample):
-        result, = fitgrains.fit_grains(scan, np.zeros((1, 15)), material)
+        result, = fitgrains.fit_grains(scan, np.zeros((1, 15)), Mock())
     np.testing.assert_array_equal(result, np.where(PIXELS[[0, 0]] > 5, PIXELS[[0, 0]], 0))
 
 
@@ -405,12 +402,10 @@ def test_single_grain_reuses_npz_across_passes(tmp_path: Path, mode: str) -> Non
 def test_npz_foreground_preserves_raw_pixels(
     tmp_path: Path, fmt: str, budget: int, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    if fmt == 'npz' and not budget:  # Odd-length uint16 weights precede the next frame's uint32 IDs.
-        frames = np.zeros((3, 256, 256), dtype=np.uint16)
-        frames[0, 1, 1:4] = [5, 6, 8]
-    else:
-        frames = np.zeros((3, 16, 16))
-        frames[0, 1, 1:4] = [5, 6, np.nan]
+    # Test both uint32 IDs after uint16 weights and float64 weights after uint16 IDs.
+    wide = fmt == 'npz' and not budget
+    frames = np.zeros((3, 256, 256), dtype='u2') if wide else np.zeros((3, 16, 16))
+    frames[0, 1, 1:4] = [5, 6, 8 if wide else np.nan]
     frames[2, -1, -1] = 7
     panel = detector_series(tmp_path, 'npz' if fmt == 'roi' else fmt, frames)
     panels, raw = {'p': panel}, {'p': frames}
@@ -436,17 +431,17 @@ def test_npz_foreground_preserves_raw_pixels(
         np.testing.assert_array_equal(images['p'][0], frames[0])
     with patch.object(experiment, '_npz_pixels', wraps=experiment._npz_pixels) as read:
         share_fit_frames(fit, grains, budget)
-        for name, omega in images.items():
-            if fmt != 'roi':
-                stored = omega._adapter._foreground.frames
-                for ids, weights in stored() if callable(stored) else stored:
-                    assert ids.flags.aligned and weights.flags.aligned
-            pixels = tuple(np.indices(omega.shape))
-            values = raw[name]
-            expected = np.where((values > 5) | ~np.isfinite(values), values, 0)
-            for _ in range(2):
-                sampled = worker_copy(omega._adapter._foreground).sample([0, 1, 2], pixels)
+        indices = {name: omega._adapter._foreground for name, omega in images.items()}
+        for _ in range(2):
+            views = worker_copy(indices)
+            for name, view in views.items():
+                values = raw[name]
+                expected = np.where((values > 5) | ~np.isfinite(values), values, 0)
+                sampled = view.sample([0, 1, 2], tuple(np.indices(view.shape)))
                 np.testing.assert_array_equal(sampled, expected, strict=True)
+                assert view.frames is views['p'].frames
+            stored = indices['p'].frames or views['p'].frames  # Inherited or reopened mapping.
+            assert all(ids.flags.aligned and weights.flags.aligned for ids, weights in stored)
         assert read.call_count == 3
     for name, omega in images.items():
         np.testing.assert_array_equal(omega[0, *np.indices(omega.shape)], raw[name][0], strict=True)
