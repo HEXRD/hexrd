@@ -307,7 +307,7 @@ def xy_to_gvec(
         (3, 3) COB matrix taking components in the BEAM FRAME to the LAB FRAME;
         defaults to None, which implies the standard setting of identity.
     distortion : distortion class, optional
-        Default is None
+        Apply the forward correction to raw detector coordinates.
     output_ref : bool, optional
         If True, prepends the apparent bragg angle and azimuth with respect to
         the SAMPLE FRAME (ignoring effect of non-zero tvec_c)
@@ -333,7 +333,7 @@ def xy_to_gvec(
     assert not output_ref, 'output_ref not implemented'
 
     if distortion is not None:
-        xy_d = distortion.apply_inverse(xy_d)
+        xy_d = distortion.apply(xy_d)
 
     xy_d = np.ascontiguousarray(np.atleast_2d(xy_d))
     rmat_d = np.ascontiguousarray(rmat_d)
