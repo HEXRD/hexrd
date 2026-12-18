@@ -400,13 +400,17 @@ def test_single_grain_reuses_npz_across_passes(tmp_path: Path, mode: str) -> Non
 
 
 @pytest.mark.parametrize('fmt,budget', [
-    ('npz', 65536), ('registered-npz', 1024), ('yaml', 0), ('roi', 0),
+    ('npz', 65536), ('npz', 0), ('registered-npz', 1024), ('yaml', 0), ('roi', 0),
 ])
 def test_npz_foreground_preserves_raw_pixels(
     tmp_path: Path, fmt: str, budget: int, caplog: pytest.LogCaptureFixture,
 ) -> None:
-    frames = np.zeros((3, 16, 16))
-    frames[0, 1, 1:4] = [5, 6, np.nan]
+    if fmt == 'npz' and not budget:  # Odd-length uint16 weights precede the next frame's uint32 IDs.
+        frames = np.zeros((3, 256, 256), dtype=np.uint16)
+        frames[0, 1, 1:4] = [5, 6, 8]
+    else:
+        frames = np.zeros((3, 16, 16))
+        frames[0, 1, 1:4] = [5, 6, np.nan]
     frames[2, -1, -1] = 7
     panel = detector_series(tmp_path, 'npz' if fmt == 'roi' else fmt, frames)
     panels, raw = {'p': panel}, {'p': frames}
@@ -433,6 +437,10 @@ def test_npz_foreground_preserves_raw_pixels(
     with patch.object(experiment, '_npz_pixels', wraps=experiment._npz_pixels) as read:
         share_fit_frames(fit, grains, budget)
         for name, omega in images.items():
+            if fmt != 'roi':
+                stored = omega._adapter._foreground.frames
+                for ids, weights in stored() if callable(stored) else stored:
+                    assert ids.flags.aligned and weights.flags.aligned
             pixels = tuple(np.indices(omega.shape))
             values = raw[name]
             expected = np.where((values > 5) | ~np.isfinite(values), values, 0)

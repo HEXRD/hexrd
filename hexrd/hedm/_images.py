@@ -461,8 +461,10 @@ def _mapped_frames(file: str | BinaryIO, sizes: list[int], index_dtype: np.dtype
     offset = 0
     frames = []
     for n in sizes:
+        offset += -offset % index_dtype.alignment
         ids = np.frombuffer(data, index_dtype, n, offset)
         offset += ids.nbytes
+        offset += -offset % dtype.alignment
         values = np.frombuffer(data, dtype, n, offset)
         offset += values.nbytes
         frames.append((ids, values))
@@ -524,8 +526,10 @@ def _share_npz_spots(views: list[LazyImages], threshold: float, budget: int) -> 
                 average = (spill.tell() + charge) // (len(sizes) + 1)
                 if average * remaining + charge > disk_usage(gettempdir()).free:
                     raise OSError('Insufficient temporary space for NPZ foreground')
-                spill.write(ids)
-                spill.write(values)
+                # NumPy can copy an entire unaligned index on every searchsorted call.
+                for array in (ids, values):
+                    spill.write(bytes(-spill.tell() % array.dtype.alignment))
+                    spill.write(array)
                 sizes.append(len(ids))
         index = _Foreground(threshold, shape, frames)
         if spill is not None:

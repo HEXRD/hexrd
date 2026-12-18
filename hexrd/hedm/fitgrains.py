@@ -560,7 +560,8 @@ def fit_grains(
         elapsed = timeit.default_timer() - start
     else:
         nproc = min(ncpus, len(grains_table))
-        chunksize = max(1, len(grains_table) // ncpus)
+        # Grain costs vary with spot count and refits. Let idle workers take the next grain.
+        chunksize = 1
 
         if fork:
             # For frame cache, we need to load in all of the data up-front
