@@ -4,19 +4,20 @@ import os
 from collections import OrderedDict
 from collections.abc import Callable, Collection
 from copy import copy
+from dataclasses import dataclass
 from functools import cached_property, lru_cache, partial
 from math import prod
 from threading import Lock
 from types import MethodType
-from typing import Any, NamedTuple, TypeAlias, overload
+from typing import Any, BinaryIO, TypeAlias, overload
 
 import h5py
 import numpy as np
 from scipy.sparse import csr_array, csr_matrix, issparse
 
-from hexrd.core import imageseries
+from hexrd.core import experiment, imageseries
 from hexrd.core.experiment import ImageSeries as NpzImages, RoiImageSeries
-from hexrd.core.experiment import _cache_frame, _dense, _npz_frame, _supports_csr
+from hexrd.core.experiment import _cache_frame, _dense, _frame_pixels, _npz_frame, _supports_csr
 from hexrd.core.imageseries.imageseriesabc import ImageSeriesABC, RegionType
 from hexrd.core.imageseries.load.array import ArrayImageSeriesAdapter
 from hexrd.core.imageseries.load.framecache import FrameCacheImageSeriesAdapter, _fch5_frame_bounds
@@ -220,7 +221,7 @@ def _cached_frames(load: Callable[[int], Frame], budget: int,
 class LazyImages(ImageSeriesABC):
     """An image series backed by one frame reader, opened on first use."""
 
-    _foreground: "_Foreground | None" = None
+    _foreground: "_Foreground | _RoiForeground | None" = None
 
     def __init__(self, source: Any, budget: int, *, sparse: bool, roi: tuple | None,
                  reopen: Callable[[], imageseries.ImageSeries] | None, workers: int = 1) -> None:
@@ -286,9 +287,7 @@ class LazyImages(ImageSeriesABC):
         load: Callable[[int], Frame] = source.__getitem__
         tile_area = None
         if style:
-            path = (os.path.join(os.path.dirname(source._fname), source._cache)
-                    if source._from_yml else source._fname)
-            load = partial(_npz_frame, _NpzReader(path), shape=source.shape, dtype=self.dtype)
+            load = partial(_npz_frame, _npz_archive(source), shape=source.shape, dtype=self.dtype)
         elif type(source) is NpzImages:
             load = source._read_npz_frame
         elif type(source) is HDF5ImageSeriesAdapter:
@@ -378,6 +377,14 @@ class _SelectedFrames(LazyImages):
         return read
 
 
+def _npz_archive(source: NpzImages | FrameCacheImageSeriesAdapter) -> _NpzReader:
+    if isinstance(source, NpzImages):
+        return source._arrs
+    path = (os.path.join(os.path.dirname(source._fname), source._cache)
+            if source._from_yml else source._fname)
+    return _NpzReader(path)
+
+
 def _npz_fits_budget(source: NpzImages, budget: int) -> bool:
     """Bound retained CSR array bytes using only the open archive's directory."""
     offsets = len(source) * (int(source.shape[0]) + 1)
@@ -389,12 +396,18 @@ def _npz_fits_budget(source: NpzImages, budget: int) -> bool:
     return entries * (source.dtype.itemsize + 8) + offsets * 8 <= budget
 
 
-class _Foreground(NamedTuple):
+_SpotFrames: TypeAlias = list[tuple[np.ndarray, np.ndarray]]
+
+
+@dataclass
+class _Foreground:
     threshold: float
     shape: tuple[int, int]
-    frames: list[tuple[np.ndarray, np.ndarray]]
+    frames: _SpotFrames | Callable[[], _SpotFrames]
 
     def sample(self, frames: list[int], pixels: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+        if callable(self.frames):  # Spawned workers reopen the shared file once.
+            self.frames = self.frames()
         requested = np.ravel_multi_index(pixels, self.shape).astype(self.frames[0][0].dtype, copy=False)
         stack = []
         for i in frames:
@@ -404,9 +417,32 @@ class _Foreground(NamedTuple):
         return np.stack(stack)
 
 
+@dataclass
+class _RoiForeground:
+    """Sample a shared detector index in panel coordinates."""
+    parent: _Foreground
+    shape: tuple[int, int]
+    roi: tuple[slice, slice]
+
+    @property
+    def threshold(self) -> float:
+        return self.parent.threshold
+
+    def sample(self, frames: list[int], pixels: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
+        rows, cols = self.roi
+        row, col = (p.astype(np.intp, copy=False) for p in pixels)
+        return self.parent.sample(frames, (row + rows.start, col + cols.start))
+
+
 def _foreground_frame(path: str, shape: tuple[int, int], dtype: np.dtype, threshold: float,
                       bounds: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    ids, values = _fch5_pixels(_fch5_file(path), *bounds, shape, dtype, None)
+    start, stop = bounds
+    ids, values = _fch5_pixels(_fch5_file(path), start, stop, shape, dtype, None)
+    return _foreground_pixels(ids, values, shape, dtype, threshold)
+
+
+def _foreground_pixels(ids: np.ndarray, values: np.ndarray, shape: tuple[int, int],
+                       dtype: np.dtype, threshold: float) -> tuple[np.ndarray, np.ndarray]:
     # Keep nonfinite weights too. They can affect masked centroid arithmetic.
     keep = (values > threshold) | ~np.isfinite(values)
     end = prod(shape)
@@ -416,6 +452,94 @@ def _foreground_frame(path: str, shape: tuple[int, int], dtype: np.dtype, thresh
     with np.errstate(invalid='ignore'):
         weights[:-1] += values[keep]  # FCH5 accumulates into zeros of the detector dtype.
     return positions, weights
+
+
+def _mapped_frames(file: str | BinaryIO, sizes: list[int], index_dtype: np.dtype,
+                   dtype: np.dtype) -> _SpotFrames:
+    """Read the packed index with a single mapping, even for thousands of frames."""
+    data = np.memmap(file, mode='r')
+    offset = 0
+    frames = []
+    for n in sizes:
+        ids = np.frombuffer(data, index_dtype, n, offset)
+        offset += ids.nbytes
+        values = np.frombuffer(data, dtype, n, offset)
+        offset += values.nbytes
+        frames.append((ids, values))
+    return frames
+
+
+def _share_npz_spots(views: list[LazyImages], threshold: float, budget: int) -> None:
+    """Keep only the pixels needed for nearest-neighbor spot summaries."""
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import ExitStack
+    from shutil import disk_usage
+    from tempfile import TemporaryDirectory, TemporaryFile, gettempdir
+    from weakref import finalize
+
+    from psutil import virtual_memory
+    from hexrd.core.constants import mp_context
+
+    reader = views[0]
+    shape = int(reader._source.shape[0]), int(reader._source.shape[1])
+    archive = _npz_archive(reader._source)
+    archive._complete()
+
+    def decode(index: int) -> tuple[np.ndarray, np.ndarray]:
+        values, rows, cols = experiment._npz_pixels(archive, index)
+        ids = np.ravel_multi_index((rows, cols), shape)
+        if values.dtype != reader.dtype or not np.all(ids[1:] > ids[:-1]):
+            # Sum duplicate pixels in detector precision before thresholding.
+            ids, values = _frame_pixels(_cache_frame(values, rows, cols, shape, reader.dtype))
+        return _foreground_pixels(ids, values, shape, reader.dtype, threshold)
+
+    workers = min(8, reader._cache_workers)
+    spawn = workers > 1 and mp_context.get_start_method() != 'fork'
+    # Spawned workers must reopen the index to avoid copying it on every pickle.
+    capacity = 0 if spawn else min(budget, virtual_memory().available // 2)
+    frames: _SpotFrames = []
+    used = 0
+    spill: BinaryIO | None = None
+    sizes: list[int] = []
+    with ExitStack() as stack, ThreadPoolExecutor(workers) as pool:
+        # Small compressed frames take less time to decode than to schedule across threads.
+        decode_batch = map if workers == 1 or len(archive._buf) < len(reader) * 65536 else pool.map
+        for start in range(0, len(reader), workers):
+            batch = range(start, min(start + workers, len(reader)))
+            for ids, values in decode_batch(decode, batch):
+                charge = ids.nbytes + values.nbytes + 512
+                if spill is None and used + charge <= capacity:
+                    frames.append((ids, values))
+                    used += charge
+                    continue
+                if spill is None:
+                    logger.info('Using temporary storage for shared NPZ foreground')
+                    if spawn:
+                        directory = TemporaryDirectory()
+                        spill = stack.enter_context(open(os.path.join(directory.name, 'pixels'), 'wb'))
+                    else:
+                        spill = stack.enter_context(TemporaryFile())
+                # Project the remaining file size before using up local scratch.
+                remaining = len(reader) - len(frames) - len(sizes)
+                average = (spill.tell() + charge) // (len(sizes) + 1)
+                if average * remaining + charge > disk_usage(gettempdir()).free:
+                    raise OSError('Insufficient temporary space for NPZ foreground')
+                spill.write(ids)
+                spill.write(values)
+                sizes.append(len(ids))
+        index = _Foreground(threshold, shape, frames)
+        if spill is not None:
+            spill.flush()  # Never publish partially written arrays.
+            if spawn:
+                index.frames = partial(_mapped_frames, spill.name, sizes, ids.dtype, values.dtype)
+            else:
+                frames.extend(_mapped_frames(spill, sizes, ids.dtype, values.dtype))
+    if spawn:
+        finalize(index, directory.cleanup)
+    for view in views:
+        view._foreground = _RoiForeground(index, view.shape, view._roi) if view._roi else index
+        view._budget = (budget - used) // len(views) // reader._cache_workers
+    logger.info('Sharing %d NPZ frames as foreground (%.1f MiB in memory)', len(reader), used / 1024**2)
 
 
 def _share_foreground(reader: LazyImages, threshold: float, budget: int, visits: int) -> None:
@@ -462,28 +586,36 @@ def _share_foreground(reader: LazyImages, threshold: float, budget: int, visits:
     logger.info('Sharing FCH5 foreground for %d frames (%.0f MiB)', len(frames), used / 1024**2)
 
 
-def share_fit_frames(fit: dict, grains: np.ndarray, panel_budget: int, *, allow_foreground: bool = True) -> None:
-    """Share a panel if its size fits the budget and trial grains predict scan-wide reuse."""
+def share_fit_frames(fit: dict, grains: np.ndarray, panel_budget: int, *,
+                     allow_foreground: bool = True, auto_fork: bool = True) -> None:
+    """Decode panels once when predicted spot measurements span the scan."""
     images = fit['imgser_dict']
     predictions = None
+    threshold = fit.get('threshold')
     for panel, omega in images.items():
         reader = omega._adapter if type(omega) is OmegaImageSeries else None
-        if type(reader) is not LazyImages or reader._roi is not None:
+        if type(reader) is not LazyImages or reader._foreground is not None:
             continue
+        source = reader._source
+        if type(source) not in (NpzImages, FrameCacheImageSeriesAdapter):
+            continue
+        fch5 = type(source) is FrameCacheImageSeriesAdapter and source._style == 'fch5'
         try:
-            source = reader._source
-            fch5 = type(source) is FrameCacheImageSeriesAdapter and source._style == 'fch5'
+            compact = (allow_foreground and threshold is not None and 0 <= threshold < np.inf
+                       and reader.dtype.kind in 'iuf' and _supports_csr(reader.dtype))
             if fch5:
-                threshold = fit['threshold']
-                if (not allow_foreground or len(grains) < 8 or len(reader) < 2
-                        or not reader._sparse or not isinstance(source._fname, (str, os.PathLike))
-                        or reader.dtype.kind not in 'iuf' or not _supports_csr(reader.dtype)
-                        or threshold is None or not 0 <= threshold < np.inf):
+                if (not auto_fork or not compact or reader._roi or not reader._sparse
+                        or len(grains) < max(8, 2 * reader._cache_workers) or len(reader) < 2
+                        or not isinstance(source._fname, (str, os.PathLike))):
                     continue
-            elif type(source) is not NpzImages or not _npz_fits_budget(source, panel_budget):
+            elif len(grains) == 1 and type(source) is NpzImages and _npz_fits_budget(source, panel_budget):
+                continue  # One worker can retain every requested frame on demand.
+            elif not compact and (not auto_fork or type(source) is not NpzImages or reader._roi
+                                  or not _npz_fits_budget(source, panel_budget)):
                 continue
             if predictions is None:
-                wedges = next(iter(images.values())).omegawedges.wedges
+                scan = next(iter(images.values()))
+                wedges = scan.omegawedges.wedges
                 predictions = fit['instrument'].simulate_rotation_series(
                     fit['plane_data'], grains[[0, -1], 3:15], eta_ranges=fit['eta_ranges'],
                     ome_period=fit['ome_period'],
@@ -498,8 +630,21 @@ def share_fit_frames(fit: dict, grains: np.ndarray, panel_budget: int, *, allow_
                 if visits >= 4 * len(reader):
                     _share_foreground(reader, threshold, panel_budget, visits)
                 continue
-            if len(grains) == reader._cache_workers:  # Separate NPZ workers each decode the overlap.
+            if 1 < len(grains) == reader._cache_workers:  # Separate NPZ workers each decode the overlap.
                 visits += len(first & last)
+            if compact:
+                # Spot measurements also use frames on either side of the center.
+                step = abs(scan.omega[0, 1] - scan.omega[0, 0])
+                visits = max(visits, reader._cache_workers * min(len(first), len(last)))
+                # A single grain can revisit its windows on every refinement pass.
+                width = sum(fit['ome_tol']) if len(grains) == 1 else fit['ome_tol'][0]
+                if visits >= len(reader) or (step and visits * width >= 2 * len(reader) * step):
+                    logger.info('Reading %d NPZ frames once for %s spot measurements', len(reader), panel)
+                    # A detector split into ROIs still needs just one decode per frame.
+                    views = [s._adapter for s in images.values() if type(s) is OmegaImageSeries
+                             and type(s._adapter) is LazyImages and s._adapter._source is source]
+                    _share_npz_spots(views, threshold, panel_budget * len(views))
+                continue
             if visits < len(reader):
                 continue
             # Publish a fit-local panel only after every frame has decoded successfully.
@@ -507,6 +652,8 @@ def share_fit_frames(fit: dict, grains: np.ndarray, panel_budget: int, *, allow_
             shared._images = list(reader._source.iter_frames())
             omega._adapter = shared
             logger.info('Sharing %d NPZ frames for %s before fork', len(reader), panel)
+        except (OSError, MemoryError) as exc:
+            logger.warning('Cannot share %s (%s), repeated on-demand reads may be slow', panel, exc)
         except Exception:
             # A probe can encounter a frame the fit never needs. Keep the on-demand reader.
             logger.debug('Using on-demand reads for %s', panel, exc_info=True)

@@ -377,6 +377,73 @@ def test_fork_shares_only_reused_npz_within_budget(
                 omega[1]
 
 
+@pytest.mark.parametrize('mode', ['lazy', 'auto'])
+def test_single_grain_reuses_npz_across_passes(tmp_path: Path, mode: str) -> None:
+    source = detector_series(tmp_path, 'npz', PIXELS)
+    config = FitGrains.from_dict(dict(image_cache=dict(mode=mode, max_size_mb=0),
+                                     threshold=5, tolerance=dict(omega=[3, 3])), str)
+    angles = np.radians([[0, 0, .5]])
+    predict = Mock(return_value={'p': (None, None, [angles, angles])})
+    scan = SimpleNamespace(image_series={'p': OmegaImageSeries(source)}, max_workers=1,
+                           fit_grains=config, instrument=SimpleNamespace(simulate_rotation_series=predict),
+                           eta_ranges=[], analysis_dir=tmp_path)
+    material = SimpleNamespace(_material=SimpleNamespace(planeData=None))
+
+    def sample(_grain: np.ndarray) -> np.ndarray:
+        index = fitgrains.paramMP['imgser_dict']['p']._adapter._foreground
+        return index.sample([0, 0], tuple(np.indices(source.shape)))
+
+    with patch.object(fitgrains.instrument, 'HEDMInstrument', SimpleNamespace), \
+            patch.object(fitgrains, 'fit_grain_FF_reduced', sample):
+        result, = fitgrains.fit_grains(scan, np.zeros((1, 15)), material)
+    np.testing.assert_array_equal(result, np.where(PIXELS[[0, 0]] > 5, PIXELS[[0, 0]], 0))
+
+
+@pytest.mark.parametrize('fmt,budget', [
+    ('npz', 65536), ('registered-npz', 1024), ('yaml', 0), ('roi', 0),
+])
+def test_npz_foreground_preserves_raw_pixels(
+    tmp_path: Path, fmt: str, budget: int, caplog: pytest.LogCaptureFixture,
+) -> None:
+    frames = np.zeros((3, 16, 16))
+    frames[0, 1, 1:4] = [5, 6, np.nan]
+    frames[2, -1, -1] = 7
+    panel = detector_series(tmp_path, 'npz' if fmt == 'roi' else fmt, frames)
+    panels, raw = {'p': panel}, {'p': frames}
+    if fmt == 'roi':
+        panels = {'p': RoiImageSeries('p', panel, [1, 1], (15, 15)),
+                  'q': RoiImageSeries('q', panel, [1, 2], (1, 2))}
+        raw = {'p': frames[:, 1:, 1:], 'q': frames[:, 1:2, 2:4]}
+    images = {k: lazy_images(OmegaImageSeries(v), budget // 2, workers=2) for k, v in panels.items()}
+    angles = [np.radians([[0, 0, angle]]) for angle in (.5, 2.5)]
+    instrument = Mock()
+    instrument.simulate_rotation_series.return_value = dict.fromkeys(images, (None, None, angles))
+    fit = dict(imgser_dict=images, instrument=instrument, plane_data=None,
+               eta_ranges=(), ome_period=(), threshold=5, ome_tol=[1])
+    grains = np.zeros((2, 15))
+    share_fit_frames(fit, grains, budget)  # Too few visits until the omega window widens.
+    assert images['p']._adapter._foreground is None
+    fit['ome_tol'] = [3]
+    if fmt == 'yaml':
+        with patch('shutil.disk_usage', return_value=SimpleNamespace(free=0)):
+            share_fit_frames(fit, grains, budget)
+        assert 'Insufficient temporary space' in caplog.text
+        assert images['p']._adapter._foreground is None
+        np.testing.assert_array_equal(images['p'][0], frames[0])
+    with patch.object(experiment, '_npz_pixels', wraps=experiment._npz_pixels) as read:
+        share_fit_frames(fit, grains, budget)
+        for name, omega in images.items():
+            pixels = tuple(np.indices(omega.shape))
+            values = raw[name]
+            expected = np.where((values > 5) | ~np.isfinite(values), values, 0)
+            for _ in range(2):
+                sampled = worker_copy(omega._adapter._foreground).sample([0, 1, 2], pixels)
+                np.testing.assert_array_equal(sampled, expected, strict=True)
+        assert read.call_count == 3
+    for name, omega in images.items():
+        np.testing.assert_array_equal(omega[0, *np.indices(omega.shape)], raw[name][0], strict=True)
+
+
 @pytest.mark.parametrize('fmt, dtype', [('npz', '?'), ('npz', 'f2'), ('npz', 'c8'),
                                        ('registered-npz', 'u8'), ('yaml', 'u2'), ('fch5', 'f2')])
 def test_window_preserves_detector_dtype(tmp_path: Path, fmt: str, dtype: str) -> None:

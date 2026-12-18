@@ -539,6 +539,15 @@ def fit_grains(
     # EXECUTE MP FIT
     # =====================================================================
 
+    fork = constants.mp_context.get_start_method() == 'fork'
+    if (cache is not None and cache.mode != 'eager' and len(grains_table)
+            and check_if_canceled_func is None and type(instr) is instrument.HEDMInstrument):
+        from ._images import share_fit_frames
+
+        share_fit_frames(dict(params, imgser_dict=readers), grains_table, panel_budget,
+                         allow_foreground=energy_file is None,
+                         auto_fork=fork and cache.mode == 'auto' and workers > 1 and panel_budget > 0)
+
     # DO FIT!
     if (len(grains_table) == 1 or ncpus == 1) and not check_if_canceled_func:
         logger.info("\tstarting serial fit")
@@ -553,14 +562,7 @@ def fit_grains(
         nproc = min(ncpus, len(grains_table))
         chunksize = max(1, len(grains_table) // ncpus)
 
-        if constants.mp_context.get_start_method() == 'fork':
-            if (cache is not None and cache.mode == 'auto' and panel_budget
-                    and len(grains_table) >= 2 and check_if_canceled_func is None
-                    and type(instr) is instrument.HEDMInstrument):
-                from ._images import share_fit_frames
-
-                share_fit_frames(dict(params, imgser_dict=readers), grains_table, panel_budget,
-                                 allow_foreground=energy_file is None and len(grains_table) >= 2 * nproc)
+        if fork:
             # For frame cache, we need to load in all of the data up-front
             # so it can use fork multiprocessing to share with the other
             # processes. Otherwise, every process will load in the data on
