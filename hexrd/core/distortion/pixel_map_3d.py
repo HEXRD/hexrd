@@ -65,7 +65,7 @@ class PixelMap3D(DistortionABC, metaclass=_RegisterDistortionClass):
             # Keep the symlink used by the instrument, including for workers.
             self._map_file = str(Path(self._map_file).expanduser().absolute())
             self._config.update(self._load_resource(self._map_file))
-        unexpected = kwargs.keys() - _MapArrays.__annotations__.keys()
+        unexpected = kwargs.keys() - _MapArrays.__optional_keys__
         if unexpected:
             raise TypeError(f'unexpected arguments: {sorted(unexpected)}')
         self._config.update(kwargs)

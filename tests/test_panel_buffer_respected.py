@@ -186,6 +186,17 @@ def test_pull_spots_respects_panel_buffer(monkeypatch, tmp_path) -> None:
         panel.panel_buffer = buffer
         assert not any(pull(-1, check_only)[0])
 
+    # Zero-filled bilinear samples next to a gap must not win over a real peak.
+    frames.fill(-10)
+    frames[:, i, j] = SIGNAL_VALUE
+    series = make_omega_imageseries(frames, omega_start, 4)
+    panel.panel_buffer = np.ones(panel.shape, dtype=bool)
+    panel.panel_buffer[i + 2, j + 2] = False
+    _, output = pull(-1, interp='bilinear')
+    (peak,) = [row for row in output[det_key] if row[0] >= 0]
+    assert peak[4] == SIGNAL_VALUE
+    assert np.isfinite(peak[6]).all()
+
 
 def test_pull_spots_preserves_resource_mask_after_buffer_assignment() -> None:
     from hexrd.core.distortion.pixel_map_3d import PixelMap3D

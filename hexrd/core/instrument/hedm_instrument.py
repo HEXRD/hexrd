@@ -1911,8 +1911,8 @@ class HEDMInstrument(object):
         interp : str, optional
             Interpolation method for patch extraction. Options are 'bilinear' or 'nearest'.
             Default 'nearest'.
-            With 'bilinear', interpolation stencils may still include buffered
-            neighbors. Use 'nearest' to exclude their intensities completely.
+            With 'bilinear', samples touching a pixel masked by a 2-D or
+            named panel buffer are zero-filled and excluded from peak labeling.
 
         beam_energy_iterations : int, optional
             Per-frame energy correction passes after nominal prediction, default 1.
@@ -2099,17 +2099,17 @@ class HEDMInstrument(object):
                 if contains_signal:
                     # overwrite patch data if using bilinear option
                     if interp == 'bilinear':
-                        patch_data = np.stack(
-                            [
-                                panel.interpolate_bilinear(
-                                    xy_eval,
-                                    omega_image_series[i_frame],
-                                    pad_with_nans=False,
-                                ).reshape(prows, pcols)
-                                for i_frame in frame_indices
-                            ],
-                            axis=0,
-                        )
+                        indices, weights = panel._bilinear_samples(xy_eval)
+                        # Zero padding can exceed a negative threshold even
+                        # when only a neighbor of the nearest pixel is masked.
+                        valid_samples = np.zeros_like(valid_pixels)
+                        valid_samples.flat[indices] = True
+                        valid_pixels &= valid_samples
+                        patch_data = np.zeros((len(frame_indices), prows, pcols))
+                        for frame, i_frame in zip(patch_data, frame_indices):
+                            frame.flat[indices] = _interpolate_bilinear(
+                                omega_image_series[i_frame], **weights
+                            )
 
                     # now we have interpolated patch data...
                     labels, num_peaks = ndimage.label(

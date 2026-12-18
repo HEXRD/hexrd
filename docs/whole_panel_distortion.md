@@ -41,6 +41,9 @@ still use nominal geometry.
 
 ## Compatibility
 
+- Even without a pixel map, `Detector.interpolate_bilinear` now returns the
+  fill value if a 2-D or named panel buffer masks any of the four source
+  pixels. This can change bilinear spot intensities near gaps and bad pixels.
 - Regenerate eta-omega maps for translated samples, even without distortion.
   Both orientation workflows now use the stage translation.
 - Inherit from `DistortionABC` for the new defaults in custom distortions.
