@@ -18,10 +18,7 @@ from hexrd.core.transforms import xfcapi
 from hexrd.core import constants
 from hexrd.core import rotations
 
-from hexrd.hedm.xrdutil import (
-    apply_correction_to_wavelength,
-    extract_detector_transformation,
-)
+from hexrd.hedm.xrdutil import apply_correction_to_wavelength
 
 return_value_flag = None
 
@@ -223,6 +220,7 @@ def objFuncFitGrain(
     bVec = instrument.beam_vector
     eVec = instrument.eta_vector
     tVec_s = instrument.tvec
+    chi = instrument.chi
     energy_correction = instrument.energy_correction
 
     # fill out parameters
@@ -245,10 +243,6 @@ def objFuncFitGrain(
     det_keys_ordered = []
     for det_key, panel in instrument.detectors.items():
         det_keys_ordered.append(det_key)
-
-        rMat_d, tVec_d, chi, tVec_s = extract_detector_transformation(
-            instrument.detector_parameters[det_key]
-        )
 
         results = reflections_dict.get(det_key, [])
         if not isinstance(results, dict) and len(results) == 0:
@@ -336,10 +330,10 @@ def objFuncFitGrain(
         rMat_s = xfcapi.make_sample_rmat(chi, calc_omes)
         calc_xy = xfcapi.gvec_to_xy(
             gHat_c.T,
-            rMat_d,
+            panel.rmat,
             rMat_s,
             rMat_c,
-            tVec_d,
+            panel.tvec,
             tVec_s,
             tVec_c,
             beam_vec=bVec,

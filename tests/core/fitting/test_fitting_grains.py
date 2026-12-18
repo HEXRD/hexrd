@@ -1,6 +1,7 @@
 import pytest
 from unittest.mock import MagicMock, patch
 import numpy as np
+from hexrd.core.instrument import PlanarDetector
 from hexrd.hedm.fitting.grains import fitGrain, objFuncFitGrain, matchOmegas
 
 # --- Fixtures ---
@@ -13,9 +14,9 @@ def env():
     instr.beam_vector, instr.eta_vector = np.array([0, 0, 1]), np.array(
         [1, 0, 0]
     )
-    det1 = MagicMock(distortion=None)
+    instr.chi = 0.1
+    det1 = MagicMock(distortion=None, rmat=np.eye(3), tvec=np.zeros(3))
     instr.detectors = {'det1': det1}
-    instr.detector_parameters = {'det1': MagicMock()}
     # Real arrays (not bare MagicMocks) for values that flow into numpy ops
     # such as apply_correction_to_wavelength (np.ravel(instr.tvec)).
     instr.tvec = np.zeros(3)
@@ -112,13 +113,11 @@ def test_matchOmegas(mock_map, mock_os, case, env):
     'hexrd.hedm.fitting.grains.matchOmegas',
     return_value=(None, np.array([0.0])),
 )
-@patch('hexrd.hedm.fitting.grains.extract_detector_transformation')
 @patch(
     'hexrd.hedm.fitting.grains.xfcapi.gvec_to_xy',
     return_value=np.array([[1.0, 1.0]]),
 )
-def test_objFunc_evaluation(mock_g2xy, mock_ext, mock_match, mode, env):
-    mock_ext.return_value = (np.eye(3), np.zeros(3), 0.0, np.zeros(3))
+def test_objFunc_evaluation(mock_g2xy, mock_match, mode, env):
     data = env['refl_arr'] if mode == "arr_resid" else env['refl_list']
 
     if mode == "distortion":
@@ -156,17 +155,13 @@ def test_objFunc_evaluation(mock_g2xy, mock_ext, mock_match, mode, env):
 
 
 @patch('hexrd.hedm.fitting.grains.matchOmegas')
-@patch('hexrd.hedm.fitting.grains.extract_detector_transformation')
 @patch('hexrd.hedm.fitting.grains.xfcapi.gvec_to_xy')
-def test_objFunc_empty_data(mock_g2xy, mock_ext, mock_match, env):
-    det2 = MagicMock()
-    det2.distortion = None
+def test_objFunc_empty_data(mock_g2xy, mock_match, env):
+    det2 = PlanarDetector(tilt=[0.1, -0.2, 0.3], tvec=[3, 2, -500])
     env['inst'].detectors['det2'] = det2
-    env['inst'].detector_parameters['det2'] = MagicMock()
 
     data = {'det1': [], 'det2': env['refl_arr']['det1']}
 
-    mock_ext.return_value = (np.eye(3), np.zeros(3), 0.0, np.zeros(3))
     mock_match.return_value = (None, np.array([0]))
     mock_g2xy.return_value = np.array([[0.0, 0.0]])
 
@@ -182,18 +177,18 @@ def test_objFunc_empty_data(mock_g2xy, mock_ext, mock_match, env):
     )
 
     assert len(res) > 0
+    assert mock_match.call_args.args[2] == env['inst'].chi
+    np.testing.assert_array_equal(mock_g2xy.call_args.args[1], det2.rmat)
+    np.testing.assert_array_equal(mock_g2xy.call_args.args[4], det2.tvec)
 
 
 @patch('hexrd.hedm.fitting.grains.matchOmegas')
-@patch('hexrd.hedm.fitting.grains.extract_detector_transformation')
 @patch('hexrd.hedm.fitting.grains.xfcapi.gvec_to_xy')
-def test_objFunc_mixed_empty(mock_g2xy, mock_ext, mock_mat, env):
-    mock_ext.return_value = (np.eye(3), np.zeros(3), 0.0, np.zeros(3))
+def test_objFunc_mixed_empty(mock_g2xy, mock_mat, env):
     mock_g2xy.return_value = np.array([[0.0, 0.0]])
     mock_mat.return_value = (None, np.array([0.0]))
 
     env['inst'].detectors['det2'] = MagicMock(distortion=None)
-    env['inst'].detector_parameters['det2'] = MagicMock()
 
     data = {'det1': [], 'det2': env['refl_arr']['det1']}
 
@@ -213,13 +208,11 @@ def test_objFunc_mixed_empty(mock_g2xy, mock_ext, mock_mat, env):
 @patch(
     'hexrd.hedm.fitting.grains.matchOmegas', return_value=(None, np.array([0]))
 )
-@patch('hexrd.hedm.fitting.grains.extract_detector_transformation')
 @patch(
     'hexrd.hedm.fitting.grains.xfcapi.gvec_to_xy',
     return_value=np.array([[np.nan, np.nan]]),
 )
-def test_objFunc_infeasible(mock_g2xy, mock_ext, mock_mat, env):
-    mock_ext.return_value = (np.eye(3), np.zeros(3), 0.0, np.zeros(3))
+def test_objFunc_infeasible(mock_g2xy, mock_mat, env):
     with pytest.raises(RuntimeError, match="infeasible"):
         objFuncFitGrain(
             env['g'],
