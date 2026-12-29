@@ -381,8 +381,7 @@ def build_eta_omega_maps(experiment: HedmExperiment,
                             ring_maps[ring, row, bins] = (
                                 np.where(np.isnan(previous), 0., previous) + histogram[bins])
                         weights[ids[lo:hi]] = 0.
-                    progress.update(len(chunk_rows))
-                    return
+                    return len(chunk_rows)
                 for start in range(0, len(ids), 262144):
                     stop = start + 262144
                     block_offsets = np.clip(offsets - start, 0, min(stop, len(ids)) - start)
@@ -390,27 +389,28 @@ def build_eta_omega_maps(experiment: HedmExperiment,
                         check_cancelled()
                         _bin_pixels(block_offsets, ids[start:stop], vals[start:stop], chunk_rows,
                                     ring_mask, eta_bin, threshold, ring_maps[first:first + 63])
-                progress.update(len(chunk_rows))
+                return len(chunk_rows)
 
             # Exclusive omega rows preserve addition order without per-worker maps.
+            # Only this thread updates progress, so workers never wait on the bar.
             with (ThreadPoolExecutor(workers) if workers > 1 else nullcontext()) as pool:
                 pending, queued_pixels = {}, 0
                 for chunk in chunks:
                     check_cancelled()
                     if pool is None:
-                        bin_chunk(chunk)
+                        progress.update(bin_chunk(chunk))
                     else:
                         while pending and (len(pending) >= workers or
                                            queued_pixels + len(chunk[0]) > 64 * 1024**2):
                             completed, _ = wait(pending, return_when=FIRST_COMPLETED)
                             for future in completed:
-                                future.result()
+                                progress.update(future.result())
                                 queued_pixels -= pending.pop(future)
                         pending[pool.submit(copy_context().run, bin_chunk, chunk)] = len(chunk[0])
                         queued_pixels += len(chunk[0])
                     processed += len(chunk[3])
                 for future in pending:
-                    future.result()
+                    progress.update(future.result())
 
             progress.update(len(ims) - processed)
 
@@ -785,15 +785,15 @@ def generate_orientation_fibers(experiment: HedmExperiment, plane_data: PlaneDat
     workers = max(1, min(experiment.max_workers, len(centers)))
     with progress_bar(total=len(centers), desc='Generating fibers', unit='fiber', disable=None) as progress:
         def generate(center):
-            result = _fiber(*center, chi, csym)
-            progress.update(1)
-            return result
+            return _fiber(*center, chi, csym)
 
-        if workers == 1:
-            q_fibers = list(map(generate, centers))
-        else:
-            with ThreadPoolExecutor(workers) as pool:
-                q_fibers = list(pool.map(generate, centers))
+        # Only this thread updates the bar. When writing it is slow, tqdm
+        # makes every worker that updates it wait to redraw it in turn.
+        q_fibers = []
+        with ThreadPoolExecutor(workers) as pool:
+            for fiber in (pool.map if workers > 1 else map)(generate, centers):
+                q_fibers.append(fiber)
+                progress.update(1)
     return np.asfortranarray(np.hstack(q_fibers)) if q_fibers else np.empty((4, 0))
 
 
@@ -960,14 +960,14 @@ def score_orientations(experiment: HedmExperiment, plane_data: PlaneData,
                 maps.eta_edges, maps.omega_edges, valid_eta, valid_ome, ome_offset,
                 ring_maps, ring_for_hkl, dpix_eta, dpix_ome, float(fo.threshold), hit_status,
                 bins[start:stop] if bins is not None else None)
-            progress.update(stop - start)
+            return stop - start
 
         if chunks == 1:
-            score_chunk(0, n)
+            progress.update(score_chunk(0, n))
         else:
             with ThreadPoolExecutor(workers) as pool:
-                for _ in pool.map(score_chunk, bounds[:-1], bounds[1:]):
-                    pass
+                for count in pool.map(score_chunk, bounds[:-1], bounds[1:]):
+                    progress.update(count)
     if bins is not None:
         save_array_cache(bins_file, bins_key, bins=bins)
     return scores
