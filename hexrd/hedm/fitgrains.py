@@ -169,6 +169,7 @@ def fit_grain_FF_reduced(grain):
             ome_period=ome_period,
             dirname=analysis_dirname,
             filename=spots_filename,
+            output_format=paramMP['output_format'],
             return_spot_list=False,
             check_only=False,
             interp='nearest',
@@ -532,6 +533,7 @@ def fit_grains(
         ome_period=ome_period,
         analysis_dirname=experiment.analysis_dir,
         spots_filename=spots_filename,
+        output_format=experiment.fit_grains.output_format,
         return_pull_spots_data=return_pull_spots_data,
     )
 

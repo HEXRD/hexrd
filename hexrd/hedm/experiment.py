@@ -432,6 +432,7 @@ class FitGrains:
     beam_energy_iterations: int = Field(default=1, ge=0, strict=True)
     beam_energy_file: str | None = None
     image_cache: ImageCache = Field(default_factory=ImageCache)
+    output_format: Literal['text', 'hdf5', 'both'] = 'text'
 
     @classmethod
     def from_dict(cls, d: dict, path: Callable[[str], str]) -> 'FitGrains':
@@ -452,7 +453,8 @@ class FitGrains:
                    d.get('reset_exclusions', True), exclusions,
                    beam_energy_iterations=d.get('beam_energy_iterations', 1),
                    beam_energy_file=energy_file,
-                   image_cache=ImageCache(**(d.get('image_cache') or {})))
+                   image_cache=ImageCache(**(d.get('image_cache') or {})),
+                   output_format=d.get('output_format', 'text'))
 
 
 class HedmExperiment(Experiment):
