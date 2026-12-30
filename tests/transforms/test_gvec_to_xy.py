@@ -12,6 +12,7 @@ from numpy.testing import assert_allclose
 
 from common import convert_axis_angle_to_rmat
 
+from hexrd.core.extensions import transforms as cpp_transforms
 from hexrd.core.transforms.xfcapi import gvec_to_xy
 
 
@@ -241,4 +242,19 @@ def test_rotated_vector(experiment):
         gvec_c, rmat_d, rmat_s, rmat_c, tvec_d, tvec_s, tvec_c, beam_vec=beam
     )
 
+    assert_allclose(result, experiment.result, rtol=experiment.rtol)
+
+
+def test_cpp_gvec_to_detector_xy(experiment: Experiment) -> None:
+    '''The C++ version should produce the same results'''
+    result = cpp_transforms.gvecToDetectorXY(
+        experiment.gvec_c,
+        experiment.rmat_d,
+        np.vstack(experiment.rmat_s),
+        experiment.rmat_c,
+        experiment.tvec_d,
+        experiment.tvec_s,
+        experiment.tvec_c,
+        np.r_[0.0, 0.0, -1.0],
+    )
     assert_allclose(result, experiment.result, rtol=experiment.rtol)

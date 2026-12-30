@@ -325,7 +325,8 @@ gvecToDetectorXY(const Eigen::MatrixXd &gVec_c, const Eigen::Matrix3d &rMat_d,
     Eigen::Matrix3d rMat_sc = rMat_s.block<3, 3>(i * 3, 0) * rMat_c;
 
     result.row(i) = gvecToDetectorXYOne(gVec_c.row(i), rMat_d, rMat_sc, tVec_d,
-                                        bHat_l, nVec_l, nVec_l.dot(P0_l), P0_l)
+                                        bHat_l, nVec_l,
+                                        nVec_l.dot(tVec_d - P0_l), P0_l)
                         .transpose();
   }
 
