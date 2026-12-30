@@ -46,7 +46,7 @@ if compiler_type in ("unix", "mingw32"):
     if not sys.platform.startswith('win'):
         compiler_flags.append('-fPIC')
 elif compiler_type == "msvc":
-    compiler_flags = ['/Ox', '/GL', '/std:c++14']
+    compiler_flags = ['/Ox', '/GL', '/std:c++17']
 else:
     compiler_flags = []
 
@@ -120,11 +120,14 @@ def get_pybind11_include_path():
 def get_cpp_extensions():
     cpp_transform_pkgdir = Path('hexrd') / 'core/transforms/cpp_sublibrary'
 
+    # MSVC ignores the GCC-style flag
+    std_flag = '/std:c++17' if compiler_type == 'msvc' else '-std=c++17'
+
     extra_compile_args = [
         '-O3',
         '-Wall',
         '-shared',
-        '-std=c++14',
+        std_flag,
         '-funroll-loops',
     ]
     if not sys.platform.startswith('win'):
