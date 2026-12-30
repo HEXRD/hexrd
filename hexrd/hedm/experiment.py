@@ -8,6 +8,7 @@ import enum
 import os
 import threading
 from collections.abc import Callable
+from dataclasses import replace
 from functools import cached_property, lru_cache, partial
 from typing import Any, Literal, Optional
 
@@ -432,6 +433,7 @@ class FitGrains:
     beam_energy_iterations: int = Field(default=1, ge=0, strict=True)
     beam_energy_file: str | None = None
     image_cache: ImageCache = Field(default_factory=ImageCache)
+    eta_mask: float | None = None  # radians; None uses find_orientations:eta:mask
 
     @classmethod
     def from_dict(cls, d: dict, path: Callable[[str], str]) -> 'FitGrains':
@@ -445,6 +447,7 @@ class FitGrains:
                  'pintmin', 'pintmax')
         exclusions = {name: d.get(name) for name in names}
         exclusions['sfacmin'] = d.get('sfacmin', d.get('min_sfac_ratio'))
+        eta_mask = d.get('eta_mask')
         return cls(d.get('do_fit', True), estimate, d.get('npdiv', 2),
                    d.get('threshold'),
                    FitGrainsTolerance.from_dict(d.get('tolerance', {})),
@@ -452,7 +455,8 @@ class FitGrains:
                    d.get('reset_exclusions', True), exclusions,
                    beam_energy_iterations=d.get('beam_energy_iterations', 1),
                    beam_energy_file=energy_file,
-                   image_cache=ImageCache(**(d.get('image_cache') or {})))
+                   image_cache=ImageCache(**(d.get('image_cache') or {})),
+                   eta_mask=None if eta_mask is None else np.radians(eta_mask))
 
 
 class HedmExperiment(Experiment):
@@ -485,10 +489,18 @@ class HedmExperiment(Experiment):
 
     @property
     def eta_ranges(self) -> np.ndarray:
+        """Valid eta spans for fit-grains.
+
+        fit_grains:eta_mask overrides the find-orientations eta mask if set.
+        """
         if self._find_orientations is not None:
-            return self._find_orientations.eta.range
-        config = self.config.get('find_orientations') or {}
-        return Eta.from_dict(config.get('eta') or {}).range
+            eta = self._find_orientations.eta
+        else:
+            config = self.config.get('find_orientations') or {}
+            eta = Eta.from_dict(config.get('eta') or {})
+        if self.fit_grains.eta_mask is not None:
+            eta = replace(eta, mask=self.fit_grains.eta_mask)
+        return eta.range
 
     @classmethod
     def from_objects(cls, instrument, image_series, plane_data, config):
