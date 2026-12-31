@@ -45,16 +45,24 @@ from __future__ import annotations
 
 import json
 import warnings
+from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import NotRequired, TypedDict
 
 import numpy as np
+from numpy.typing import NDArray
+from scipy.spatial.transform import Rotation
 
 from hexrd.core.constants import keVToAngstrom
-from hexrd.core.rotations import expMapOfQuat, quatOfRotMat
 
-from .hedm_instrument import calc_angles_from_beam_vec, calc_beam_vec
+from .hedm_instrument import (
+    DetectorConfig,
+    HEDMInstrument,
+    InstrumentConfig,
+    calc_angles_from_beam_vec,
+    calc_beam_vec,
+)
 
 BVEC_DEFAULT = np.array([0.0, 0.0, -1.0])
 EVEC_DEFAULT = np.array([1.0, 0.0, 0.0])
@@ -65,8 +73,51 @@ METADATA_PREFIX = '# hexrd:'
 # orientation -> (s1, s2) with p1 - H/2 = s1 * y and p2 - W/2 = s2 * x
 _ORIENTATION_SIGNS = {1: (1, -1), 2: (1, 1), 3: (-1, 1), 4: (-1, -1)}
 
+_GEOMETRY_KEYS = ('Distance', 'Poni1', 'Poni2', 'Rot1', 'Rot2', 'Rot3')
 
-def pyfai_rotation_matrix(rot1: float, rot2: float, rot3: float) -> np.ndarray:
+
+class PoniMetadata(TypedDict, total=False):
+    """What HEXRD stores in the ``# hexrd:`` comment line."""
+
+    panel: str
+    instrument_id: str
+    beam_azimuth: float
+    beam_polar: float
+    eta_vector: list[float]
+    sample_tvec: list[float]
+    chi: float
+
+
+class PoniParameters(TypedDict):
+    """Contents of a PONI file, in SI units."""
+
+    Distance: float
+    Poni1: float
+    Poni2: float
+    Rot1: float
+    Rot2: float
+    Rot3: float
+    Wavelength: float | None
+    pixel1: float
+    pixel2: float
+    max_shape: list[int] | None
+    orientation: int
+    Detector: NotRequired[str]
+    hexrd_metadata: NotRequired[PoniMetadata]
+
+
+class PanelGeometry(TypedDict):
+    """HEXRD panel geometry, in mm."""
+
+    tilt: NDArray[np.float64]
+    tvec: NDArray[np.float64]
+    rows: int
+    cols: int
+    pixel_size: list[float]
+    image_flip: bool
+
+
+def pyfai_rotation_matrix(rot1: float, rot2: float, rot3: float) -> NDArray[np.float64]:
     """Same matrix as pyFAI ``Geometry.rotation_matrix`` (R3 @ R2 @ R1)."""
     c1, s1 = np.cos(rot1), np.sin(rot1)
     c2, s2 = np.cos(rot2), np.sin(rot2)
@@ -77,7 +128,9 @@ def pyfai_rotation_matrix(rot1: float, rot2: float, rot3: float) -> np.ndarray:
     return r3 @ r2 @ r1
 
 
-def pyfai_rotations_from_matrix(rmat: np.ndarray) -> tuple[float, float, float]:
+def pyfai_rotations_from_matrix(
+    rmat: NDArray[np.float64],
+) -> tuple[float, float, float]:
     """
     Inverse of ``pyfai_rotation_matrix``.
 
@@ -86,8 +139,9 @@ def pyfai_rotations_from_matrix(rmat: np.ndarray) -> tuple[float, float, float]:
     every angle with its sign, also for large tilts.
     """
     r = np.asarray(rmat, dtype=float)
-    rot2 = np.arcsin(np.clip(r[2, 0], -1.0, 1.0))
-    if np.isclose(abs(r[2, 0]), 1.0, atol=1e-12):
+    cos_rot2 = np.hypot(r[0, 0], r[1, 0])
+    rot2 = np.arctan2(r[2, 0], cos_rot2)
+    if cos_rot2 < 1e-8:
         # gimbal lock: only rot1 -/+ rot3 is defined; put it all in rot1
         rot3 = 0.0
         rot1 = np.arctan2(r[0, 1] if r[2, 0] > 0 else -r[0, 1], r[1, 1])
@@ -97,7 +151,9 @@ def pyfai_rotations_from_matrix(rmat: np.ndarray) -> tuple[float, float, float]:
     return float(rot1), float(rot2), float(rot3)
 
 
-def lab_to_pyfai_basis(bvec: np.ndarray, evec: np.ndarray) -> np.ndarray:
+def lab_to_pyfai_basis(
+    bvec: NDArray[np.float64], evec: NDArray[np.float64]
+) -> NDArray[np.float64]:
     """
     Columns are the pyFAI lab axes (1, 2, 3) in HEXRD lab coordinates, so
     ``B.T @ v_hexrd = v_pyfai``. With this choice pyFAI chi == HEXRD eta.
@@ -112,7 +168,7 @@ def lab_to_pyfai_basis(bvec: np.ndarray, evec: np.ndarray) -> np.ndarray:
     return np.column_stack([np.cross(a2, a3), a2, a3])
 
 
-def _pixel_axes_matrix(orientation: int) -> tuple[np.ndarray, bool]:
+def _pixel_axes_matrix(orientation: int) -> tuple[NDArray[np.float64], bool]:
     """
     Return (A, needs_flip). A maps pyFAI (p1 - H/2, p2 - W/2, p3) onto HEXRD
     panel (x, y, z). needs_flip is True for the mirror orientations (1, 3);
@@ -129,17 +185,17 @@ def _pixel_axes_matrix(orientation: int) -> tuple[np.ndarray, bool]:
 
 
 def panel_to_poni(
-    rmat: np.ndarray,
-    tvec: np.ndarray,
+    rmat: NDArray[np.float64],
+    tvec: NDArray[np.float64],
     rows: int,
     cols: int,
     pixel_size: tuple[float, float],
     wavelength: float,
-    bvec: np.ndarray = BVEC_DEFAULT,
-    evec: np.ndarray = EVEC_DEFAULT,
-    tvec_s: np.ndarray = TVEC_S_DEFAULT,
+    bvec: NDArray[np.float64] = BVEC_DEFAULT,
+    evec: NDArray[np.float64] = EVEC_DEFAULT,
+    tvec_s: NDArray[np.float64] = TVEC_S_DEFAULT,
     orientation: int = 2,
-) -> dict[str, Any]:
+) -> PoniParameters:
     """
     PONI parameters of one planar panel.
 
@@ -172,28 +228,29 @@ def panel_to_poni(
 
 
 def poni_to_panel(
-    poni: dict[str, Any],
+    poni: PoniParameters,
     rows: int | None = None,
     cols: int | None = None,
-    bvec: np.ndarray = BVEC_DEFAULT,
-    evec: np.ndarray = EVEC_DEFAULT,
-    tvec_s: np.ndarray = TVEC_S_DEFAULT,
-) -> dict[str, Any]:
+    bvec: NDArray[np.float64] = BVEC_DEFAULT,
+    evec: NDArray[np.float64] = EVEC_DEFAULT,
+    tvec_s: NDArray[np.float64] = TVEC_S_DEFAULT,
+) -> PanelGeometry:
     """
     HEXRD panel from a ``read_poni`` dict.
 
-    rows/cols default to the PONI ``max_shape`` (old PONI files have none).
+    rows/cols default to the PONI ``max_shape``, which pyFAI does not write
+    for its named detectors (e.g. Pilatus1M).
     Returns dict(tilt, tvec [mm], rows, cols, pixel_size [mm], image_flip);
     image_flip is True when the geometry is for the image flipped up/down.
     """
     if rows is None or cols is None:
-        if poni.get('max_shape') is None:
-            raise ValueError('PONI file has no detector shape (max_shape)')
-        rows, cols = (int(x) for x in poni['max_shape'])
+        if poni['max_shape'] is None:
+            raise ValueError('PONI file has no max_shape; pass the rows and columns')
+        rows, cols = poni['max_shape']
 
     py, px = poni['pixel1'] * 1e3, poni['pixel2'] * 1e3
     b = lab_to_pyfai_basis(bvec, evec)
-    a, needs_flip = _pixel_axes_matrix(int(poni.get('orientation', 3)))
+    a, needs_flip = _pixel_axes_matrix(poni['orientation'])
     r_pyfai = pyfai_rotation_matrix(poni['Rot1'], poni['Rot2'], poni['Rot3'])
 
     rmat = b @ r_pyfai @ a.T
@@ -205,7 +262,7 @@ def poni_to_panel(
         ]
     )
     return {
-        'tilt': expMapOfQuat(quatOfRotMat(rmat)),
+        'tilt': Rotation.from_matrix(rmat).as_rotvec(),
         'tvec': np.asarray(tvec_s, float) + b @ r_pyfai @ v,
         'rows': int(rows),
         'cols': int(cols),
@@ -214,7 +271,7 @@ def poni_to_panel(
     }
 
 
-def read_poni(path: str | Path) -> dict[str, Any]:
+def read_poni(path: str | Path) -> PoniParameters:
     """
     Read a PONI file (versions 1, 2 and 2.1).
 
@@ -222,17 +279,16 @@ def read_poni(path: str | Path) -> dict[str, Any]:
     pixel1, pixel2, max_shape (or None), orientation (3 when absent),
     Detector, and hexrd_metadata (a dict, empty for non-HEXRD files).
     """
-    out: dict[str, Any] = {
-        'orientation': 3,
-        'max_shape': None,
-        'Wavelength': None,
-        'hexrd_metadata': {},
-    }
+    values: dict[str, float] = {}
+    detector = 'Detector'
+    orientation = 3
+    max_shape: list[int] | None = None
+    metadata: PoniMetadata = {}
     with open(path) as f:
         for line in f:
             line = line.strip()
             if line.startswith(METADATA_PREFIX):
-                out['hexrd_metadata'] = json.loads(line[len(METADATA_PREFIX) :])
+                metadata = json.loads(line[len(METADATA_PREFIX) :])
                 continue
             if not line or line.startswith('#') or ':' not in line:
                 continue
@@ -240,41 +296,48 @@ def read_poni(path: str | Path) -> dict[str, Any]:
             klow = key.lower()
             if klow == 'detector_config':
                 cfg = json.loads(val)
-                for k in ('pixel1', 'pixel2', 'orientation', 'max_shape'):
+                for k in ('pixel1', 'pixel2'):
                     if cfg.get(k) is not None:
-                        out[k] = cfg[k]
+                        values[k] = float(cfg[k])
+                # pyFAI treats orientation 0 (unspecified) as 3
+                orientation = int(cfg.get('orientation') or 3)
+                if cfg.get('max_shape') is not None:
+                    max_shape = [int(x) for x in cfg['max_shape']]
             elif klow in ('pixelsize1', 'pixelsize2'):  # PONI version 1
-                out['pixel' + klow[-1]] = float(val)
+                values['pixel' + klow[-1]] = float(val)
             elif klow == 'detector':
-                out['Detector'] = val
-            elif val.lower() == 'none':
-                out[key] = None
-            else:
-                try:
-                    out[key] = float(val)
-                except ValueError:
-                    out[key] = val
-    out['orientation'] = int(out['orientation'])
-    missing = [
-        k
-        for k in ('Distance', 'Poni1', 'Poni2', 'Rot1', 'Rot2', 'Rot3', 'pixel1')
-        if out.get(k) is None
-    ]
+                detector = val
+            elif key in (*_GEOMETRY_KEYS, 'Wavelength') and val.lower() != 'none':
+                values[key] = float(val)
+    missing = [k for k in (*_GEOMETRY_KEYS, 'pixel1') if k not in values]
     if missing:
-        raise ValueError(f'{path}: not a PONI file, missing {missing}')
-    out.setdefault('pixel2', out['pixel1'])
-    if out.get('Detector', 'Detector') != 'Detector':
+        raise ValueError(f'{path}: PONI file for {detector!r} is missing {missing}')
+    if detector != 'Detector':
         warnings.warn(
-            f"{Path(path).name}: pyFAI detector '{out['Detector']}' - only its "
+            f"{Path(path).name}: pyFAI detector '{detector}' - only its "
             'pixel size and shape are used (no spline or parallax)'
         )
-    return out
+    return {
+        'Distance': values['Distance'],
+        'Poni1': values['Poni1'],
+        'Poni2': values['Poni2'],
+        'Rot1': values['Rot1'],
+        'Rot2': values['Rot2'],
+        'Rot3': values['Rot3'],
+        'Wavelength': values.get('Wavelength'),
+        'pixel1': values['pixel1'],
+        'pixel2': values.get('pixel2', values['pixel1']),
+        'max_shape': max_shape,
+        'orientation': orientation,
+        'Detector': detector,
+        'hexrd_metadata': metadata,
+    }
 
 
 def write_poni(
     path: str | Path,
-    poni: dict[str, Any],
-    metadata: dict[str, Any] | None = None,
+    poni: PoniParameters,
+    metadata: PoniMetadata | None = None,
 ) -> None:
     """Write a PONI version 2.1 file (pyFAI >= 2023.12)."""
     cfg = {
@@ -294,15 +357,21 @@ def write_poni(
         'poni_version: 2.1',
         'Detector: Detector',
         f'Detector_config: {json.dumps(cfg)}',
+        f'Distance: {float(poni["Distance"])!r}',
+        f'Poni1: {float(poni["Poni1"])!r}',
+        f'Poni2: {float(poni["Poni2"])!r}',
+        f'Rot1: {float(poni["Rot1"])!r}',
+        f'Rot2: {float(poni["Rot2"])!r}',
+        f'Rot3: {float(poni["Rot3"])!r}',
     ]
-    for k in ('Distance', 'Poni1', 'Poni2', 'Rot1', 'Rot2', 'Rot3', 'Wavelength'):
-        lines.append(f'{k}: {float(poni[k])!r}')
+    if poni['Wavelength'] is not None:
+        lines.append(f'Wavelength: {float(poni["Wavelength"])!r}')
     with open(path, 'w') as f:
         f.write('\n'.join(lines) + '\n')
 
 
 def write_instrument_poni(
-    instr: Any, path: str | Path, orientation: int = 2
+    instr: HEDMInstrument, path: str | Path, orientation: int = 2
 ) -> list[Path]:
     """
     Write PONI files for the planar panels of an HEDMInstrument.
@@ -310,8 +379,8 @@ def write_instrument_poni(
     If ``path`` ends in .poni the instrument must have one planar panel and
     that file is written; otherwise ``path`` is a directory and
     ``<panel name>.poni`` is written there for every planar panel.
-    Distortion, a finite source distance and non-planar panels cannot be
-    stored and give a warning. Returns the written paths.
+    Distortion, a finite source distance, an energy correction and non-planar
+    panels cannot be stored and give a warning. Returns the written paths.
     """
     path = Path(path)
     panels = {}
@@ -324,6 +393,8 @@ def write_instrument_poni(
         panels[name] = panel
     if np.isfinite(instr.source_distance or np.inf):
         warnings.warn('the finite source distance is not stored in PONI files')
+    if instr.energy_correction is not None:
+        warnings.warn('the energy correction is not stored in PONI files')
 
     if path.suffix.lower() == '.poni':
         if len(panels) != 1:
@@ -351,7 +422,7 @@ def write_instrument_poni(
             tvec_s=instr.tvec,
             orientation=orientation,
         )
-        metadata = {
+        metadata: PoniMetadata = {
             'panel': name,
             'instrument_id': instr.id,
             'beam_azimuth': azim,
@@ -365,13 +436,13 @@ def write_instrument_poni(
 
 
 def poni_files_to_config(
-    paths: list[str | Path],
+    paths: Sequence[str | Path],
     beam_azimuth: float | None = None,
     beam_polar: float | None = None,
     energy: float | None = None,
     shapes: dict[str, tuple[int, int]] | None = None,
-    eta_vector: np.ndarray | None = None,
-) -> dict[str, Any]:
+    eta_vector: NDArray[np.float64] | None = None,
+) -> InstrumentConfig:
     """
     HEXRD instrument config dict from PONI files, one panel per file.
 
@@ -380,6 +451,9 @@ def poni_files_to_config(
     HEXRD stored in the first file, else to HEXRD's defaults. ``energy``
     (keV) is used when no file has a wavelength. ``shapes`` maps file paths
     (str) to (rows, cols) for files without max_shape.
+
+    An instrument config cannot hold the eta vector, so a non-default one
+    must also be passed to ``HEDMInstrument``.
 
     Files with the mirror orientations 1 or 3 (all old PONI files) give a
     warning: their geometry is exact for the image flipped up/down.
@@ -396,7 +470,7 @@ def poni_files_to_config(
     bvec = calc_beam_vec(beam_azimuth, beam_polar)
     shapes = shapes or {}
 
-    detectors: dict[str, Any] = {}
+    detectors: dict[str, DetectorConfig] = {}
     wavelengths = []
     for key, poni in ponis.items():
         name = poni['hexrd_metadata'].get('panel', Path(key).stem)
@@ -430,11 +504,11 @@ def poni_files_to_config(
     if wavelengths:
         if np.ptp(wavelengths) > 1e-6 * np.mean(wavelengths):
             warnings.warn(f'PONI wavelengths differ {wavelengths}; using the mean')
-        energy = keVToAngstrom(np.mean(wavelengths) * 1e10)
+        energy = keVToAngstrom(float(np.mean(wavelengths)) * 1e10)
     elif energy is None:
         raise ValueError('the PONI files have no wavelength; pass energy')
 
-    config = {
+    config: InstrumentConfig = {
         'id': meta.get('instrument_id', 'instrument'),
         'beam': {
             'energy': float(energy),
