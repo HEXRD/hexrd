@@ -89,3 +89,13 @@ def test_cif_mixed_isotropic_and_anisotropic(tmp_path: Path) -> None:
     )
     intensity = _powder_intensity(tmp_path / 'mixed.cif', mixed)
     np.testing.assert_allclose(intensity, reference, rtol=1e-6)
+
+
+def test_cif_hall_symbols_that_differ_by_spaces(tmp_path: Path) -> None:
+    cell = {'a': 5.0, 'c': 6.0, 'gamma': 120}
+    sites = '_atom_site_U_iso_or_equiv\nSi1 Si 0.1 0.2 0.3 0.01'
+    path = tmp_path / 'test.cif'
+    for hall, sgnum in [('P 32', 145), ('P 3 2', 149), ('P 62', 171), ('P 6 2', 177)]:
+        space_group = f"_space_group_name_Hall '{hall}'"
+        path.write_text(CELL.format(**cell, space_group=space_group, sites=sites))
+        assert Material(material_file=str(path)).sgnum == sgnum

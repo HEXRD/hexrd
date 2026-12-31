@@ -1323,6 +1323,9 @@ def _buildDict(hstr):
             nstr = nstr.split(':', 1)[0]
             n = int(nstr)
             hstr = hstr.split(':', 1)[0]
+            # Keep a key with the spaces too: "P 32" and "P 3 2" are
+            # different Hall symbols
+            di[' '.join(hstr.split())] = n
             hstr = hstr.replace(" ", "")
             if n not in d:
                 d[n] = hstr

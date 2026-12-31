@@ -764,8 +764,9 @@ class Material(object):
             HM = HM.replace("_", "")
             sgnum = HM_to_sgnum[HM]
         elif skey in (sgkey[2], sgkey[5]):
-            hall = cifdata[skey]
-            hall = hall.replace(" ", "")
+            hall = ' '.join(cifdata[skey].replace('_', ' ').split())
+            if hall not in Hall_to_sgnum:
+                hall = hall.replace(' ', '')
             sgnum = Hall_to_sgnum[hall]
         elif skey is sgkey[3]:
             sgnum = int(cifdata[sgkey[3]])
