@@ -526,10 +526,15 @@ class AbstractWPPF(ABC):
             if num_pixels is not None and len(num_pixels) != len(self._tth_list_global):
                 raise ValueError("num_averaged_pixels and expt_spectrum lengths differ")
 
+            # a column without any positive uncertainty is not usable
+            use_sigma = any(
+                s.sigma is not None and np.any(s.sigma > 0) for s in self._spectrum_expt
+            )
+
             self._weights = []
             for s, (i0, i1) in zip(self._spectrum_expt, self.global_index):
                 ww = np.zeros(s.y.shape)
-                if s.sigma is not None:
+                if use_sigma:
                     # the weights are 1/variance of the given uncertainties
                     known = s.sigma > 0
                     ww[known] = 1.0 / s.sigma[known] ** 2

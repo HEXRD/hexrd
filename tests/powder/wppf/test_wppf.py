@@ -706,3 +706,9 @@ def test_wppf_xye_uncertainties(
         bkgmethod={'chebyshev': 3},
     )
     np.testing.assert_allclose(lebail.weights.y, 1 / sigma**2)
+
+    # A column of zeros has no information, so use the Poisson weights
+    lebail.spectrum_expt = np.column_stack([tth, intensity, np.zeros(tth.size)])
+    zeros = lebail.weights.y
+    lebail.spectrum_expt = expt_spectrum[:, :2]
+    np.testing.assert_array_equal(zeros, lebail.weights.y)
