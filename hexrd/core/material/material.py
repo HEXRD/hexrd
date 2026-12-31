@@ -177,10 +177,9 @@ def _read_cif_displacements(
             for k in keys
         ]
         for i, label in enumerate(cifdata['_atom_site_aniso_label']):
-            if label not in uij:
-                uij[label] = np.array(
-                    [0.0 if col is None else f * col[i] for col in columns]
-                )
+            u = np.array([0.0 if col is None else f * col[i] for col in columns])
+            if label not in uij and np.isfinite(u).all():
+                uij[label] = u
 
     missing = [
         label

@@ -90,6 +90,12 @@ def test_cif_mixed_isotropic_and_anisotropic(tmp_path: Path) -> None:
     intensity = _powder_intensity(tmp_path / 'mixed.cif', mixed)
     np.testing.assert_allclose(intensity, reference, rtol=1e-6)
 
+    # An unknown tensor falls back to U_iso
+    unknown = CELL.format(**cell, space_group=number, sites=u_iso.format(u_zn=0.007))
+    unknown += ANISO + 'Zn1 ? ? ? ? ? ?\n'
+    intensity = _powder_intensity(tmp_path / 'unknown.cif', unknown)
+    np.testing.assert_allclose(intensity, reference, rtol=1e-6)
+
 
 def test_cif_hall_symbols_that_differ_by_spaces(tmp_path: Path) -> None:
     cell = {'a': 5.0, 'c': 6.0, 'gamma': 120}
