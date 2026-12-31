@@ -210,6 +210,8 @@ def _unitvec_to_cylinder(
     beta[~mask] = (B[~mask] + np.sqrt(B[~mask] ** 2 + A[~mask] * C)) / A[~mask]
 
     beta[mask] = np.nan
+    # The ray only goes forward, so it misses a cylinder that is behind it
+    beta[beta <= 0] = np.nan
     return np.tile(beta, [3, 1]).T * uvw
 
 

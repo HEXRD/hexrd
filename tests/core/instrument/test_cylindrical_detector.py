@@ -305,3 +305,18 @@ def test_angle_round_trip():
     )
     assert d_tth.max() < 1e-7
     assert d_eta.max() < 1e-7
+
+
+def test_sample_outside_cylinder() -> None:
+    # Two panels on the near and far sides of a cylinder (radius 50 mm, axis
+    # at z = -200 mm) that does not enclose the sample
+    kwargs = {'radius': 50.0, 'rows': 500, 'cols': 500, 'pixel_size': (0.1, 0.1)}
+    near = CylindricalDetector(tvec=[0, 0, -150], tilt=[0, np.pi, 0], **kwargs)
+    far = CylindricalDetector(tvec=[0, 0, -250], tilt=[0, 0, 0], **kwargs)
+    forward, backward = np.radians([[[2.0, 0.0]], [[178.0, 0.0]]])
+
+    xy = far.angles_to_cart(forward)
+    np.testing.assert_allclose(far.cart_to_angles(xy)[0], forward, atol=1e-9)
+    # The ray going away from the panels must not hit either one
+    assert np.isnan(far.angles_to_cart(backward)).all()
+    assert np.isnan(near.angles_to_cart(backward)).all()
