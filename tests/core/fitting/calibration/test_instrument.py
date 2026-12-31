@@ -19,6 +19,7 @@ from hexrd.core.fitting.calibration.relative_constraints import (
 def instrument_calibrator():
     mock_instr = MagicMock()
     mock_calib = MagicMock()
+    mock_calib.uncertainty = 1.0
     mock_calib.instr = mock_instr
     mock_calib.create_lmfit_params.return_value = []
     mock_calib.residual.return_value = np.array([0.1, 0.2])
