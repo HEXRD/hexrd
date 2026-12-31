@@ -4,7 +4,8 @@ Read and write pyFAI PONI files for HEXRD instruments.
 A PONI file describes one planar detector, so an instrument maps to one
 PONI file per panel. The conversion is exact: pixel centres land on the
 same 3-D points in both programs, so 2theta and the azimuth (pyFAI chi ==
-HEXRD eta) agree to machine precision.
+HEXRD eta) agree to machine precision. pyFAI older than 2026.9 has the same
+2theta, but reports chi == -eta for the orientation 2 files HEXRD writes.
 
 Conventions
 -----------
@@ -273,7 +274,7 @@ def poni_to_panel(
 
 def read_poni(path: str | Path) -> PoniParameters:
     """
-    Read a PONI file (versions 1, 2 and 2.1).
+    Read a PONI file (versions 1, 2, 2.1 and 3).
 
     Returns Distance, Poni1, Poni2, Rot1, Rot2, Rot3, Wavelength (or None),
     pixel1, pixel2, max_shape (or None), orientation (3 when absent),
@@ -309,13 +310,15 @@ def read_poni(path: str | Path) -> PoniParameters:
                 detector = val
             elif key in (*_GEOMETRY_KEYS, 'Wavelength') and val.lower() != 'none':
                 values[key] = float(val)
+            elif klow == 'parallax' and val.lower() == 'true':  # PONI version 3
+                warnings.warn(f'{Path(path).name}: parallax correction is not used')
     missing = [k for k in (*_GEOMETRY_KEYS, 'pixel1') if k not in values]
     if missing:
         raise ValueError(f'{path}: PONI file for {detector!r} is missing {missing}')
     if detector != 'Detector':
         warnings.warn(
             f"{Path(path).name}: pyFAI detector '{detector}' - only its "
-            'pixel size and shape are used (no spline or parallax)'
+            'pixel size and shape are used'
         )
     return {
         'Distance': values['Distance'],
@@ -339,7 +342,7 @@ def write_poni(
     poni: PoniParameters,
     metadata: PoniMetadata | None = None,
 ) -> None:
-    """Write a PONI version 2.1 file (pyFAI >= 2023.12)."""
+    """Write a PONI version 2.1 file (pyFAI >= 2024.1)."""
     cfg = {
         'pixel1': poni['pixel1'],
         'pixel2': poni['pixel2'],
